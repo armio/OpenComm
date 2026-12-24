@@ -80,7 +80,9 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+# With LTO the macOS linker does not find __isPlatformVersionAtLeast: the standard library has it, the
+# Metal code of the speech engine needs it, and LTO removes it because no Rust code uses it.
+lto = false
 codegen-units = 4
 strip = "debuginfo"
 
