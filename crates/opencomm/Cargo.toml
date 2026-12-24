@@ -8,11 +8,25 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-cpal.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+chrono.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
+gpui-kit-assets.workspace = true
 gpui_platform.workspace = true
+libc.workspace = true
+opencomm-audio.workspace = true
+opencomm-control.workspace = true
 opencomm-core.workspace = true
+opencomm-engine.workspace = true
+opencomm-platform.workspace = true
+opencomm-stt.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+sys-locale = "0.3.2"
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 # runtime_shaders: the build then needs only the Command Line Tools, not the Metal compiler.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -20,3 +34,7 @@ gpui_platform = { workspace = true, features = ["runtime_shaders"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["x11", "wayland"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

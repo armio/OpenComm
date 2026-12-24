@@ -1,0 +1,457 @@
+//! What the chat log shows. No drawing here, so it is tested without a window.
+//!
+//! The rows are the saved messages in the order of their ids, then the utterances that are still
+//! spoken or transcribed. Each change says which rows it touched, so the list measures only those.
+
+use gpui::{Context, EventEmitter};
+use opencomm_core::{
+    events::AppEvent,
+    model::{ChannelIndex, Message, MessageId, UtteranceId},
+};
+use std::{ops::Range, sync::Arc};
+
+/// Older rows leave the screen above this number. They stay in the session log on disk.
+const MAX_MESSAGES: usize = 20_000;
+const TRIM: usize = 1_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Speaking,
+    Transcribing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub utterance: UtteranceId,
+    pub channel: ChannelIndex,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub phase: Phase,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Row {
+    Message(Arc<Message>),
+    Pending(Pending),
+}
+
+/// Rows are positions in the visible list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The rows in the range were replaced by this many new ones.
+    Splice(Range<usize>, usize),
+    /// Same row, other content: its height may differ.
+    Touch(usize),
+    /// Everything is different.
+    Reset,
+    /// A new message arrived. `visible` is false when the filter hides it.
+    Arrived { id: MessageId, visible: bool },
+}
+
+#[derive(Default)]
+pub struct ChatLog {
+    messages: Vec<Arc<Message>>,
+    pending: Vec<Pending>,
+    filter: Option<ChannelIndex>,
+    /// The messages that pass the filter.
+    shown: Vec<Arc<Message>>,
+    /// Messages that arrived while the filter hid them.
+    hidden: usize,
+}
+
+impl EventEmitter<Change> for ChatLog {}
+
+fn passes(filter: Option<ChannelIndex>, message: &Message) -> bool {
+    // Markers about the whole device matter to every channel.
+    filter.is_none() || message.channel.is_none() || message.channel == filter
+}
+
+impl ChatLog {
+    pub fn len(&self) -> usize {
+        self.shown.len() + self.shown_pending().count()
+    }
+
+    pub fn row(&self, ix: usize) -> Option<Row> {
+        match self.shown.get(ix) {
+            Some(message) => Some(Row::Message(message.clone())),
+            None => self
+                .shown_pending()
+                .nth(ix - self.shown.len())
+                .cloned()
+                .map(Row::Pending),
+        }
+    }
+
+    pub fn filter(&self) -> Option<ChannelIndex> {
+        self.filter
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub fn last_id(&self) -> MessageId {
+        self.messages.last().map_or(0, |m| m.id)
+    }
+
+    pub fn message(&self, id: MessageId) -> Option<&Arc<Message>> {
+        let ix = self.messages.binary_search_by_key(&id, |m| m.id).ok()?;
+        self.messages.get(ix)
+    }
+
+    /// The newest rows, oldest first, for the overlay.
+    pub fn latest(&self, count: usize) -> Vec<Row> {
+        let len = self.len();
+        (len.saturating_sub(count)..len)
+            .filter_map(|ix| self.row(ix))
+            .collect()
+    }
+
+    pub fn position(&self, id: MessageId) -> Option<usize> {
+        self.shown.binary_search_by_key(&id, |m| m.id).ok()
+    }
+
+    fn shown_pending(&self) -> impl Iterator<Item = &Pending> {
+        self.pending
+            .iter()
+            .filter(|p| self.filter.is_none_or(|channel| channel == p.channel))
+    }
+
+    fn pending_row(&self, utterance: UtteranceId) -> Option<usize> {
+        self.shown_pending()
+            .position(|p| p.utterance == utterance)
+            .map(|ix| ix + self.shown.len())
+    }
+
+    /// Empties the log for another session. Utterances in progress stay: their messages follow.
+    pub fn clear(&mut self) -> Vec<Change> {
+        self.messages.clear();
+        self.shown.clear();
+        self.hidden = 0;
+        vec![Change::Reset]
+    }
+
+    pub fn set_filter(&mut self, filter: Option<ChannelIndex>) -> Vec<Change> {
+        if self.filter == filter {
+            return Vec::new();
+        }
+        self.filter = filter;
+        self.hidden = 0;
+        self.shown = self
+            .messages
+            .iter()
+            .filter(|m| passes(filter, m))
+            .cloned()
+            .collect();
+        vec![Change::Reset]
+    }
+
+    /// Adds messages from the stored transcript. They are not new, so nothing announces them.
+    pub fn load(&mut self, messages: Vec<Message>) -> Vec<Change> {
+        let few = messages.len() <= 64;
+        let mut changes = Vec::new();
+        for message in messages {
+            self.insert(Arc::new(message), &mut changes);
+        }
+        // A reset would scroll away from what the user reads.
+        if few || changes.is_empty() {
+            changes
+        } else {
+            vec![Change::Reset]
+        }
+    }
+
+    /// Forgets all utterances in progress, after events were lost.
+    pub fn drop_pending(&mut self) -> Vec<Change> {
+        let count = self.shown_pending().count();
+        self.pending.clear();
+        if count == 0 {
+            return Vec::new();
+        }
+        let start = self.shown.len();
+        vec![Change::Splice(start..start + count, 0)]
+    }
+
+    /// Changes caused by one event of the backend. Other events change nothing.
+    pub fn apply(&mut self, event: &AppEvent) -> Vec<Change> {
+        let mut changes = Vec::new();
+        match event {
+            AppEvent::SpeechStarted {
+                utterance,
+                channel,
+                started_at,
+            } => {
+                if !self.pending.iter().any(|p| p.utterance == *utterance) {
+                    let end = self.len();
+                    self.pending.push(Pending {
+                        utterance: *utterance,
+                        channel: *channel,
+                        started_at: *started_at,
+                        phase: Phase::Speaking,
+                    });
+                    if self.len() > end {
+                        changes.push(Change::Splice(end..end, 1));
+                    }
+                }
+            }
+            AppEvent::SpeechEnded { utterance, .. } | AppEvent::Transcribing { utterance, .. } => {
+                if let Some(pending) = self.pending.iter_mut().find(|p| p.utterance == *utterance)
+                    && pending.phase != Phase::Transcribing
+                {
+                    pending.phase = Phase::Transcribing;
+                    changes.extend(self.pending_row(*utterance).map(Change::Touch));
+                }
+            }
+            AppEvent::SegmentDropped { utterance, .. } => {
+                self.remove_pending(*utterance, &mut changes);
+            }
+            AppEvent::Message { message, utterance } => {
+                if let Some(utterance) = utterance {
+                    self.remove_pending(*utterance, &mut changes);
+                }
+                if self.insert(message.clone(), &mut changes) {
+                    let visible = passes(self.filter, message);
+                    self.hidden += usize::from(!visible);
+                    changes.push(Change::Arrived {
+                        id: message.id,
+                        visible,
+                    });
+                }
+            }
+            AppEvent::MessageUpdated(message) if self.message(message.id).is_some() => {
+                self.insert(message.clone(), &mut changes);
+            }
+            _ => {}
+        }
+        changes
+    }
+
+    fn remove_pending(&mut self, utterance: UtteranceId, changes: &mut Vec<Change>) {
+        if let Some(row) = self.pending_row(utterance) {
+            changes.push(Change::Splice(row..row + 1, 0));
+        }
+        self.pending.retain(|p| p.utterance != utterance);
+    }
+
+    /// Keeps the order of the ids. True when the message was not there before.
+    fn insert(&mut self, message: Arc<Message>, changes: &mut Vec<Change>) -> bool {
+        let id = message.id;
+        let visible = passes(self.filter, &message);
+        match self.messages.binary_search_by_key(&id, |m| m.id) {
+            Ok(ix) => {
+                self.messages[ix] = message.clone();
+                if let Some(row) = self.position(id) {
+                    self.shown[row] = message;
+                    changes.push(Change::Touch(row));
+                }
+                false
+            }
+            Err(ix) => {
+                self.messages.insert(ix, message.clone());
+                if visible && let Err(row) = self.shown.binary_search_by_key(&id, |m| m.id) {
+                    self.shown.insert(row, message);
+                    changes.push(Change::Splice(row..row, 1));
+                }
+                self.trim(changes);
+                true
+            }
+        }
+    }
+
+    fn trim(&mut self, changes: &mut Vec<Change>) {
+        if self.messages.len() <= MAX_MESSAGES {
+            return;
+        }
+        self.messages.drain(..TRIM);
+        let oldest = self.messages.first().map_or(0, |m| m.id);
+        let gone = self.shown.partition_point(|m| m.id < oldest);
+        if gone > 0 {
+            self.shown.drain(..gone);
+            changes.push(Change::Splice(0..gone, 0));
+        }
+    }
+
+    /// Runs a change and tells the views about it.
+    pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Self) -> Vec<Change>) {
+        let changes = change(self);
+        if changes.is_empty() {
+            return;
+        }
+        for change in changes {
+            cx.emit(change);
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use chrono::Utc;
+    use opencomm_core::{
+        events::DropReason,
+        model::{Language, NewMessage, SessionId, SystemMarker},
+    };
+
+    pub fn channel(number: u16) -> ChannelIndex {
+        ChannelIndex::new(number).unwrap()
+    }
+
+    pub fn message(id: MessageId, on: Option<u16>, text: &str) -> Message {
+        let mut message = NewMessage::system(SystemMarker::CaptureStarted, Utc::now(), text)
+            .into_message(id, SessionId::from_time(Utc::now(), 1));
+        if let Some(number) = on {
+            message.kind = opencomm_core::model::MessageKind::Speech;
+            message.marker = None;
+            message.channel = Some(channel(number));
+            message.sender = format!("Ch {number}");
+            message.language = Language::Es;
+        }
+        message
+    }
+
+    pub fn said(id: MessageId, on: u16, utterance: Option<u64>) -> AppEvent {
+        AppEvent::Message {
+            message: Arc::new(message(id, Some(on), "Sonido, ¿me copian?")),
+            utterance: utterance.map(UtteranceId),
+        }
+    }
+
+    pub fn started(utterance: u64, on: u16) -> AppEvent {
+        AppEvent::SpeechStarted {
+            utterance: UtteranceId(utterance),
+            channel: channel(on),
+            started_at: Utc::now(),
+        }
+    }
+
+    /// Applies the changes to a plain count, as the list widget does.
+    fn follow(count: &mut usize, changes: &[Change]) {
+        for change in changes {
+            match change {
+                Change::Splice(range, new) => {
+                    assert!(range.end <= *count, "{range:?} of {count}");
+                    *count = *count - range.len() + new;
+                }
+                Change::Touch(ix) => assert!(ix < count),
+                Change::Reset | Change::Arrived { .. } => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_replaces_its_pending_row() {
+        let mut log = ChatLog::default();
+        assert_eq!(log.apply(&started(1, 1)), [Change::Splice(0..0, 1)]);
+        assert_eq!(log.apply(&started(2, 2)), [Change::Splice(1..1, 1)]);
+        let transcribing = AppEvent::Transcribing {
+            utterance: UtteranceId(1),
+            channel: channel(1),
+        };
+        assert_eq!(log.apply(&transcribing), [Change::Touch(0)]);
+        assert_eq!(log.apply(&transcribing), []);
+        assert_eq!(
+            log.apply(&said(7, 1, Some(1))),
+            [
+                Change::Splice(0..1, 0),
+                Change::Splice(0..0, 1),
+                Change::Arrived {
+                    id: 7,
+                    visible: true
+                }
+            ]
+        );
+        assert!(matches!(log.row(0), Some(Row::Message(m)) if m.id == 7));
+        assert!(matches!(log.row(1), Some(Row::Pending(p)) if p.utterance == UtteranceId(2)));
+        let dropped = AppEvent::SegmentDropped {
+            utterance: UtteranceId(2),
+            channel: channel(2),
+            reason: DropReason::Filtered,
+        };
+        assert_eq!(log.apply(&dropped), [Change::Splice(1..2, 0)]);
+        assert_eq!((log.len(), log.row(1)), (1, None));
+    }
+
+    #[test]
+    fn the_filter_hides_other_channels_but_not_the_markers() {
+        let mut log = ChatLog::default();
+        log.load(vec![
+            message(1, None, "started"),
+            message(2, Some(1), "a"),
+            message(3, Some(2), "b"),
+        ]);
+        log.apply(&started(1, 1));
+        log.apply(&started(2, 2));
+        assert_eq!(log.set_filter(Some(channel(2))), [Change::Reset]);
+        assert_eq!(log.len(), 3);
+        assert_eq!(
+            log.apply(&said(4, 1, Some(1))),
+            [Change::Arrived {
+                id: 4,
+                visible: false
+            }]
+        );
+        assert_eq!((log.len(), log.hidden()), (3, 1));
+        log.apply(&said(5, 2, Some(2)));
+        assert_eq!((log.len(), log.hidden()), (3, 1));
+        log.set_filter(None);
+        assert_eq!((log.len(), log.hidden()), (5, 0));
+    }
+
+    #[test]
+    fn the_changes_always_match_the_rows() {
+        let mut log = ChatLog::default();
+        let mut count = 0;
+        for step in 0..400_u64 {
+            let on = (step % 3 + 1) as u16;
+            let event = match step % 5 {
+                0 | 1 => started(step, on),
+                2 => said(1000 - step / 5 * 2, on, Some(step - 2)),
+                3 => said(1001 + step, on, Some(step - 2)),
+                _ => said(1001 + step - 1, on, None),
+            };
+            follow(&mut count, &log.apply(&event));
+            assert_eq!(count, log.len(), "step {step}");
+            if step == 200 {
+                log.set_filter(Some(channel(2)));
+                count = log.len();
+            }
+        }
+        let ids: Vec<_> = log.messages.iter().map(|m| m.id).collect();
+        assert!(ids.is_sorted());
+        follow(&mut count, &log.drop_pending());
+        assert_eq!(count, log.len());
+    }
+
+    #[test]
+    fn a_flag_changes_one_row_and_unknown_messages_are_ignored() {
+        let mut log = ChatLog::default();
+        log.load((1..=3).map(|id| message(id, Some(1), "x")).collect());
+        let mut flagged = message(2, Some(1), "x");
+        flagged.flagged = true;
+        assert_eq!(
+            log.apply(&AppEvent::MessageUpdated(Arc::new(flagged))),
+            [Change::Touch(1)]
+        );
+        assert!(log.message(2).unwrap().flagged);
+        let unknown = AppEvent::MessageUpdated(Arc::new(message(9, Some(1), "x")));
+        assert_eq!(log.apply(&unknown), []);
+        // The same message again, as after lost events, is not new.
+        assert_eq!(log.apply(&said(3, 1, None)), [Change::Touch(2)]);
+    }
+
+    #[test]
+    fn the_oldest_rows_leave_when_the_log_is_very_long() {
+        let mut log = ChatLog::default();
+        let all = (1..=MAX_MESSAGES as u64).map(|id| message(id, Some(1), "x"));
+        log.load(all.collect());
+        let mut count = log.len();
+        assert_eq!(count, MAX_MESSAGES);
+        follow(
+            &mut count,
+            &log.apply(&said(MAX_MESSAGES as u64 + 1, 1, None)),
+        );
+        assert_eq!(count, log.len());
+        assert_eq!(count, MAX_MESSAGES + 1 - TRIM);
+        assert_eq!(log.latest(2).len(), 2);
+    }
+}
