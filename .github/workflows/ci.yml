@@ -59,12 +59,20 @@ jobs:
       - name: Probe paths and audio inputs
         run: cargo run --locked -p opencomm -- --probe
 
+      - name: App bundle
+        run: |
+          set -o pipefail
+          scripts/bundle-macos.sh 2>&1 | tee bundle.log
+
+      - name: Probe from the bundle
+        run: dist/OpenComm.app/Contents/MacOS/opencomm --probe
+
       # The job log is the full record. These annotations put the first compiler
       # errors on the check run itself so they can be read without opening it.
       - name: Surface compiler errors
         if: failure()
         run: |
-          for f in build.log test.log; do
+          for f in build.log test.log bundle.log; do
             [ -f "$f" ] || continue
             grep -n -A6 -E '^(error(\[E[0-9]+\])?:|thread .* panicked|test .* FAILED)' "$f" \
               | head -150 > excerpt.txt || true
@@ -100,11 +108,25 @@ jobs:
             libssl-dev libzstd-dev cmake g++ clang pkg-config
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
 
       - name: Build
         run: cargo build --workspace --locked
 
       - name: Test
         run: cargo test --workspace --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Probe paths and audio inputs
+        run: cargo run --locked -p opencomm -- --probe
+
+      - name: Test the bundle script
+        run: scripts/test-bundle.sh

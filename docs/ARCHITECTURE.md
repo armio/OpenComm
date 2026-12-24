@@ -23,8 +23,7 @@ Rules for dependencies:
   no other dependencies between library crates.
 - Only `main` in `opencomm` knows the concrete types and connects them.
 - Third-party versions are in `[workspace.dependencies]` of the root `Cargo.toml`, and nowhere else.
-- `opencomm-core` has one owner. If the contract lacks something, add it to your own crate first and
-  propose the change.
+- Types and logic that two crates need belong in `opencomm-core`.
 
 ## Data flow
 
@@ -104,18 +103,21 @@ message ids, keywords or files. It loads a model through `TranscriberLoader`, an
 until the new one is ready.
 
 **Speech to text.** `Transcriber` turns up to 30 s of audio into a `Transcript`, and runs the text
-filter itself: `rejected` is set when the text must not be shown. The registry in `opencomm-stt` is
-plain data. The default model is one constant, `opencomm_core::DEFAULT_MODEL_ID`.
+filter itself: `rejected` is set when the text must not be shown, and `unclear` when somebody spoke
+but the words are doubtful. `Transcriber::margins` says how much real audio the model wants around the
+speech; `vad.advanced` in the configuration wins. The registry in `opencomm-stt` is plain data. The default model is one constant, `opencomm_core::DEFAULT_MODEL_ID`.
 
 **Models.** `ModelCatalog` knows the files and the downloads. The engine knows what is loaded. The
 controller combines both into `ModelStatus` and `ModelInfo`.
 
 **Requests.** The UI, MCP, the command line and the socket all send the same `Request` and get a
 `Response` or an `ApiError` with a stable `ErrorCode`. The controller answers quickly and starts slow
-work elsewhere. `WaitForMessages` is answered in the task of the caller, never on the controller.
+work elsewhere: devices, alert tones, and everything that reads whole session files (`SessionReader`)
+run on their own threads. `WaitForMessages` is answered in the task of the caller, never on the controller.
 
 **AppBackend** is all that the UI sees: `request`, `subscribe`, `meters`, `config`. None of them
-blocks. A subscriber that is too slow gets `Lagged` and reads the status and the transcript again.
+blocks. A caller that awaits a `PendingReply` uses `wait_or` with a timer, so that a hanging
+controller becomes an error message. A subscriber that is too slow gets `Lagged` and reads the status and the transcript again.
 
 **Session log.** Each message is written and flushed before it is shown. GPUI gives the app only
 200 ms to quit, so nothing may wait for the end. Message ids only go up, also across restarts. When
@@ -159,20 +161,27 @@ UI --> UpdateConfig ---------------------+        |
 
 `main` connects the parts in this order:
 
-1. `cli::run`. It returns `RunApp` when the app must start.
+1. `cli::run`. It returns `RunApp` when the app must start. `--probe` and `--demo` end here.
 2. `AppPaths::create`, then `single_instance::acquire`. If the app already runs, send it `LaunchApp`
-   and exit.
+   and exit. Then the log file and the signal handlers, before any thread starts.
 3. `Meters::new`, `frame_channel`, and `inbox()`, which gives the event sinks.
 4. `CpalDevices`, `opencomm_platform::current`, `ModelStore::new`, `AudioCapture::new` with the
    `FrameSender`, and `Engine::spawn` with the `FrameReceiver` and `SpeechLoader`.
 5. `controller::spawn` with all of them. It loads the configuration, applies it to the engine, loads
    the model, and starts the capture if `input.auto_start` is on.
 6. `AgentServer::spawn` and `ConfigWatcher::spawn`.
-7. The GPUI main loop with the `ControllerHandle` as `Arc<dyn AppBackend>`.
+7. The GPUI main loop with the `ControllerHandle` as `Arc<dyn AppBackend>`. With `--headless` the main
+   thread waits for a signal instead.
+
+With `--input-file` a WAV file takes the place of the configured device. It starts when the model is
+loaded, because nothing gets lost while a file waits. It plays again and again, or only once with
+`--once`.
 
 To stop: drop the watcher, shut down the server, then `ControllerHandle::shutdown`. The controller
 stops the capture, shuts the engine down and closes the session. The steps have short time limits,
-because everything that matters is already on disk.
+because everything that matters is already on disk. This runs in the quit handler of GPUI, on SIGINT
+and on SIGTERM. The process then ends with `_exit`: a speech model stops only between two steps, and
+the destructors of its library must not run while it still works.
 
 ## Files
 
@@ -192,5 +201,8 @@ socket and says so.
 - `cargo test -p <crate>` runs everywhere, without a sound card, a display or a model.
 - Tests that need recorded speech read `OPENCOMM_TEST_CORPUS`. Tests that need a model read
   `OPENCOMM_TEST_MODELS`. Without them they print why they were skipped.
+- `scripts/e2e.py` runs the real app on the recorded sessions, uses the command line and MCP
+  meanwhile, and measures word errors, latency and processor time.
 - Recordings and models are never added to the repository.
+- `scripts/check-mac.sh` type-checks the macOS code on Linux.
 - GitHub Actions builds and tests on Apple Silicon and on Linux.
