@@ -20,7 +20,7 @@ libc.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSApplication", "NSDockTile", "NSPanel", "NSResponder", "NSView", "NSWindow"] }
 objc2-av-foundation = { workspace = true, features = ["block2", "AVCaptureDevice", "AVMediaFormat"] }
-objc2-foundation = { workspace = true, features = ["block2", "NSArray", "NSBundle", "NSError", "NSObject", "NSProcessInfo", "NSString"] }
+objc2-foundation = { workspace = true, features = ["block2", "NSArray", "NSBundle", "NSEnumerator", "NSError", "NSObject", "NSProcessInfo", "NSString"] }
 objc2-user-notifications = { workspace = true, features = [
     "block2", "bitflags", "UNNotificationContent", "UNNotificationRequest",
     "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter",

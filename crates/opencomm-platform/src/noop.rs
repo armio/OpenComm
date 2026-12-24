@@ -1,5 +1,6 @@
 //! A platform that does nothing and remembers what it was asked.
 
+use crate::alert::AlertPlayer;
 use opencomm_core::{
     events::AlertLevel,
     status::PermissionState,
@@ -9,6 +10,7 @@ use opencomm_core::{
     },
 };
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
@@ -26,23 +28,41 @@ pub enum PlatformCall {
     OpenFolder(PathBuf),
 }
 
-/// Calls are kept until [`take_calls`](Self::take_calls), the newest 1000 of them.
+/// Calls are kept until [`take_calls`](Self::take_calls), the newest [`MAX_CALLS`] of them.
+///
+/// The default object is silent. With an [`AlertPlayer`] it plays alert tones, because those work
+/// on every system.
 #[derive(Default)]
 pub struct NoopPlatform {
-    calls: Mutex<Vec<PlatformCall>>,
+    calls: Mutex<VecDeque<PlatformCall>>,
+    player: Option<AlertPlayer>,
 }
 
+const MAX_CALLS: usize = 1000;
+
 impl NoopPlatform {
+    pub fn with_alert_player(player: AlertPlayer) -> Self {
+        Self {
+            player: Some(player),
+            ..Self::default()
+        }
+    }
+
     pub fn take_calls(&self) -> Vec<PlatformCall> {
-        std::mem::take(&mut self.calls.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.calls.lock().unwrap_or_else(PoisonError::into_inner)).into()
     }
 
     fn record(&self, call: PlatformCall) {
-        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
-        if calls.len() >= 1000 {
-            calls.remove(0);
+        match &call {
+            // What people say on comms does not belong in the diagnostic log.
+            PlatformCall::Notify(n) => tracing::debug!(tag = n.tag, "no-op platform: Notify"),
+            call => tracing::debug!("no-op platform: {call:?}"),
         }
-        calls.push(call);
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        if calls.len() >= MAX_CALLS {
+            calls.pop_front();
+        }
+        calls.push_back(call);
     }
 }
 
@@ -79,9 +99,11 @@ impl Platform for NoopPlatform {
         self.record(PlatformCall::OpenSettings(pane));
     }
     fn play_alert_tone(&self, tone: AlertTone, done: Option<ToneCallback>) {
-        self.record(PlatformCall::PlayAlertTone(tone));
-        if let Some(done) = done {
-            done(Err(PlatformError::Unsupported));
+        self.record(PlatformCall::PlayAlertTone(tone.clone()));
+        match (&self.player, done) {
+            (Some(player), done) => player.play(tone, done),
+            (None, Some(done)) => done(Err(PlatformError::Unsupported)),
+            (None, None) => {}
         }
     }
     fn open_folder(&self, path: &Path) {
@@ -99,5 +121,40 @@ mod tests {
         platform.set_badge(3);
         assert_eq!(platform.take_calls(), [PlatformCall::SetBadge(3)]);
         assert!(platform.take_calls().is_empty());
+    }
+
+    #[test]
+    fn only_the_newest_calls_are_kept() {
+        let platform = NoopPlatform::default();
+        for unread in 0..MAX_CALLS as u32 + 5 {
+            platform.set_badge(unread);
+        }
+        let calls = platform.take_calls();
+        assert_eq!(calls.len(), MAX_CALLS);
+        assert_eq!(calls[0], PlatformCall::SetBadge(5));
+    }
+
+    #[test]
+    fn callbacks_always_run() {
+        let platform = NoopPlatform::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let tone = AlertTone {
+            level: AlertLevel::Normal,
+            device: "auto".into(),
+            volume: 1.0,
+        };
+        let tone_sender = sender.clone();
+        platform.play_alert_tone(
+            tone,
+            Some(Box::new(move |r| {
+                assert_eq!(r, Err(PlatformError::Unsupported));
+                tone_sender.send(()).unwrap();
+            })),
+        );
+        platform.request_microphone_permission(Box::new(move |state| {
+            assert!(state.allows_use());
+            sender.send(()).unwrap();
+        }));
+        assert_eq!(receiver.try_iter().count(), 2);
     }
 }
