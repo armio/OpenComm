@@ -374,7 +374,7 @@ fn confidence(tokens: &[tc::Token]) -> Option<f32> {
         .fold((0.0, 0u32), |(sum, n), t| {
             (sum + t.p.clamp(0.0, 1.0), n + 1)
         });
-    (count > 0).then(|| sum / count as f32)
+    (count > 0).then_some(sum / count as f32)
 }
 
 #[cfg(test)]

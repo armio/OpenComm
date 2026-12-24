@@ -424,7 +424,7 @@ impl AppState {
                 done_bytes,
                 total_bytes,
             } => {
-                let progress = (total_bytes > 0).then(|| done_bytes as f32 / total_bytes as f32);
+                let progress = (total_bytes > 0).then_some(done_bytes as f32 / total_bytes as f32);
                 if let Some(info) = self.models.iter_mut().find(|m| m.id == id) {
                     info.state = ModelState::Downloading;
                     info.progress = progress;

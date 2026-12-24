@@ -74,7 +74,7 @@ jobs:
         run: |
           for f in build.log test.log bundle.log; do
             [ -f "$f" ] || continue
-            grep -n -A6 -E '^(error(\[E[0-9]+\])?:|thread .* panicked|test .* FAILED)' "$f" \
+            grep -n -A12 -E '^(error(\[E[0-9]+\])?:|thread .* panicked|test .* FAILED)' "$f" \
               | head -150 > excerpt.txt || true
             if [ -s excerpt.txt ]; then
               {
@@ -107,8 +107,11 @@ jobs:
             libvulkan-dev libxcb1-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev \
             libssl-dev libzstd-dev cmake g++ clang pkg-config
 
-      - uses: dtolnay/rust-toolchain@stable
+      # The oldest supported version, rust-version in Cargo.toml. The macOS job uses the newest. A
+      # fixed version also keeps new lints from failing the build.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100"
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
