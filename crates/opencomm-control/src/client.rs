@@ -1,23 +1,165 @@
 //! Client of the Unix socket, for the command line, the MCP bridge and a second app start.
 
-use opencomm_core::{
-    api::{ApiResult, Request},
-    paths::AppPaths,
+use crate::{
+    protocol::{self, Call, MAX_ANSWER_BYTES, Origin},
+    replies,
 };
-use std::time::Duration;
+use opencomm_core::{
+    api::{ApiError, ApiResult, ConfigSchemaReply, ErrorCode, Request, Response},
+    config::{self, ConfigStore},
+    paths::AppPaths,
+    traits::AudioDevices,
+};
+use std::{
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 pub struct Client {
-    _private: (),
+    socket: PathBuf,
+    /// `None` after a failed call: a late answer must not be taken for the next one.
+    stream: Option<UnixStream>,
+    origin: Origin,
+}
+
+fn not_running(message: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorCode::AppNotRunning, message)
+        .hint("call launch_app, or on the command line: opencomm launch")
+}
+
+pub(crate) fn socket_path(paths: &AppPaths) -> Result<PathBuf, ApiError> {
+    paths.socket_file().map_err(|e| {
+        ApiError::new(
+            ErrorCode::AppNotRunning,
+            format!("the app cannot be reached: {e}"),
+        )
+        .hint("use a home folder with a shorter path, or MCP over HTTP")
+    })
+}
+
+pub(crate) fn connect_error(error: &io::Error) -> ApiError {
+    match error.kind() {
+        // Nobody listens on the socket of an app that crashed.
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            not_running("OpenComm is not running")
+        }
+        _ => ApiError::new(ErrorCode::Io, format!("control socket: {error}")),
+    }
+}
+
+pub(crate) fn lost(error: &io::Error) -> ApiError {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            ApiError::new(ErrorCode::Timeout, "the app did not answer in time")
+        }
+        _ => ApiError::new(
+            ErrorCode::Io,
+            format!("the connection to the app was lost: {error}"),
+        ),
+    }
 }
 
 impl Client {
     /// `app_not_running` when nothing listens on the socket.
-    pub fn connect(_paths: &AppPaths) -> Result<Self, opencomm_core::api::ApiError> {
-        unimplemented!("opencomm-control, phase 2")
+    pub fn connect(paths: &AppPaths) -> Result<Self, ApiError> {
+        Self::connect_as(paths, Origin::Cli)
+    }
+
+    fn connect_as(paths: &AppPaths, origin: Origin) -> Result<Self, ApiError> {
+        let socket = socket_path(paths)?;
+        let stream = UnixStream::connect(&socket).map_err(|e| connect_error(&e))?;
+        Ok(Self {
+            socket,
+            stream: Some(stream),
+            origin,
+        })
     }
 
     /// Blocks for at most `timeout`.
-    pub fn call(&mut self, _request: &Request, _timeout: Duration) -> ApiResult {
-        unimplemented!("opencomm-control, phase 2")
+    pub fn call(&mut self, request: &Request, timeout: Duration) -> ApiResult {
+        let line = protocol::encode(&Call {
+            client: self.origin,
+            request: request.clone(),
+        })?;
+        let mut stream = match self.stream.take() {
+            Some(stream) => stream,
+            None => UnixStream::connect(&self.socket).map_err(|e| connect_error(&e))?,
+        };
+        let answer = exchange(&mut stream, &line, timeout).map_err(|e| lost(&e))?;
+        if !answer.is_empty() {
+            self.stream = Some(stream);
+        }
+        protocol::decode_answer(&answer)
+    }
+}
+
+fn exchange(stream: &mut UnixStream, line: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    stream.set_write_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+    stream.write_all(line)?;
+    let (mut answer, mut chunk) = (Vec::new(), [0; 16 * 1024]);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        let n = match stream.read(&mut chunk) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            n => n?,
+        };
+        answer.extend_from_slice(&chunk[..n]);
+        // An empty or half answer means that the app went away.
+        if n == 0 {
+            answer.clear();
+            return Ok(answer);
+        }
+        if answer.ends_with(b"\n") {
+            return Ok(answer);
+        }
+        if answer.len() as u64 > MAX_ANSWER_BYTES {
+            return Err(io::Error::other("the answer is too long"));
+        }
+    }
+}
+
+/// What works while the app is closed: the configuration and the list of devices.
+pub(crate) fn offline(
+    paths: &AppPaths,
+    devices: &dyn AudioDevices,
+    origin: Origin,
+    request: &Request,
+) -> ApiResult {
+    let open = || {
+        paths
+            .create()
+            .map_err(|e| ApiError::new(ErrorCode::Io, e.to_string()))?;
+        let store = ConfigStore::open(paths);
+        protocol::read_only(origin, request, store.active())?;
+        Ok::<_, ApiError>(store)
+    };
+    match request {
+        Request::ListAudioDevices => Ok(Response::Devices(devices.list()?)),
+        Request::GetConfigSchema => Ok(Response::ConfigSchema(ConfigSchemaReply {
+            schema: config::json_schema(),
+        })),
+        Request::GetConfig => Ok(replies::config(&open()?)),
+        Request::UpdateConfig(update) => {
+            let change = open()?.update(update)?;
+            Ok(Response::Update(replies::update(&change)))
+        }
+        Request::SetInput(input) => {
+            let change = open()?.set_input(input)?;
+            Ok(Response::Update(replies::update(&change)))
+        }
+        Request::SetAlertsMuted(mute) => {
+            let change = open()?.update(&replies::mute_patch(mute.muted))?;
+            Ok(Response::Update(replies::update(&change)))
+        }
+        _ => Err(not_running(
+            "OpenComm is not running, so only the configuration and the list of devices work",
+        )),
     }
 }

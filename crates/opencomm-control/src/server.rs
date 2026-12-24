@@ -1,12 +1,50 @@
 //! The agent-control thread: Unix socket and MCP over HTTP.
 
-use crate::ControllerHandle;
-use opencomm_core::paths::AppPaths;
-use std::{io, os::unix::net::UnixListener, time::Duration};
+use crate::{
+    ControllerHandle,
+    controller::{Input, Source},
+    mcp::{Backend, McpServer},
+    protocol::{self, Answer, MAX_REQUEST_BYTES},
+    token,
+};
+use axum::{
+    extract::Request as HttpRequest,
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response as HttpResponse},
+};
+use opencomm_core::{
+    api::{ApiError, ErrorCode, Request},
+    config::McpConfig,
+    paths::AppPaths,
+    status::{McpHttpState, McpHttpStatus},
+};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+use std::{
+    io,
+    os::unix::net::UnixListener,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, UnixStream},
+    sync::Semaphore,
+};
+use tokio_util::sync::CancellationToken;
+
+const RETRY: Duration = Duration::from_secs(5);
+/// For answers that are being sent when the server moves or stops.
+const DRAIN: Duration = Duration::from_secs(1);
+const MAX_CONNECTIONS: usize = 128;
+const MAX_HTTP_BODY_BYTES: usize = 1 << 20;
 
 /// Dropping it stops the thread.
 pub struct AgentServer {
-    _private: (),
+    stop: CancellationToken,
+    finished: mpsc::Receiver<()>,
 }
 
 impl AgentServer {
@@ -14,14 +52,336 @@ impl AgentServer {
     /// long: HTTP still works then. A busy port is not an error; it is reported in the status and
     /// tried again every 5 s.
     pub fn spawn(
-        _handle: ControllerHandle,
-        _paths: &AppPaths,
-        _listener: Option<UnixListener>,
+        handle: ControllerHandle,
+        paths: &AppPaths,
+        listener: Option<UnixListener>,
     ) -> io::Result<Self> {
-        unimplemented!("opencomm-control, phase 2")
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let stop = CancellationToken::new();
+        let (done, finished) = mpsc::sync_channel(1);
+        let (stopped, paths) = (stop.clone(), paths.clone());
+        std::thread::Builder::new()
+            .name("agent-control".into())
+            .spawn(move || {
+                runtime.block_on(async {
+                    tokio::join!(
+                        serve_socket(&handle, &paths, listener, &stopped),
+                        supervise_http(&handle, &paths, &stopped),
+                    )
+                });
+                runtime.shutdown_background();
+                let _ = done.send(());
+            })?;
+        Ok(Self { stop, finished })
     }
 
-    pub fn shutdown(self, _timeout: Duration) {
-        unimplemented!("opencomm-control, phase 2")
+    pub fn shutdown(self, timeout: Duration) {
+        self.stop.cancel();
+        if self.finished.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+            tracing::warn!("the agent server did not stop within {timeout:?}");
+        }
     }
+}
+
+impl Drop for AgentServer {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+// ---------- Unix socket ----------
+
+async fn serve_socket(
+    handle: &ControllerHandle,
+    paths: &AppPaths,
+    listener: Option<UnixListener>,
+    stop: &CancellationToken,
+) {
+    let listener = match listener.map(|l| private(l, paths)) {
+        Some(Ok(listener)) => listener,
+        failed => {
+            let reason = match (failed, paths.socket_file()) {
+                (Some(Err(e)), _) => e.to_string(),
+                (_, Err(e)) => e.to_string(),
+                _ => "the socket could not be created".into(),
+            };
+            let error = ApiError::new(
+                ErrorCode::Io,
+                format!("the command line and the MCP bridge cannot reach the app: {reason}"),
+            )
+            .hint("use MCP over HTTP, or a home folder with a shorter path");
+            handle.send(Input::Problem(Source::Socket, Some(error)));
+            return;
+        }
+    };
+    let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let accepted = async {
+            // The semaphore is never closed.
+            let permit = limit.clone().acquire_owned().await.ok();
+            (permit, listener.accept().await)
+        };
+        let (permit, accepted) = tokio::select! {
+            accepted = accepted => accepted,
+            () = stop.cancelled() => return,
+        };
+        match accepted {
+            Ok((stream, _)) => {
+                let (handle, stop) = (handle.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(e) = connection(stream, &handle, &stop).await {
+                        tracing::debug!("control socket client: {e}");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::warn!("control socket: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+fn private(listener: UnixListener, paths: &AppPaths) -> io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(path) = paths.socket_file() {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    listener.set_nonblocking(true)?;
+    tokio::net::UnixListener::from_std(listener)
+}
+
+async fn connection(
+    stream: UnixStream,
+    handle: &ControllerHandle,
+    stop: &CancellationToken,
+) -> io::Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    loop {
+        let mut line = Vec::new();
+        (&mut reader)
+            .take(MAX_REQUEST_BYTES)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if line.is_empty() {
+            return Ok(());
+        }
+        let complete = line.ends_with(b"\n");
+        let answer = match protocol::decode_call(&line) {
+            Ok(call) => {
+                let waits = matches!(call.request, Request::WaitForMessages(_));
+                let answer = async {
+                    let config = handle.watch_config().borrow().clone();
+                    protocol::read_only(call.client, &call.request, &config)?;
+                    handle.call(call.request, stop.cancelled()).await
+                };
+                tokio::select! {
+                    answer = answer => answer,
+                    // Nobody reads the answer of this long poll any more.
+                    () = closed(&mut reader), if waits => return Ok(()),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        write
+            .write_all(&protocol::encode(&Answer::from(answer)).map_err(io::Error::other)?)
+            .await?;
+        // The rest of a line that is too long cannot be read as a request.
+        if !complete {
+            return Ok(());
+        }
+    }
+}
+
+/// Completes when the client is gone. A next request that is already there is not touched.
+async fn closed(reader: &mut (impl AsyncBufRead + Unpin)) {
+    if reader.fill_buf().await.is_ok_and(|data| !data.is_empty()) {
+        std::future::pending().await
+    }
+}
+
+// ---------- HTTP ----------
+
+/// What makes a new server necessary. `access` is read for each request instead.
+fn endpoint(config: &McpConfig) -> (bool, u16, bool) {
+    (config.enabled, config.port, config.require_token)
+}
+
+async fn supervise_http(handle: &ControllerHandle, paths: &AppPaths, stop: &CancellationToken) {
+    let report = |state, url: Option<&str>, detail: Option<String>| {
+        handle.send(Input::McpHttp(McpHttpStatus {
+            state,
+            url: url.map(ToOwned::to_owned),
+            detail,
+        }));
+    };
+    let mut configs = handle.watch_config();
+    while !stop.is_cancelled() {
+        let current = endpoint(&configs.borrow_and_update().mcp);
+        let (enabled, port, require_token) = current;
+        let changed = async {
+            // An error means that the controller is gone: wait for `stop` then.
+            if configs
+                .wait_for(|c| endpoint(&c.mcp) != current)
+                .await
+                .is_err()
+            {
+                stop.cancelled().await;
+            }
+        };
+        tokio::pin!(changed);
+        if !enabled {
+            report(McpHttpState::Disabled, None, None);
+            tokio::select! { () = &mut changed => {}, () = stop.cancelled() => {} }
+            continue;
+        }
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        // Before "listening" is reported, so that a client finds the token file.
+        let guard = if require_token {
+            token::load_or_create(paths).map(|token| {
+                let paths = paths.clone();
+                Some(Arc::new(TokenGuard { token, paths }))
+            })
+        } else {
+            Ok(None)
+        };
+        let bound = match guard {
+            Ok(guard) => TcpListener::bind(("127.0.0.1", port))
+                .await
+                .map(|listener| (listener, guard)),
+            Err(e) => Err(io::Error::other(format!("token file: {e}"))),
+        };
+        let failure = match bound {
+            Ok((listener, guard)) => {
+                report(McpHttpState::Listening, Some(&url), None);
+                // `closing` stops new connections and ends the long polls; the answers still go out,
+                // also the one to the update_config that caused all this. `kill` cuts what is left.
+                let (closing, kill) = (CancellationToken::new(), CancellationToken::new());
+                let server = serve_http(
+                    listener,
+                    handle.clone(),
+                    guard,
+                    closing.clone(),
+                    kill.clone(),
+                );
+                tokio::pin!(server);
+                tokio::select! {
+                    result = &mut server => result.err().map(|e| e.to_string()),
+                    () = async { tokio::select! {
+                        () = &mut changed => {}
+                        () = stop.cancelled() => {}
+                    } } => {
+                        closing.cancel();
+                        if tokio::time::timeout(DRAIN, &mut server).await.is_err() {
+                            kill.cancel();
+                            let _ = tokio::time::timeout(DRAIN, &mut server).await;
+                        }
+                        continue;
+                    }
+                }
+            }
+            // Never another port: clients are registered with this address.
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                let detail = format!(
+                    "another program uses port {port}; trying again every {} s. The MCP bridge and the command line still work. Set mcp.port to use another port",
+                    RETRY.as_secs()
+                );
+                report(McpHttpState::PortBusy, None, Some(detail));
+                None
+            }
+            Err(e) => Some(format!("127.0.0.1:{port}: {e}")),
+        };
+        if let Some(reason) = failure {
+            tracing::error!("MCP over HTTP: {reason}");
+            report(McpHttpState::Error, None, Some(reason));
+        }
+        tokio::select! {
+            () = &mut changed => {}
+            () = stop.cancelled() => {}
+            () = tokio::time::sleep(RETRY) => {}
+        }
+    }
+    report(McpHttpState::Disabled, None, None);
+}
+
+async fn serve_http(
+    listener: TcpListener,
+    handle: ControllerHandle,
+    guard: Option<Arc<TokenGuard>>,
+    closing: CancellationToken,
+    kill: CancellationToken,
+) -> io::Result<()> {
+    // The Host header must be localhost, 127.0.0.1 or ::1 by default, against DNS rebinding.
+    let config = StreamableHttpServerConfig::default()
+        // Without sessions, clients survive a restart of the app.
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_max_request_body_bytes(MAX_HTTP_BODY_BYTES)
+        // The list of allowed origins is empty: a request from a web page is refused.
+        .enforce_origin_validation()
+        .with_cancellation_token(kill);
+    let backend = Backend::App {
+        handle,
+        closing: closing.clone(),
+    };
+    let service = StreamableHttpService::new(
+        move || Ok(McpServer::new(backend.clone())),
+        LocalSessionManager::default().into(),
+        config,
+    );
+    let router = axum::Router::new()
+        .route_service("/mcp", service)
+        .layer(middleware::from_fn(
+            move |request: HttpRequest, next: Next| {
+                let guard = guard.clone();
+                async move {
+                    match guard {
+                        Some(guard) if !guard.allows(&request) => unauthorized(),
+                        _ => next.run(request).await,
+                    }
+                }
+            },
+        ));
+    axum::serve(listener, router)
+        .with_graceful_shutdown(closing.cancelled_owned())
+        .await
+}
+
+struct TokenGuard {
+    /// Used while the file is missing or damaged.
+    token: String,
+    paths: AppPaths,
+}
+
+impl TokenGuard {
+    fn allows(&self, request: &HttpRequest) -> bool {
+        let given = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token.trim());
+        let Some(given) = given else {
+            return false;
+        };
+        // Read each time: a user who replaces the file shuts out the old token at once.
+        match token::load(&self.paths) {
+            Some(token) => token::matches(given, &token),
+            None => token::matches(given, &self.token),
+        }
+    }
+}
+
+fn unauthorized() -> HttpResponse {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        "missing or wrong token; see: opencomm mcp token",
+    )
+        .into_response()
 }
