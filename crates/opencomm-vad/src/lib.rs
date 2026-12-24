@@ -1,15 +1,16 @@
 //! Voice activity detection and utterance segmentation on 16 kHz mono audio.
 //!
-//! Report: `vad.md`. Only `opencomm-engine` uses this crate.
-//!
-//! What to build, by moving the spike into these modules:
-//! - `silero`: Silero v5.1.2 in Rust, weights compiled in from `assets/ggml-silero-v5.1.2.bin` (MIT)
-//! - `detector`: the `FrameVad` trait, `FusedVad` (Silero with earshot), and `EarshotVad`, the
-//!   fallback when the weights cannot be read
-//! - [`segmenter`]: [`SegmenterConfig`] and the state machine `Segmenter`, one per channel
-//!
-//! No threads, no locks and no files here. It allocates, so it never runs in the audio callback.
+//! One [`Segmenter`] per channel, with a detector from [`Detectors`]. No threads, no locks and no
+//! files here. It allocates, so it never runs in the audio callback. Only `opencomm-engine` uses
+//! this crate.
 
-pub mod segmenter;
+mod detector;
+mod segmenter;
+mod silero;
 
-pub use segmenter::SegmenterConfig;
+pub use detector::{Detectors, EarshotVad, FrameVad, FusedVad};
+pub use segmenter::{DiscardReason, Segment, Segmenter, SegmenterConfig, VadEvent};
+pub use silero::{SileroError, SileroModel, SileroVad};
+
+/// Every sample position and duration in this crate is counted at this rate.
+pub const SAMPLE_RATE: u32 = opencomm_core::SAMPLE_RATE_HZ;
