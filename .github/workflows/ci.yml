@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Toolchain versions
+        run: |
+          sw_vers
+          uname -m
+          rustc -V
+          cargo -V
+          cmake --version | head -1
+          xcodebuild -version || true
+          xcrun --find metal || echo "metal compiler not found via xcrun"
+
+      - name: Build
+        run: |
+          set -o pipefail
+          cargo build --workspace --locked 2>&1 | tee build.log
+
+      - name: Test
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee test.log
+
+      - name: Probe audio and speech stacks
+        run: cargo run --locked -p opencomm -- --probe
+
+      # The job log is the full record. These annotations put the first compiler
+      # errors on the check run itself so they can be read without opening it.
+      - name: Surface compiler errors
+        if: failure()
+        run: |
+          for f in build.log test.log; do
+            [ -f "$f" ] || continue
+            grep -n -A6 -E '^(error(\[E[0-9]+\])?:|thread .* panicked|test .* FAILED)' "$f" \
+              | head -150 > excerpt.txt || true
+            if [ -s excerpt.txt ]; then
+              {
+                echo "### First errors in $f"
+                echo '```'
+                cat excerpt.txt
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              grep -E '^[0-9]+:(error|thread|test)' excerpt.txt | head -10 | while IFS= read -r line; do
+                echo "::error title=${f}::${line}"
+              done
+            fi
+          done
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libxcb1-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev \
+            libssl-dev libzstd-dev cmake clang pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
