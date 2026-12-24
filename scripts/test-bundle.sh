@@ -3,6 +3,8 @@
 # app folder that it assembles.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Settings of the caller change the calls that this test expects.
+unset TRANSCRIBE_CMAKE_ARGS SIGN_IDENTITY CARGO_FEATURES FOREIGN_LIBRARY
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
