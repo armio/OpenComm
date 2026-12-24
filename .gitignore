@@ -5,4 +5,6 @@
 /models
 *.ggml
 *.bin
+*.gguf
+*.wav
 !crates/**/assets/**

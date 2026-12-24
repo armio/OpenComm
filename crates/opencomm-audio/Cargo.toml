@@ -1,0 +1,27 @@
+[package]
+name = "opencomm-audio"
+description = "OpenComm audio capture: device input, ring buffer, meters, 16 kHz conversion, supervisor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+opencomm-core.workspace = true
+chrono.workspace = true
+cpal.workspace = true
+hound.workspace = true
+rtrb.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# Device list change listener, and the test for the internal speakers.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-audio = { workspace = true, features = ["AudioHardware", "objc2-core-audio-types"] }
+objc2-core-foundation = { workspace = true, features = ["CFString"] }
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/opencomm"]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,6 +8,74 @@ edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/armio/OpenComm"
+
+# Every third-party dependency is listed here once. Member crates use `workspace = true` and may
+# add features, but never another version.
+[workspace.dependencies]
+opencomm-core = { path = "crates/opencomm-core" }
+opencomm-audio = { path = "crates/opencomm-audio" }
+opencomm-vad = { path = "crates/opencomm-vad" }
+opencomm-engine = { path = "crates/opencomm-engine" }
+opencomm-stt = { path = "crates/opencomm-stt" }
+opencomm-control = { path = "crates/opencomm-control" }
+opencomm-platform = { path = "crates/opencomm-platform" }
+
+# Data, errors, logging
+anyhow = "1"
+async-channel = "2.5"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "serde", "std"] }
+schemars = "1.2" # rmcp 3 needs 1.x
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+
+# Files and configuration
+dirs = "6"
+notify = "9"
+tempfile = "3"
+toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
+
+# Audio
+cpal = "0.18.2"
+hound = "3.5.1"
+rtrb = "0.3.6"
+
+# Voice detection and speech to text
+earshot = "2.0.0"
+sha2 = "0.11"
+transcribe-cpp = "=0.6.0" # the default feature "metal" does nothing on Linux
+ureq = { version = "3.3", default-features = false, features = ["rustls", "platform-verifier"] }
+
+# Agent control
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+clap = { version = "4.6", features = ["derive"] }
+getrandom = "0.4"
+rmcp = { version = "3.17", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+subtle = "2.6"
+tokio = { version = "1", features = ["rt", "net", "io-util", "io-std", "sync", "time", "macros"] }
+tokio-util = "0.7"
+
+# User interface
+gpui = "0.3.0"
+gpui-component = "1.1.0" # never enable "speech": it pulls in cpal 0.15
+gpui-kit-assets = "1.1.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] } # without font-kit macOS draws no text
+
+# macOS
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+libc = "0.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 3

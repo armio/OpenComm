@@ -1,0 +1,617 @@
+//! The configuration that users and agents edit.
+//!
+//! The doc comments of the fields end up in the JSON Schema, so they are written for the person or
+//! the agent who edits the file. Every key is optional and has a default. Unknown keys are errors.
+//!
+//! How a change travels: [`ConfigStore`] validates and saves it, the controller hands the new
+//! configuration to the capture, the engine and the MCP server, and publishes
+//! `AppEvent::ConfigChanged` to the UI.
+
+mod store;
+
+pub use store::{ConfigChange, ConfigStore, ConfigStoreError, ReloadOutcome, atomic_write};
+
+use crate::{DEFAULT_MODEL_ID, MAX_CHANNELS, model::ChannelIndex};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+
+/// Raise it only for incompatible changes, together with a migration step in [`from_value`].
+pub const CONFIG_VERSION: u32 = 1;
+
+/// Value of `alerts.sound.device` that means the internal speakers of the Mac and nothing else.
+pub const AUTO_OUTPUT: &str = "auto";
+
+pub const DEFAULT_MCP_PORT: u16 = 47823;
+pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
+pub const MAX_KEYWORDS: usize = 100;
+pub const MAX_VOCABULARY: usize = 200;
+
+/// OpenComm configuration (config.toml). Every key is optional; missing keys take the default.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Config format version. Leave at 1.
+    pub version: u32,
+    pub input: InputConfig,
+    pub transcription: TranscriptionConfig,
+    pub vad: VadConfig,
+    pub alerts: AlertsConfig,
+    pub logging: LoggingConfig,
+    pub ui: UiConfig,
+    pub mcp: McpConfig,
+    /// Input channels to transcribe. Each one is a sender in the chat log.
+    #[schemars(length(max = 128))]
+    pub channels: Vec<ChannelConfig>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            input: Default::default(),
+            transcription: Default::default(),
+            vad: Default::default(),
+            alerts: Default::default(),
+            logging: Default::default(),
+            ui: Default::default(),
+            mcp: Default::default(),
+            channels: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn channel(&self, index: ChannelIndex) -> Option<&ChannelConfig> {
+        self.channels.iter().find(|c| c.index == index)
+    }
+
+    pub fn enabled_channels(&self) -> impl Iterator<Item = &ChannelConfig> {
+        self.channels.iter().filter(|c| c.enabled)
+    }
+
+    /// Identifies the content: equal configurations have equal revisions, also in another process
+    /// or after a restart. Compare it only for equality. It stays below 2^48, so that JavaScript
+    /// clients read it exactly.
+    pub fn revision(&self) -> u64 {
+        // FNV-1a: stable across Rust versions, unlike the hasher of the standard library.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in self.to_value().to_string().bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        (hash ^ (hash >> 48)) & 0xffff_ffff_ffff
+    }
+
+    /// As JSON, defaults included. This is what `get_config` returns.
+    pub fn to_value(&self) -> Value {
+        // Serializing plain data with string keys cannot fail.
+        serde_json::to_value(self).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct InputConfig {
+    /// Input device: the exact `id` (preferred, stable) or `name` from list_audio_devices. Unset = no device chosen yet; the app never guesses and never changes to another device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Start capturing when the app launches.
+    pub auto_start: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelConfig {
+    /// Input channel number, 1-based (1 = first input of the device, as printed on the hardware or in Dante Controller).
+    pub index: ChannelIndex,
+    /// Sender name shown in the chat log, for example "Stage Manager". Must be unique (case-insensitive).
+    #[schemars(length(min = 1, max = 40))]
+    pub name: String,
+    /// "#RRGGBB". Unset = automatic color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"^#[0-9A-Fa-f]{6}$"))]
+    pub color: Option<String>,
+    /// false keeps the channel configured but does not transcribe it.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// false: messages of this channel never raise an alert. They still appear in the log.
+    #[serde(default = "yes")]
+    pub alerts: bool,
+    /// Ignore everything quieter than this level in dBFS, -100 to -10. Raise it above the level of music that bleeds into this channel. Unset = chosen by vad.sensitivity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = -100.0, max = -10.0))]
+    pub gate_dbfs: Option<f64>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl ChannelConfig {
+    /// An enabled channel with default settings.
+    pub fn new(index: ChannelIndex, name: impl Into<String>) -> Self {
+        Self {
+            index,
+            name: name.into(),
+            color: None,
+            enabled: true,
+            alerts: true,
+            gate_dbfs: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TranscriptionConfig {
+    /// Model id from list_models. Spanish, English and sentences that mix both need no language setting. If the model is not downloaded, the previous model stays in use until download_model finishes.
+    pub model: String,
+    /// Names, cue words and gear that the speech model should prefer when it hears something close, most important first.
+    #[schemars(length(max = 200))]
+    pub vocabulary: Vec<String>,
+    /// CPU threads for speech recognition, 1 to 16. The graphics processor does most of the work on a Mac.
+    #[schemars(range(min = 1, max = 16))]
+    pub threads: u16,
+}
+
+impl Default for TranscriptionConfig {
+    fn default() -> Self {
+        Self {
+            model: DEFAULT_MODEL_ID.to_owned(),
+            vocabulary: Vec::new(),
+            threads: 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VadPreset {
+    /// A message ends after 0.7 s of silence.
+    #[default]
+    Default,
+    /// A message ends after 0.4 s of silence. Better when several people answer each other quickly on one channel, but splits more sentences.
+    PartyLine,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct VadConfig {
+    /// Speech detection sensitivity, 0 (only clear speech) to 100 (catch everything). Below 25 real messages get lost.
+    #[schemars(range(min = 0, max = 100))]
+    pub sensitivity: u8,
+    pub preset: VadPreset,
+    /// Fine tuning. Each value replaces the one chosen by sensitivity and preset.
+    #[serde(skip_serializing_if = "VadAdvanced::is_empty")]
+    pub advanced: VadAdvanced,
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self {
+            sensitivity: 50,
+            preset: VadPreset::Default,
+            advanced: VadAdvanced::default(),
+        }
+    }
+}
+
+/// Applied in this order: sensitivity, preset, these values, then `channels[].gate_dbfs`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct VadAdvanced {
+    /// Probability of speech needed to begin a message, 0.05 to 0.99.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.05, max = 0.99))]
+    pub open_threshold: Option<f64>,
+    /// Probability needed to keep it going, 0.01 to open_threshold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.01, max = 0.99))]
+    pub close_threshold: Option<f64>,
+    /// Shortest speech that counts, in milliseconds. Above 128, short commands such as "go" get lost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 32, max = 1000))]
+    pub min_speech_ms: Option<u32>,
+    /// Audio kept from before the speech, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 1000))]
+    pub pre_roll_ms: Option<u32>,
+    /// Audio kept after the speech, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 1000))]
+    pub post_roll_ms: Option<u32>,
+    /// Silence that ends a message, in milliseconds. Adds the same delay to every message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 100, max = 5000))]
+    pub close_silence_ms: Option<u32>,
+    /// Longest message, in milliseconds. Continuous speech is cut here and goes on in the next message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 2000, max = 29000))]
+    pub max_segment_ms: Option<u32>,
+    /// How far speech must stand out from steady background noise to begin a message, in dB. 6 helps with constant music bleed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 30.0))]
+    pub min_snr_db: Option<f64>,
+}
+
+impl VadAdvanced {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// In the file either `"audio"` or `{ word = "FOH", aliases = ["front of house"] }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "KeywordRepr", into = "KeywordRepr")]
+#[schemars(with = "KeywordRepr")]
+pub struct Keyword {
+    pub word: String,
+    pub aliases: Vec<String>,
+}
+
+impl Keyword {
+    pub fn new(word: impl Into<String>) -> Self {
+        Self {
+            word: word.into(),
+            aliases: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    untagged,
+    expecting = "a keyword must be a text or a table with `word` and optional `aliases`"
+)]
+enum KeywordRepr {
+    /// A word or phrase.
+    Word(String),
+    WithAliases(KeywordTable),
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct KeywordTable {
+    /// The keyword as shown to the user.
+    word: String,
+    /// Other spellings that count as this keyword, for example what the speech model writes by mistake.
+    #[serde(default)]
+    aliases: Vec<String>,
+}
+
+impl From<KeywordRepr> for Keyword {
+    fn from(repr: KeywordRepr) -> Self {
+        match repr {
+            KeywordRepr::Word(word) => Self::new(word),
+            KeywordRepr::WithAliases(KeywordTable { word, aliases }) => Self { word, aliases },
+        }
+    }
+}
+
+impl From<Keyword> for KeywordRepr {
+    fn from(Keyword { word, aliases }: Keyword) -> Self {
+        if aliases.is_empty() {
+            Self::Word(word)
+        } else {
+            Self::WithAliases(KeywordTable { word, aliases })
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlertsConfig {
+    /// Flash the window on every new message.
+    pub visual: bool,
+    /// Show a macOS notification (without sound) on every new message.
+    pub notification: bool,
+    /// Bounce the Dock icon and show the number of unread messages on it.
+    pub dock: bool,
+    /// Silences sound, notifications and the Dock bounce. The flash and the unread count stay.
+    pub muted: bool,
+    /// Words that raise the stronger alert: a text, or a table with word and aliases. Matches whole words, ignores case, accents and punctuation, so FOH also matches F-O-H and F.O.H.
+    #[schemars(length(max = 100))]
+    pub keywords: Vec<Keyword>,
+    pub sound: SoundConfig,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            visual: true,
+            notification: true,
+            dock: true,
+            muted: false,
+            keywords: vec![
+                Keyword::new("audio"),
+                Keyword::new("sonido"),
+                Keyword {
+                    word: "FOH".to_owned(),
+                    // What the speech model sometimes writes for the spoken letters.
+                    aliases: vec!["front of house".to_owned(), "iPhone H".to_owned()],
+                },
+            ],
+            sound: SoundConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoundConfig {
+    /// Play a sound on new messages.
+    pub enabled: bool,
+    /// Output for the alert sound: "auto", or an id or exact name from list_audio_devices. "auto" uses only the built-in speakers of the Mac. If the device is missing there is no sound: the app never plays on the system default output, because it may feed the PA.
+    pub device: String,
+    /// 0.0 to 1.0.
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub volume: f64,
+}
+
+impl Default for SoundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            device: AUTO_OUTPUT.to_owned(),
+            volume: 0.5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Jsonl,
+    Txt,
+    Csv,
+    Srt,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    /// Files written during each session. jsonl is always written, because the app reads it back.
+    pub formats: Vec<LogFormat>,
+    /// Save the audio of each message as a WAV file. Uses about 2 MB per minute of speech.
+    pub save_audio_clips: bool,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            formats: vec![LogFormat::Jsonl, LogFormat::Txt],
+            save_audio_clips: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLanguage {
+    /// The language of the system.
+    #[default]
+    Auto,
+    En,
+    Es,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum TimeFormat {
+    #[default]
+    #[serde(rename = "24h")]
+    H24,
+    #[serde(rename = "12h")]
+    H12,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    /// Size of all text, 1.0 = normal.
+    #[schemars(range(min = 0.5, max = 4.0))]
+    pub font_scale: f64,
+    /// Language of the buttons and labels. Does not change the transcription.
+    pub language: UiLanguage,
+    /// Keep the main window above other apps.
+    pub always_on_top: bool,
+    /// Show a small second window with the newest messages above other apps.
+    pub compact_overlay: bool,
+    pub time_format: TimeFormat,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            font_scale: 1.0,
+            language: UiLanguage::Auto,
+            always_on_top: false,
+            compact_overlay: false,
+            time_format: TimeFormat::H24,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAccess {
+    /// Agents can read and change everything.
+    #[default]
+    Full,
+    /// Agents can only use the tools that change nothing.
+    ReadOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// Serve MCP over HTTP on 127.0.0.1. The stdio bridge and the command line use a private Unix socket and work either way.
+    pub enabled: bool,
+    #[schemars(range(min = 1024, max = 65535))]
+    pub port: u16,
+    /// Require "Authorization: Bearer <token>" on HTTP. The token is in the mcp-token file beside config.toml, never in this file.
+    pub require_token: bool,
+    /// Applies to HTTP and to the stdio bridge, not to the command line.
+    pub access: McpAccess,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: DEFAULT_MCP_PORT,
+            require_token: true,
+            access: McpAccess::Full,
+        }
+    }
+}
+
+/// What a configuration change does to a running show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigEffect {
+    /// The input device is reopened: about a second of audio is missed.
+    CaptureRestart,
+    /// The speech model is loaded again. The old one stays in use until then.
+    ModelReload,
+    /// HTTP clients must connect again.
+    McpRestart,
+}
+
+/// One problem, addressed by its path in the configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigIssue {
+    /// For example "channels[1].name". "." means the whole document.
+    pub path: String,
+    pub message: String,
+    /// 1-based line in config.toml, when the problem is in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+impl ConfigIssue {
+    pub fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+            line: None,
+        }
+    }
+}
+
+impl fmt::Display for ConfigIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(line) = self.line {
+            write!(f, "line {line}: ")?;
+        }
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
+/// Checks everything that the types cannot express, and returns every problem, not only the first.
+///
+/// - `channels`: at most [`MAX_CHANNELS`]; no index twice; names 1 to [`MAX_CHANNEL_NAME_CHARS`]
+///   characters after trimming and unique without regard to case; `color` like `#RRGGBB`;
+///   `gate_dbfs` -100 to -10
+/// - numbers inside the ranges of their schema; `close_threshold` not above `open_threshold`
+///   (compared after both defaults are applied); NaN and infinity are errors
+/// - `input.device`, `alerts.sound.device` and `transcription.model` not blank when set. Whether a
+///   device is connected or a model is known is not checked here
+/// - at most [`MAX_KEYWORDS`] keywords, no blank word or alias, and each must contain a letter or
+///   a digit; at most [`MAX_VOCABULARY`] entries in the vocabulary, none blank, each on one line
+/// - `logging.formats` without duplicates
+pub fn validate(config: &Config) -> Vec<ConfigIssue> {
+    let _ = (config, MAX_CHANNELS);
+    unimplemented!("opencomm-core, phase 2")
+}
+
+/// Things that are valid but probably not wanted: no input device, no enabled channel, sensitivity
+/// below 25, HTTP without a token, read-only access, sound enabled while alerts are muted.
+pub fn warnings(config: &Config) -> Vec<String> {
+    let _ = config;
+    unimplemented!("opencomm-core, phase 2")
+}
+
+/// Untyped document to validated configuration. Files and patches both go through here, so both
+/// give the same errors. Runs the migrations, refuses a newer `version`, and names the path of a
+/// type error or an unknown key.
+pub fn from_value(value: Value) -> Result<Config, Vec<ConfigIssue>> {
+    let _ = value;
+    unimplemented!("opencomm-core, phase 2")
+}
+
+/// Text of `config.toml` to validated configuration. Every issue has a line number where the path,
+/// or its closest parent, exists in the text.
+pub fn parse_toml(text: &str) -> Result<Config, Vec<ConfigIssue>> {
+    let _ = text;
+    unimplemented!("opencomm-core, phase 2")
+}
+
+/// A complete, commented-by-schema file: a `#:schema` line, then every key. Never writes
+/// `channels = []`, because a `[[channels]]` added by hand would then be a duplicate key.
+pub fn render_toml(config: &Config) -> String {
+    let _ = config;
+    unimplemented!("opencomm-core, phase 2")
+}
+
+/// RFC 7396: objects merge key by key, null removes, everything else replaces.
+pub fn merge_patch(target: &mut Value, patch: &Value) {
+    let _ = (target, patch);
+    unimplemented!("opencomm-core, phase 2")
+}
+
+/// JSON Schema of [`Config`].
+pub fn json_schema() -> Value {
+    schemars::schema_for!(Config).to_value()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_survive_a_json_round_trip() {
+        let config = Config::default();
+        let back: Config = serde_json::from_value(config.to_value()).unwrap();
+        assert_eq!(back, config);
+        assert_eq!(serde_json::from_str::<Config>("{}").unwrap(), config);
+    }
+
+    #[test]
+    fn the_revision_depends_only_on_the_content() {
+        let mut config = Config::default();
+        let before = config.revision();
+        assert_eq!(before, Config::default().revision());
+        assert!(before < 1 << 48);
+        config.alerts.muted = true;
+        assert_ne!(config.revision(), before);
+    }
+
+    #[test]
+    fn keywords_are_texts_or_tables() {
+        let json = r#"{"keywords":["audio",{"word":"FOH","aliases":["iPhone H"]}]}"#;
+        let alerts: AlertsConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(alerts.keywords[0], Keyword::new("audio"));
+        assert_eq!(alerts.keywords[1].aliases, ["iPhone H"]);
+        let value = serde_json::to_value(&alerts).unwrap();
+        assert_eq!(value["keywords"][0], "audio");
+        assert_eq!(value["keywords"][1]["word"], "FOH");
+
+        let error = serde_json::from_str::<AlertsConfig>(r#"{"keywords":[3]}"#).unwrap_err();
+        assert!(error.to_string().contains("a keyword must be"), "{error}");
+    }
+
+    #[test]
+    fn the_schema_describes_ranges_and_keywords() {
+        let schema = json_schema().to_string();
+        for part in ["\"maximum\":128", "aliases", "party-line", "12h"] {
+            assert!(schema.contains(part), "{part} is missing in {schema}");
+        }
+    }
+
+    #[test]
+    fn unknown_keys_are_errors() {
+        assert!(serde_json::from_str::<Config>(r#"{"alert":{}}"#).is_err());
+        assert!(serde_json::from_str::<Config>(r#"{"vad":{"advanced":{"x":1}}}"#).is_err());
+    }
+}

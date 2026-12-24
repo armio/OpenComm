@@ -18,12 +18,15 @@ Spanish and English, and shows it as a chat log you can glance at while mixing.
 
 ## Building
 
-Requires Rust 1.100 or newer.
+Requires Rust 1.100 or newer, CMake and a C++ compiler. The app needs macOS 14.2 or newer. It also
+builds and runs on Linux, which is used for development and tests.
 
 ```sh
 cargo build --release
-cargo run -p opencomm -- --probe   # print what the audio and speech stacks report
+cargo run -p opencomm -- --probe   # print the audio inputs without a window
 ```
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the code is organized.
 
 ## License
 

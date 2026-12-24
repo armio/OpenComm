@@ -1,0 +1,20 @@
+[package]
+name = "opencomm-engine"
+description = "OpenComm pipeline: segmentation per channel, transcription queue, engine events"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chrono.workspace = true
+opencomm-core.workspace = true
+opencomm-vad.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hound.workspace = true
+serde.workspace = true
+serde_json.workspace = true

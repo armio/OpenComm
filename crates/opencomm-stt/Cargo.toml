@@ -1,0 +1,22 @@
+[package]
+name = "opencomm-stt"
+description = "OpenComm speech to text: engine, model registry, downloader, transcript filter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+opencomm-core.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+transcribe-cpp.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+hound.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
