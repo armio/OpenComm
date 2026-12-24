@@ -7,14 +7,18 @@
 //! configuration to the capture, the engine and the MCP server, and publishes
 //! `AppEvent::ConfigChanged` to the UI.
 
+mod check;
+mod document;
 mod store;
 
+pub use check::{from_value, validate, warnings};
+pub use document::{parse_toml, render_toml};
 pub use store::{ConfigChange, ConfigStore, ConfigStoreError, ReloadOutcome, atomic_write};
 
-use crate::{DEFAULT_MODEL_ID, MAX_CHANNELS, model::ChannelIndex};
+use crate::{DEFAULT_MODEL_ID, model::ChannelIndex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fmt;
 
 /// Raise it only for incompatible changes, together with a migration step in [`from_value`].
@@ -147,7 +151,7 @@ impl ChannelConfig {
 pub struct TranscriptionConfig {
     /// Model id from list_models. Spanish, English and sentences that mix both need no language setting. If the model is not downloaded, the previous model stays in use until download_model finishes.
     pub model: String,
-    /// Names, cue words and gear that the speech model should prefer when it hears something close, most important first.
+    /// Names, cue words and gear that the speech model should prefer when it hears something close, most important first. Only models with uses_vocabulary in list_models use it.
     #[schemars(length(max = 200))]
     pub vocabulary: Vec<String>,
     /// CPU threads for speech recognition, 1 to 16. The graphics processor does most of the work on a Mac.
@@ -194,6 +198,29 @@ impl Default for VadConfig {
             preset: VadPreset::Default,
             advanced: VadAdvanced::default(),
         }
+    }
+}
+
+impl VadConfig {
+    /// `(open, close)` probabilities in effect: the ones of `sensitivity`, replaced by `advanced`.
+    /// The voice detector uses the same curve; validation needs it to compare the two.
+    pub fn thresholds(&self) -> (f64, f64) {
+        let position = f64::from(self.sensitivity.min(100)) / 50.0;
+        let curve = |low: f64, middle: f64, high: f64| {
+            if position < 1.0 {
+                low + (middle - low) * position
+            } else {
+                middle + (high - middle) * (position - 1.0)
+            }
+        };
+        (
+            self.advanced
+                .open_threshold
+                .unwrap_or_else(|| curve(0.88, 0.72, 0.50)),
+            self.advanced
+                .close_threshold
+                .unwrap_or_else(|| curve(0.55, 0.42, 0.35)),
+        )
     }
 }
 
@@ -508,56 +535,24 @@ impl fmt::Display for ConfigIssue {
     }
 }
 
-/// Checks everything that the types cannot express, and returns every problem, not only the first.
-///
-/// - `channels`: at most [`MAX_CHANNELS`]; no index twice; names 1 to [`MAX_CHANNEL_NAME_CHARS`]
-///   characters after trimming and unique without regard to case; `color` like `#RRGGBB`;
-///   `gate_dbfs` -100 to -10
-/// - numbers inside the ranges of their schema; `close_threshold` not above `open_threshold`
-///   (compared after both defaults are applied); NaN and infinity are errors
-/// - `input.device`, `alerts.sound.device` and `transcription.model` not blank when set. Whether a
-///   device is connected or a model is known is not checked here
-/// - at most [`MAX_KEYWORDS`] keywords, no blank word or alias, and each must contain a letter or
-///   a digit; at most [`MAX_VOCABULARY`] entries in the vocabulary, none blank, each on one line
-/// - `logging.formats` without duplicates
-pub fn validate(config: &Config) -> Vec<ConfigIssue> {
-    let _ = (config, MAX_CHANNELS);
-    unimplemented!("opencomm-core, phase 2")
-}
-
-/// Things that are valid but probably not wanted: no input device, no enabled channel, sensitivity
-/// below 25, HTTP without a token, read-only access, sound enabled while alerts are muted.
-pub fn warnings(config: &Config) -> Vec<String> {
-    let _ = config;
-    unimplemented!("opencomm-core, phase 2")
-}
-
-/// Untyped document to validated configuration. Files and patches both go through here, so both
-/// give the same errors. Runs the migrations, refuses a newer `version`, and names the path of a
-/// type error or an unknown key.
-pub fn from_value(value: Value) -> Result<Config, Vec<ConfigIssue>> {
-    let _ = value;
-    unimplemented!("opencomm-core, phase 2")
-}
-
-/// Text of `config.toml` to validated configuration. Every issue has a line number where the path,
-/// or its closest parent, exists in the text.
-pub fn parse_toml(text: &str) -> Result<Config, Vec<ConfigIssue>> {
-    let _ = text;
-    unimplemented!("opencomm-core, phase 2")
-}
-
-/// A complete, commented-by-schema file: a `#:schema` line, then every key. Never writes
-/// `channels = []`, because a `[[channels]]` added by hand would then be a duplicate key.
-pub fn render_toml(config: &Config) -> String {
-    let _ = config;
-    unimplemented!("opencomm-core, phase 2")
-}
-
 /// RFC 7396: objects merge key by key, null removes, everything else replaces.
 pub fn merge_patch(target: &mut Value, patch: &Value) {
-    let _ = (target, patch);
-    unimplemented!("opencomm-core, phase 2")
+    let Value::Object(patch) = patch else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(Map::new());
+    }
+    if let Value::Object(target) = target {
+        for (key, value) in patch {
+            if value.is_null() {
+                target.remove(key);
+            } else {
+                merge_patch(target.entry(key.clone()).or_insert(Value::Null), value);
+            }
+        }
+    }
 }
 
 /// JSON Schema of [`Config`].

@@ -235,6 +235,10 @@ pub struct Message {
     /// The previous message of this channel was cut at the length limit and goes on here.
     #[serde(default)]
     pub continued: bool,
+    /// Somebody spoke, but the text is the model's unreliable best guess. Show it marked as
+    /// unclear. Unclear messages have no keywords.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unclear: bool,
 }
 
 /// A message before the session log gives it an id.
@@ -251,6 +255,7 @@ pub struct NewMessage {
     pub latency_ms: Option<u32>,
     pub keywords: Vec<KeywordHit>,
     pub continued: bool,
+    pub unclear: bool,
 }
 
 impl NewMessage {
@@ -267,6 +272,7 @@ impl NewMessage {
             latency_ms: None,
             keywords: Vec::new(),
             continued: false,
+            unclear: false,
         }
     }
 
@@ -286,6 +292,7 @@ impl NewMessage {
             keywords: self.keywords,
             flagged: false,
             continued: self.continued,
+            unclear: self.unclear,
         }
     }
 }

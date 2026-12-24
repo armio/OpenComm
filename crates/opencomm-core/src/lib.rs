@@ -18,7 +18,7 @@
 //! | [`backend`] | `AppBackend`, the reply channel and the event bus |
 //! | [`traits`] | Interfaces implemented by the other crates |
 //! | [`session`] | The message log on disk and in memory |
-//! | [`text`] | Normalization, keyword matching, language guess |
+//! | [`text`] | Normalization, keyword matching, language guess, shortening |
 
 pub mod api;
 pub mod backend;
@@ -41,7 +41,7 @@ pub const MAX_CHANNELS: u16 = 128;
 
 /// Model used when the configuration names none. To change the default, change this line: the id
 /// must exist in the registry of `opencomm-stt`, which has a test for it.
-pub const DEFAULT_MODEL_ID: &str = "parakeet-ultra";
+pub const DEFAULT_MODEL_ID: &str = "cohere-transcribe-2";
 
 pub const APP_NAME: &str = "OpenComm";
 pub const BUNDLE_ID: &str = "io.github.armio.OpenComm";

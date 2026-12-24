@@ -28,6 +28,7 @@ schemars = "1.2" # rmcp 3 needs 1.x
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -86,3 +87,11 @@ strip = "debuginfo"
 # Speech recognition and DSP are unusably slow unoptimized; keep our own code debuggable.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The two of our crates that work on every sample. Unoptimized they fall behind real time when many
+# channels are active, and the app then reports missed audio.
+[profile.dev.package.opencomm-audio]
+opt-level = 2
+
+[profile.dev.package.opencomm-vad]
+opt-level = 3

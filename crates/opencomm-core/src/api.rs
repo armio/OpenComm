@@ -304,6 +304,35 @@ pub struct ChannelPatch {
     /// false: messages of this channel never raise an alert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alerts: Option<bool>,
+    /// Ignore everything quieter than this level in dBFS, -100 to -10. null goes back to the level chosen by vad.sensitivity.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "null_is_a_value"
+    )]
+    #[schemars(with = "Option<f64>", range(min = -100.0, max = -10.0))]
+    pub gate_dbfs: Option<Option<f64>>,
+}
+
+impl ChannelPatch {
+    /// Changes nothing yet.
+    pub fn new(index: ChannelIndex) -> Self {
+        Self {
+            index,
+            name: None,
+            color: None,
+            enabled: None,
+            alerts: None,
+            gate_dbfs: None,
+        }
+    }
+}
+
+/// `null` is `Some(None)`; only a missing key is `None`.
+fn null_is_a_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<f64>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// A channel by its 1-based index or by its sender name (case-insensitive).
@@ -531,6 +560,8 @@ pub struct ConfigReply {
     pub config: Value,
     pub revision: u64,
     pub path: PathBuf,
+    /// File with the token for MCP over HTTP. Do not show its content to anybody.
+    pub mcp_token_file: PathBuf,
     /// Valid, but probably not what the user wants.
     pub warnings: Vec<String>,
     /// Problems in the file on disk, if it is currently invalid.
@@ -610,6 +641,12 @@ pub struct ModelInfo {
     pub active: bool,
     /// The model of a new installation.
     pub is_default: bool,
+    /// The best choice for this computer's memory. Exactly one model has it.
+    #[serde(default)]
+    pub recommended: bool,
+    /// Whether the model uses transcription.vocabulary. The others ignore the list.
+    #[serde(default)]
+    pub uses_vocabulary: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -698,6 +735,20 @@ mod tests {
         assert_eq!(code(list.find_output("auto")), ErrorCode::DeviceNotFound);
         list.outputs.push(output("a:4", "MacBook Speakers", true));
         assert_eq!(list.find_output("auto").unwrap().id, "a:4");
+    }
+
+    #[test]
+    fn a_level_gate_can_be_set_removed_and_left_alone() {
+        let read = |json: &str| serde_json::from_str::<ChannelPatch>(json).unwrap();
+        for (json, gate) in [
+            (r#"{"index":1}"#, None),
+            (r#"{"index":1,"gate_dbfs":null}"#, Some(None)),
+            (r#"{"index":1,"gate_dbfs":-40.0}"#, Some(Some(-40.0))),
+        ] {
+            assert_eq!(read(json).gate_dbfs, gate);
+            // The bridge and the command line send it on as JSON.
+            assert_eq!(serde_json::to_string(&read(json)).unwrap(), json);
+        }
     }
 
     #[test]

@@ -217,13 +217,8 @@ pub enum RejectReason {
     /// The audio is too quiet to contain speech.
     Silent,
     Empty,
-    LowConfidence,
     /// A known invented phrase.
     Blocklist,
-    /// The model repeated itself.
-    Repetition,
-    /// More words than anyone can say in that time.
-    TooFast,
     /// "Uh", "Mm-hmm" and similar.
     Vocalization,
 }
@@ -239,15 +234,44 @@ pub struct Transcript {
     pub decode_ms: u32,
     /// Set when the text must not become a message. `text` still holds what was decoded.
     pub rejected: Option<RejectReason>,
+    /// Somebody spoke, but the text is not reliable (low confidence, a loop, too many words
+    /// for the time). The message is still shown, marked as unclear, and never raises a
+    /// keyword alert. Never set together with `rejected`.
+    pub unclear: bool,
+}
+
+/// Real audio to keep around the speech. Some models get worse when the audio is cut close to the
+/// words. `None` keeps the default of the voice detection (300 ms before, 200 ms after).
+///
+/// The audio after the speech cannot be longer than the silence that ended the utterance, which is
+/// 400 ms with the party-line preset. These values add no delay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeechMargins {
+    pub pre_roll_ms: Option<u32>,
+    pub post_roll_ms: Option<u32>,
+}
+
+impl SpeechMargins {
+    /// Fills only what the user did not set in `vad.advanced`.
+    pub fn apply_to(&self, vad: &mut VadConfig) {
+        let advanced = &mut vad.advanced;
+        advanced.pre_roll_ms = advanced.pre_roll_ms.or(self.pre_roll_ms);
+        advanced.post_roll_ms = advanced.post_roll_ms.or(self.post_roll_ms);
+    }
 }
 
 /// A loaded model. It lives on the transcription thread and handles one call at a time.
 pub trait Transcriber: Send {
     fn model_id(&self) -> &str;
 
+    /// Real audio that this model wants around the speech. The engine asks once, after loading.
+    fn margins(&self) -> SpeechMargins {
+        SpeechMargins::default()
+    }
+
     /// Blocks until the text is ready. `audio` is 16 kHz mono of any length from 0 samples to 30 s;
     /// NaN and infinite samples must not cause a failure. The implementation runs its text filter
-    /// and sets `rejected`.
+    /// and sets `rejected` or `unclear`.
     fn transcribe(
         &mut self,
         audio: &[f32],

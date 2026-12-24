@@ -7,7 +7,11 @@ use crate::{
     levels::Meters,
 };
 use async_channel::TrySendError;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::Poll,
+};
 
 /// What the UI sees of the app. The controller implements it for the real app; the UI crate has a
 /// demo implementation.
@@ -60,6 +64,25 @@ impl PendingReply {
     /// Works on every executor: GPUI, tokio, or none.
     pub async fn wait(self) -> ApiResult {
         self.0.recv().await.unwrap_or_else(|_| Err(unanswered()))
+    }
+
+    /// Like [`wait`](Self::wait), but gives up with `timeout` when `timer` completes first. The
+    /// caller brings the timer of its own executor.
+    pub async fn wait_or(self, timer: impl Future<Output = ()>) -> ApiResult {
+        let mut answer = std::pin::pin!(self.wait());
+        let mut timer = std::pin::pin!(timer);
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(result) = answer.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            timer.as_mut().poll(cx).map(|()| {
+                Err(ApiError::new(
+                    ErrorCode::Timeout,
+                    "the app did not answer in time",
+                ))
+            })
+        })
+        .await
     }
 
     /// For plain threads. Never call it on the GPUI main thread or inside an async runtime.
@@ -144,6 +167,21 @@ mod tests {
         assert_eq!(reply.wait_blocking().unwrap_err().code, ErrorCode::Internal);
         let done = Ok(Response::Ack(Ack::new("done")));
         assert_eq!(PendingReply::ready(done.clone()).wait_blocking(), done);
+    }
+
+    #[test]
+    fn a_stuck_backend_gives_a_timeout_and_an_answer_wins() {
+        let poll = |reply: PendingReply| {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            std::pin::pin!(reply.wait_or(std::future::ready(()))).poll(&mut context)
+        };
+        let (_stuck, reply) = reply_channel();
+        let Poll::Ready(Err(error)) = poll(reply) else {
+            panic!("no error");
+        };
+        assert_eq!(error.code, ErrorCode::Timeout);
+        let done = Ok(Response::Ack(Ack::new("done")));
+        assert_eq!(poll(PendingReply::ready(done.clone())), Poll::Ready(done));
     }
 
     #[test]

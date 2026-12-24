@@ -6,15 +6,28 @@
 //! are written beside it, one entry per message. A damaged or unknown line is skipped with a log
 //! entry when a file is read; it never stops the app.
 
+mod format;
+
 use crate::{
-    api::{ApiError, ErrorCode, ExportFormat, ExportReply, TranscriptQuery, TranscriptReply},
-    config::LogFormat,
+    SAMPLE_RATE_HZ,
+    api::{
+        ApiError, ChannelSelector, DEFAULT_TRANSCRIPT_LIMIT, ErrorCode, ExportFormat, ExportReply,
+        MAX_TRANSCRIPT_LIMIT, TranscriptQuery, TranscriptReply,
+    },
+    config::{LogFormat, atomic_write},
     model::{ChannelIndex, Message, MessageId, NewMessage, SessionId, SessionMeta},
     paths::AppPaths,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
+use format::TextFormat;
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, fs::File, path::PathBuf, time::Duration};
+use std::{
+    collections::VecDeque,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Messages kept in memory for the UI and for agents.
 pub const RECENT_MESSAGES: usize = 5000;
@@ -92,14 +105,42 @@ pub struct Appended {
     pub saved: Result<(), SessionLogError>,
 }
 
+const MAX_TITLE_CHARS: usize = 100;
+
+/// Ids above this are damage: JavaScript clients could not read them exactly.
+const MAX_ID: MessageId = 1 << 53;
+
 /// Owned by the controller thread.
 pub struct SessionLog {
     paths: AppPaths,
     options: SessionLogOptions,
     current: SessionMeta,
     file: Option<File>,
+    /// The other formats of the current session.
+    side_files: Vec<SideFile>,
     recent: VecDeque<Message>,
+    /// Messages of the current session that could not be written yet. Tried again before the next
+    /// write, so a disk that was full for a while leaves no gap.
+    unsaved: VecDeque<Message>,
+    /// Every session file with messages, sorted by id.
+    index: Vec<IdRange>,
     last_id: MessageId,
+}
+
+struct SideFile {
+    format: TextFormat,
+    file: File,
+    entries: u64,
+}
+
+/// Ids in one session file.
+#[derive(Clone, Debug)]
+struct IdRange {
+    session: SessionId,
+    first: MessageId,
+    last: MessageId,
+    /// Time of the last message or later.
+    newest: DateTime<Utc>,
 }
 
 impl SessionLog {
@@ -113,8 +154,63 @@ impl SessionLog {
         options: SessionLogOptions,
         now: DateTime<Utc>,
     ) -> Result<Self, SessionLogError> {
-        let _ = (paths, options, now);
-        unimplemented!("opencomm-core, phase 2")
+        fs::create_dir_all(&paths.sessions).map_err(io_error("create", &paths.sessions))?;
+
+        let mut summaries = Vec::new();
+        for id in session_ids(&paths.sessions)? {
+            match summarize(&session_path(paths, &id), &id) {
+                Ok(summary) => summaries.push(summary),
+                Err(error) => tracing::error!(session = %id, %error, "cannot read a session file"),
+            }
+        }
+        let last_id = summaries.iter().map(|s| s.highest_id).max().unwrap_or(0);
+        let mut index: Vec<IdRange> = summaries.iter().filter_map(Summary::ids).collect();
+        index.sort_by_key(|range| range.last);
+
+        let mut recent = Vec::new();
+        for range in index.iter().rev() {
+            if recent.len() >= RECENT_MESSAGES {
+                break;
+            }
+            match read_session(&session_path(paths, &range.session), &range.session) {
+                Ok(session) => recent.extend(session.messages),
+                Err(error) => {
+                    tracing::error!(session = %range.session, %error, "cannot read a session file");
+                }
+            }
+        }
+        recent.sort_by_key(|message| message.id);
+        let extra = recent.len().saturating_sub(RECENT_MESSAGES);
+        let recent: VecDeque<Message> = recent.into_iter().skip(extra).collect();
+
+        // `session_ids` is sorted from new to old.
+        let resumed = summaries.into_iter().next().filter(|newest| {
+            let age = (now - newest.last_record).abs().to_std();
+            newest.has_header && age.is_ok_and(|age| age < options.resume_within)
+        });
+        let (current, file) = match resumed {
+            Some(newest) => {
+                let mut meta = newest.meta;
+                meta.ended_at = None;
+                // Opened by the first message, so that a problem now does not stop the app.
+                (meta, None)
+            }
+            None => {
+                let (meta, file) = create_session(paths, None, now)?;
+                (meta, Some(file))
+            }
+        };
+        Ok(Self {
+            paths: paths.clone(),
+            options,
+            current,
+            file,
+            side_files: Vec::new(),
+            recent,
+            unsaved: VecDeque::new(),
+            index,
+            last_id,
+        })
     }
 
     pub fn current(&self) -> &SessionMeta {
@@ -133,8 +229,9 @@ impl SessionLog {
 
     /// Applies to the current session from now on. A new format begins with the next message.
     pub fn set_formats(&mut self, formats: Vec<LogFormat>) {
-        let _ = (formats, &mut self.options);
-        unimplemented!("opencomm-core, phase 2")
+        self.options.formats = formats;
+        let wanted = self.text_formats();
+        self.side_files.retain(|side| wanted.contains(&side.format));
     }
 
     /// Ends the current session and starts another. Without a title it gets the local date and time.
@@ -144,15 +241,50 @@ impl SessionLog {
         title: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<&SessionMeta, SessionLogError> {
-        let _ = (title, now, &self.paths);
-        unimplemented!("opencomm-core, phase 2")
+        // They belong into the old file. While that is impossible, a new one makes no sense either.
+        self.write_unsaved()?;
+        let (meta, file) = create_session(&self.paths, title, now)?;
+        if let Err(error) = self.close(now) {
+            tracing::error!(%error, "cannot mark the old session as ended");
+        }
+        self.current = meta;
+        self.file = Some(file);
+        self.side_files.clear();
+        Ok(&self.current)
     }
 
     /// Gives the message the next id, writes it, flushes, and keeps it in memory. After a write
-    /// error the next call opens the file again.
+    /// error the next call opens the file again and first writes what is missing.
     pub fn append(&mut self, message: NewMessage) -> Appended {
-        let _ = (message, &mut self.file);
-        unimplemented!("opencomm-core, phase 2")
+        self.last_id += 1;
+        let message = message.into_message(self.last_id, self.current.id.clone());
+        self.current.message_count += 1;
+        self.current.ended_at = None;
+        match self.index.last_mut() {
+            Some(range) if range.session == self.current.id => {
+                range.last = message.id;
+                range.newest = range.newest.max(message.time);
+            }
+            _ => self.index.push(IdRange {
+                session: self.current.id.clone(),
+                first: message.id,
+                last: message.id,
+                newest: message.time,
+            }),
+        }
+        if self.recent.len() >= RECENT_MESSAGES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(message.clone());
+        // A disk that stays full must not fill the memory too.
+        if self.unsaved.len() >= RECENT_MESSAGES {
+            self.unsaved.pop_front();
+        }
+        self.unsaved.push_back(message.clone());
+        Appended {
+            message,
+            saved: self.write_unsaved(),
+        }
     }
 
     /// For any session. Returns the changed message.
@@ -161,8 +293,28 @@ impl SessionLog {
         id: MessageId,
         flagged: bool,
     ) -> Result<Message, SessionLogError> {
-        let _ = (id, flagged);
-        unimplemented!("opencomm-core, phase 2")
+        let mut message = match self.recent.iter().rfind(|message| message.id == id) {
+            Some(message) => message.clone(),
+            None => self.find_on_disk(id)?,
+        };
+        if message.flagged != flagged {
+            message.flagged = flagged;
+            if let Some(unsaved) = self.unsaved.iter_mut().find(|message| message.id == id) {
+                // It will be written with the flag.
+                unsaved.flagged = flagged;
+            } else if message.session_id == self.current.id {
+                self.write_record(&LogRecord::Flag { id, flagged })?;
+            } else {
+                let path = session_path(&self.paths, &message.session_id);
+                open_for_append(&path, false)
+                    .and_then(|mut file| write_line(&mut file, &LogRecord::Flag { id, flagged }))
+                    .map_err(io_error("write", &path))?;
+            }
+            if let Some(recent) = self.recent.iter_mut().rfind(|message| message.id == id) {
+                recent.flagged = flagged;
+            }
+        }
+        Ok(message)
     }
 
     /// Messages for `get_transcript`, from memory and, for an older `since_id`, from disk. Oldest
@@ -178,13 +330,261 @@ impl SessionLog {
         query: &TranscriptQuery,
         resolve_channel: impl Fn(&str) -> Option<ChannelIndex>,
     ) -> Result<TranscriptReply, SessionLogError> {
-        let _ = (query, resolve_channel);
-        unimplemented!("opencomm-core, phase 2")
+        let limit = query.limit.unwrap_or(DEFAULT_TRANSCRIPT_LIMIT);
+        let limit = limit.clamp(1, MAX_TRANSCRIPT_LIMIT) as usize;
+        let mut filter = Filter {
+            since_id: query.since_id.unwrap_or(0),
+            since_ms: query.since_ms.unwrap_or(i64::MIN),
+            all_channels: query.channels.is_empty(),
+            channels: Vec::new(),
+            senders: Vec::new(),
+        };
+        for selector in &query.channels {
+            match selector {
+                ChannelSelector::Index(channel) => filter.channels.push(*channel),
+                ChannelSelector::Name(name) => match resolve_channel(name) {
+                    Some(channel) => filter.channels.push(channel),
+                    None => filter.senders.push(name.trim().to_lowercase()),
+                },
+            }
+        }
+        let from_start = query.since_id.is_some() || query.since_ms.is_some();
+
+        let mut messages: Vec<Message> = Vec::new();
+        if from_start {
+            // One more than the limit shows whether more follows.
+            self.collect_from_disk(&filter, limit + 1, &mut messages);
+            let room = (limit + 1).saturating_sub(messages.len());
+            let matching = self.recent.iter().filter(|message| filter.matches(message));
+            messages.extend(matching.take(room).cloned());
+        } else {
+            let matching = self.recent.iter().rev();
+            let matching = matching.filter(|message| filter.matches(message));
+            messages.extend(matching.take(limit).cloned());
+            messages.reverse();
+        }
+        let has_more = from_start && messages.len() > limit;
+        messages.truncate(limit);
+        let next_since_id = match messages.last() {
+            Some(last) if has_more => last.id,
+            _ => self.last_id.max(filter.since_id),
+        };
+        Ok(TranscriptReply {
+            session_id: self.current.id.clone(),
+            messages,
+            next_since_id,
+            has_more,
+        })
     }
 
+    /// Matches that are too old for `recent`, oldest first, until there are `limit` of them.
+    fn collect_from_disk(&self, filter: &Filter, limit: usize, messages: &mut Vec<Message>) {
+        let Some(oldest) = self.recent.front() else {
+            return;
+        };
+        if filter.since_id + 1 >= oldest.id || filter.since_ms > oldest.time.timestamp_millis() {
+            return;
+        }
+        for range in &self.index {
+            if range.last <= filter.since_id || range.newest.timestamp_millis() < filter.since_ms {
+                continue;
+            }
+            if range.first >= oldest.id || messages.len() >= limit {
+                break;
+            }
+            let mut session = match self.read(&range.session) {
+                Ok(session) => session.messages,
+                // One lost file must not hide the messages of all the others.
+                Err(error) => {
+                    tracing::warn!(session = %range.session, %error, "left out of a query");
+                    continue;
+                }
+            };
+            session.sort_by_key(|message| message.id);
+            let room = limit - messages.len();
+            let ids = range.first..=range.last.min(oldest.id - 1);
+            let matching = session
+                .into_iter()
+                .filter(|message| ids.contains(&message.id) && filter.matches(message));
+            messages.extend(matching.take(room));
+        }
+    }
+
+    /// Newest first. Reads every session file; see [`reader`](Self::reader).
+    pub fn sessions(&self) -> Result<Vec<SessionMeta>, SessionLogError> {
+        self.reader().sessions()
+    }
+
+    /// See [`SessionReader::export`].
+    pub fn export(
+        &self,
+        session: Option<&SessionId>,
+        format: ExportFormat,
+    ) -> Result<ExportReply, SessionLogError> {
+        self.reader().export(session, format)
+    }
+
+    /// For the slow work on session files on another thread, while this log goes on. It knows the
+    /// state of the log at this moment.
+    pub fn reader(&self) -> SessionReader {
+        SessionReader {
+            paths: self.paths.clone(),
+            current: self.current.clone(),
+            unsaved: self.unsaved.iter().cloned().collect(),
+        }
+    }
+
+    /// Writes 16 kHz mono 16 bit audio to `clips/<session id>/<message id>.wav`.
+    pub fn save_clip(&self, message: &Message, audio: &[f32]) -> Result<PathBuf, SessionLogError> {
+        let folder = self.paths.clips.join(message.session_id.as_str());
+        fs::create_dir_all(&folder).map_err(io_error("create", &folder))?;
+        let path = folder.join(format!("{}.wav", message.id));
+        // Encoded in memory, so that the file needs one write only.
+        let result = encode_wav(audio).and_then(|bytes| fs::write(&path, bytes));
+        if let Err(error) = result {
+            // A clip that was cut by a full disk is of no use and takes space.
+            let _ = fs::remove_file(&path);
+            return Err(io_error("write", &path)(error));
+        }
+        Ok(path)
+    }
+
+    /// Marks the session as ended. Called when the app quits.
+    pub fn close(&mut self, now: DateTime<Utc>) -> Result<(), SessionLogError> {
+        if self.current.ended_at.is_some() {
+            return Ok(());
+        }
+        self.write_unsaved()?;
+        self.write_record(&LogRecord::End { at: now })?;
+        self.current.ended_at = Some(now);
+        Ok(())
+    }
+
+    fn text_formats(&self) -> Vec<TextFormat> {
+        let formats = self.options.formats.iter();
+        formats
+            .filter_map(|format| match format {
+                LogFormat::Jsonl => None,
+                LogFormat::Txt => Some(TextFormat::Txt),
+                LogFormat::Csv => Some(TextFormat::Csv),
+                LogFormat::Srt => Some(TextFormat::Srt),
+            })
+            .collect()
+    }
+
+    fn write_unsaved(&mut self) -> Result<(), SessionLogError> {
+        let mut result = Ok(());
+        while let Some(message) = self.unsaved.front() {
+            let record = LogRecord::Message(message.clone());
+            self.write_record(&record)?;
+            self.unsaved.pop_front();
+            let LogRecord::Message(message) = record else {
+                continue;
+            };
+            for format in self.text_formats() {
+                if let Err(error) = self.write_side_file(format, &message) {
+                    self.side_files.retain(|side| side.format != format);
+                    result = Err(error);
+                }
+            }
+        }
+        result
+    }
+
+    /// Into the file of the current session.
+    fn write_record(&mut self, record: &LogRecord) -> Result<(), SessionLogError> {
+        let path = session_path(&self.paths, &self.current.id);
+        let mut file = match self.file.take() {
+            Some(file) => file,
+            None => {
+                let mut file = open_for_append(&path, true).map_err(io_error("open", &path))?;
+                let length = file.metadata().map_err(io_error("open", &path))?.len();
+                if length == 0 {
+                    // Somebody deleted the file or its folder.
+                    write_line(&mut file, &header(&self.current))
+                        .map_err(io_error("write", &path))?;
+                }
+                file
+            }
+        };
+        // After an error the file stays closed: the next call repairs a line that was cut.
+        write_line(&mut file, record).map_err(io_error("write", &path))?;
+        self.file = Some(file);
+        Ok(())
+    }
+
+    fn write_side_file(
+        &mut self,
+        format: TextFormat,
+        message: &Message,
+    ) -> Result<(), SessionLogError> {
+        let name = format!("{}.{}", self.current.id, format.extension());
+        let path = self.paths.sessions.join(name);
+        let at = match self
+            .side_files
+            .iter()
+            .position(|side| side.format == format)
+        {
+            Some(at) => at,
+            None => {
+                let side = open_side_file(&path, format, &self.current)
+                    .map_err(io_error("open", &path))?;
+                self.side_files.push(side);
+                self.side_files.len() - 1
+            }
+        };
+        let side = &mut self.side_files[at];
+        side.entries += 1;
+        let entry = format.entry(&self.current, message, side.entries);
+        side.file
+            .write_all(entry.as_bytes())
+            .map_err(io_error("write", &path))
+    }
+
+    fn read(&self, id: &SessionId) -> Result<SessionContent, SessionLogError> {
+        read_file(&self.paths, id)
+    }
+
+    fn find_on_disk(&self, id: MessageId) -> Result<Message, SessionLogError> {
+        for range in &self.index {
+            if (range.first..=range.last).contains(&id) {
+                let messages = match self.read(&range.session) {
+                    Ok(session) => session.messages,
+                    // Somebody deleted the file, and the message with it.
+                    Err(SessionLogError::NoSession(_)) => continue,
+                    Err(error) => return Err(error),
+                };
+                if let Some(message) = messages.into_iter().find(|message| message.id == id) {
+                    return Ok(message);
+                }
+            }
+        }
+        Err(SessionLogError::NoMessage(id))
+    }
+}
+
+/// Reads session files without the [`SessionLog`]. Made by [`SessionLog::reader`].
+pub struct SessionReader {
+    paths: AppPaths,
+    current: SessionMeta,
+    unsaved: Vec<Message>,
+}
+
+impl SessionReader {
     /// Newest first.
     pub fn sessions(&self) -> Result<Vec<SessionMeta>, SessionLogError> {
-        unimplemented!("opencomm-core, phase 2")
+        let mut sessions = Vec::new();
+        for id in session_ids(&self.paths.sessions)? {
+            if id == self.current.id {
+                sessions.push(self.current.clone());
+                continue;
+            }
+            match summarize(&session_path(&self.paths, &id), &id) {
+                Ok(summary) => sessions.push(summary.meta),
+                Err(error) => tracing::error!(session = %id, %error, "cannot read a session file"),
+            }
+        }
+        Ok(sessions)
     }
 
     /// Writes `sessions/exports/<session id>.<ext>` and replaces an older export. The caller cannot
@@ -195,19 +595,405 @@ impl SessionLog {
         session: Option<&SessionId>,
         format: ExportFormat,
     ) -> Result<ExportReply, SessionLogError> {
-        let _ = (session, format);
-        unimplemented!("opencomm-core, phase 2")
-    }
-
-    /// Writes 16 kHz mono 16 bit audio to `clips/<session id>/<message id>.wav`.
-    pub fn save_clip(&self, message: &Message, audio: &[f32]) -> Result<PathBuf, SessionLogError> {
-        let _ = (message, audio);
-        unimplemented!("opencomm-core, phase 2")
-    }
-
-    /// Marks the session as ended. Called when the app quits.
-    pub fn close(&mut self, now: DateTime<Utc>) -> Result<(), SessionLogError> {
-        let _ = now;
-        unimplemented!("opencomm-core, phase 2")
+        let id = session.unwrap_or(&self.current.id);
+        let mut content = read_file(&self.paths, id)?;
+        if *id == self.current.id {
+            content.meta = self.current.clone();
+            // In case of a write error in the middle, the file may hold one of them already.
+            let known = content.messages.last().map_or(0, |message| message.id);
+            let unsaved = self.unsaved.iter().filter(|message| message.id > known);
+            content.messages.extend(unsaved.cloned());
+        }
+        let SessionContent {
+            mut meta,
+            mut messages,
+        } = content;
+        meta.message_count = messages.len() as u64;
+        let text = match format {
+            ExportFormat::Json => {
+                let document = serde_json::json!({ "session": meta, "messages": messages });
+                format!("{document:#}\n")
+            }
+            ExportFormat::Txt => render(TextFormat::Txt, &meta, &messages),
+            ExportFormat::Csv => render(TextFormat::Csv, &meta, &messages),
+            ExportFormat::Srt => {
+                // Players expect the cues in the order of time.
+                messages.sort_by_key(|message| message.time);
+                render(TextFormat::Srt, &meta, &messages)
+            }
+        };
+        let folder = self.paths.sessions.join("exports");
+        fs::create_dir_all(&folder).map_err(io_error("create", &folder))?;
+        let path = folder.join(format!("{id}.{}", format.extension()));
+        atomic_write(&path, text.as_bytes()).map_err(io_error("write", &path))?;
+        Ok(ExportReply {
+            path,
+            message_count: meta.message_count,
+        })
     }
 }
+
+struct Filter {
+    since_id: MessageId,
+    since_ms: i64,
+    all_channels: bool,
+    channels: Vec<ChannelIndex>,
+    /// Lower case.
+    senders: Vec<String>,
+}
+
+impl Filter {
+    fn matches(&self, message: &Message) -> bool {
+        message.id > self.since_id
+            && message.time.timestamp_millis() >= self.since_ms
+            && (self.all_channels
+                || message.channel.is_some_and(|c| self.channels.contains(&c))
+                || (!self.senders.is_empty()
+                    && self.senders.contains(&message.sender.trim().to_lowercase())))
+    }
+}
+
+fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> SessionLogError {
+    let path = path.to_path_buf();
+    move |source| SessionLogError::Io {
+        action,
+        path,
+        source,
+    }
+}
+
+fn read_file(paths: &AppPaths, id: &SessionId) -> Result<SessionContent, SessionLogError> {
+    let path = session_path(paths, id);
+    read_session(&path, id).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            SessionLogError::NoSession(id.clone())
+        } else {
+            io_error("read", &path)(error)
+        }
+    })
+}
+
+fn session_path(paths: &AppPaths, id: &SessionId) -> PathBuf {
+    paths.sessions.join(format!("{id}.jsonl"))
+}
+
+/// Newest first.
+fn session_ids(folder: &Path) -> Result<Vec<SessionId>, SessionLogError> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(folder).map_err(io_error("read", folder))? {
+        let path = entry.map_err(io_error("read", folder))?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")
+            && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
+            && let Some(id) = SessionId::parse(id)
+        {
+            ids.push(id);
+        }
+    }
+    ids.sort_by_cached_key(|id| {
+        // "-10" comes after "-2".
+        let (stamp, suffix) = id.as_str().split_at(15);
+        let suffix: u32 = suffix.trim_start_matches('-').parse().unwrap_or(1);
+        std::cmp::Reverse((stamp.to_owned(), suffix))
+    });
+    Ok(ids)
+}
+
+fn header(session: &SessionMeta) -> LogRecord {
+    LogRecord::Session {
+        id: session.id.clone(),
+        title: session.title.clone(),
+        started_at: session.started_at,
+        app_version: crate::APP_VERSION.to_owned(),
+    }
+}
+
+fn default_title(time: DateTime<Utc>) -> String {
+    let local = time.with_timezone(&Local);
+    local.format("%Y-%m-%d %H:%M").to_string()
+}
+
+fn create_session(
+    paths: &AppPaths,
+    title: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<(SessionMeta, File), SessionLogError> {
+    let title = crate::text::truncate(&title.unwrap_or_default(), MAX_TITLE_CHARS);
+    let mut attempt = 1;
+    loop {
+        let id = SessionId::from_time(now, attempt);
+        let path = session_path(paths, &id);
+        let mut options = OpenOptions::new();
+        let mut file = match options.append(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => {
+                attempt += 1;
+                continue;
+            }
+            Err(error) => return Err(io_error("create", &path)(error)),
+        };
+        let meta = SessionMeta {
+            id,
+            title: if title.is_empty() {
+                default_title(now)
+            } else {
+                title
+            },
+            started_at: now,
+            ended_at: None,
+            message_count: 0,
+        };
+        if let Err(error) = write_line(&mut file, &header(&meta)) {
+            let _ = fs::remove_file(&path);
+            return Err(io_error("write", &path)(error));
+        }
+        return Ok((meta, file));
+    }
+}
+
+/// Also ends a last line that a crash cut off, so that the next record gets its own line.
+fn open_for_append(path: &Path, create: bool) -> io::Result<File> {
+    if create && let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(create)
+        .open(path)?;
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            file.write_all(b"\n")?;
+        }
+    }
+    Ok(file)
+}
+
+fn write_line(file: &mut File, record: &LogRecord) -> io::Result<()> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    file.write_all(&line)?;
+    // Messages come at the speed of speech, so there is time to make each one survive a power
+    // failure. Some network and FUSE file systems cannot do it.
+    match file.sync_data() {
+        Err(error)
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn open_side_file(path: &Path, format: TextFormat, session: &SessionMeta) -> io::Result<SideFile> {
+    let mut file = open_for_append(path, true)?;
+    let mut entries = 0;
+    if file.metadata()?.len() == 0 {
+        file.write_all(format.header(session).as_bytes())?;
+    } else if format == TextFormat::Srt {
+        // Only srt has numbered entries.
+        file.rewind()?;
+        let mut text = Vec::new();
+        file.read_to_end(&mut text)?;
+        entries = String::from_utf8_lossy(&text).matches(" --> ").count() as u64;
+    }
+    Ok(SideFile {
+        format,
+        file,
+        entries,
+    })
+}
+
+fn render(format: TextFormat, session: &SessionMeta, messages: &[Message]) -> String {
+    let mut text = format.header(session);
+    for (number, message) in (1..).zip(messages) {
+        text.push_str(&format.entry(session, message, number));
+    }
+    text
+}
+
+fn encode_wav(audio: &[f32]) -> io::Result<Vec<u8>> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE_HZ,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut bytes = io::Cursor::new(Vec::with_capacity(44 + audio.len() * 2));
+    let write = |bytes: &mut io::Cursor<Vec<u8>>| -> Result<(), hound::Error> {
+        let mut writer = hound::WavWriter::new(bytes, spec)?;
+        for sample in audio {
+            // The conversion gives 0 for NaN.
+            writer.write_sample((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)?;
+        }
+        writer.finalize()
+    };
+    write(&mut bytes).map_err(|error| match error {
+        hound::Error::IoError(error) => error,
+        other => io::Error::other(other),
+    })?;
+    Ok(bytes.into_inner())
+}
+
+// ---------- reading ----------
+
+const MESSAGE_PREFIX: &[u8] = br#"{"type":"message","id":"#;
+
+/// What the start of the app and the session list need to know about a file.
+struct Summary {
+    meta: SessionMeta,
+    has_header: bool,
+    first_id: MessageId,
+    /// Also counts a message that was cut off by a crash, because somebody may have seen its id.
+    highest_id: MessageId,
+    last_record: DateTime<Utc>,
+}
+
+impl Summary {
+    fn ids(&self) -> Option<IdRange> {
+        (self.meta.message_count > 0).then(|| IdRange {
+            session: self.meta.id.clone(),
+            first: self.first_id,
+            last: self.highest_id,
+            newest: self.last_record,
+        })
+    }
+}
+
+/// For a file without a usable first line.
+fn fallback_meta(id: &SessionId) -> SessionMeta {
+    let stamp = id.as_str().get(..15).unwrap_or_default();
+    let started_at = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S")
+        .map(|time| time.and_utc())
+        .unwrap_or_default();
+    SessionMeta {
+        id: id.clone(),
+        title: default_title(started_at),
+        started_at,
+        ended_at: None,
+        message_count: 0,
+    }
+}
+
+fn id_of_message_line(line: &[u8]) -> Option<MessageId> {
+    let rest = line.strip_prefix(MESSAGE_PREFIX)?;
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let id = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+    (1..=MAX_ID).contains(&id).then_some(id)
+}
+
+/// Reads a file without decoding every message, because there can be years of them.
+fn summarize(path: &Path, id: &SessionId) -> io::Result<Summary> {
+    let bytes = fs::read(path)?;
+    let mut summary = Summary {
+        meta: fallback_meta(id),
+        has_header: false,
+        first_id: MessageId::MAX,
+        highest_id: 0,
+        last_record: DateTime::<Utc>::MIN_UTC,
+    };
+    let mut last_message: &[u8] = b"";
+    for line in lines(&bytes) {
+        if let Some(message_id) = id_of_message_line(line) {
+            summary.highest_id = summary.highest_id.max(message_id);
+            if line.ends_with(b"}") && id_of_message_line(last_message) != Some(message_id) {
+                summary.first_id = summary.first_id.min(message_id);
+                summary.meta.message_count += 1;
+                summary.meta.ended_at = None;
+                last_message = line;
+            }
+            continue;
+        }
+        match serde_json::from_slice(line) {
+            Ok(LogRecord::Session {
+                title, started_at, ..
+            }) => {
+                summary.meta.title = title;
+                summary.meta.started_at = started_at;
+                summary.last_record = summary.last_record.max(started_at);
+                summary.has_header = true;
+            }
+            // Written by another program, with the keys in another order.
+            Ok(LogRecord::Message(message)) if (1..=MAX_ID).contains(&message.id) => {
+                summary.highest_id = summary.highest_id.max(message.id);
+                summary.first_id = summary.first_id.min(message.id);
+                summary.meta.message_count += 1;
+                summary.meta.ended_at = None;
+                summary.last_record = summary.last_record.max(message.time);
+            }
+            Ok(LogRecord::End { at }) => {
+                summary.meta.ended_at = Some(at);
+                summary.last_record = summary.last_record.max(at);
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    if let Ok(LogRecord::Message(message)) = serde_json::from_slice(last_message) {
+        summary.last_record = summary.last_record.max(message.time);
+    }
+    Ok(summary)
+}
+
+struct SessionContent {
+    meta: SessionMeta,
+    messages: Vec<Message>,
+}
+
+fn read_session(path: &Path, id: &SessionId) -> io::Result<SessionContent> {
+    let bytes = fs::read(path)?;
+    let mut meta = fallback_meta(id);
+    let mut messages: Vec<Message> = Vec::new();
+    for (number, line) in (1..).zip(lines(&bytes)) {
+        match serde_json::from_slice(line) {
+            Ok(LogRecord::Session {
+                title, started_at, ..
+            }) => {
+                meta.title = title;
+                meta.started_at = started_at;
+            }
+            Ok(LogRecord::Message(mut message)) if (1..=MAX_ID).contains(&message.id) => {
+                // The file name decides, so that a copied or edited file cannot confuse the log.
+                message.session_id = id.clone();
+                // The UI cuts the text at these positions.
+                let text = &message.text;
+                message
+                    .keywords
+                    .retain(|hit| text.get(hit.start..hit.end).is_some());
+                meta.ended_at = None;
+                // Written again after a write that failed halfway, but not halfway enough.
+                messages.pop_if(|last| last.id == message.id);
+                messages.push(message);
+            }
+            Ok(LogRecord::Flag { id, flagged }) => {
+                if let Some(message) = messages.iter_mut().rfind(|message| message.id == id) {
+                    message.flagged = flagged;
+                }
+            }
+            Ok(LogRecord::End { at }) => meta.ended_at = Some(at),
+            Ok(LogRecord::Message(_)) => {
+                tracing::warn!(session = %id, line = number, "skipped a message with an impossible id");
+            }
+            Err(error) => {
+                tracing::warn!(session = %id, line = number, %error, "skipped a damaged line");
+            }
+        }
+    }
+    meta.message_count = messages.len() as u64;
+    Ok(SessionContent { meta, messages })
+}
+
+fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+}
+
+#[cfg(test)]
+mod tests;
