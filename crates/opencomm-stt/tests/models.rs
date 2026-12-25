@@ -7,8 +7,8 @@ use common::{canon, edits};
 use opencomm_core::{
     status::ModelBackend,
     traits::{
-        CancelToken, ModelSpec, RejectReason, SpeechMeasures, SttError, TranscribeOptions,
-        Transcriber, TranscriberLoader,
+        CancelToken, ModelSpec, RejectReason, SegmentMargins, SpeechMeasures, SttError,
+        TranscribeOptions, Transcriber, TranscriberLoader,
     },
 };
 use opencomm_stt::{SpeechLoader, registry};
@@ -365,6 +365,67 @@ fn odd_input_and_cancellation() {
         // The model works after a cancelled run.
         assert!(!model.transcribe(&speech, &options).unwrap().text.is_empty());
     }
+}
+
+/// The check marks this text. When other speech begins to wait during the second decode, the check has no
+/// answer: the text comes without the mark, and the model goes on working.
+#[test]
+fn a_running_check_gives_way_to_other_speech() {
+    let (Some(models), Some(corpus)) = (
+        folder("OPENCOMM_TEST_MODELS"),
+        folder("OPENCOMM_TEST_CORPUS"),
+    ) else {
+        return;
+    };
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut model) = load(&models, "cohere-nano") else {
+        return;
+    };
+    let mut audio = vec![0.0; 700 * 16];
+    audio.extend(wav(&corpus.join("utterances/noisy3/es01_copiado.wav")));
+    audio.extend(vec![0.0; 500 * 16]);
+    let mut run = |double_check: bool, speech_after: Option<Duration>| {
+        let options = TranscribeOptions {
+            double_check,
+            margins: SegmentMargins {
+                before_ms: 700,
+                after_ms: 500,
+            },
+            ..Default::default()
+        };
+        let waiting = options.other_speech.clone();
+        let arrival = speech_after.map(|after| {
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                waiting.set(true);
+            })
+        });
+        let started = Instant::now();
+        let transcript = model.transcribe(&audio, &options).unwrap();
+        let elapsed = started.elapsed();
+        if let Some(arrival) = arrival {
+            arrival.join().unwrap();
+        }
+        (transcript.text, transcript.unclear, elapsed)
+    };
+    let (text, unclear, once) = run(false, None);
+    assert!(!unclear, "{text}");
+    let (_, unclear, checked) = run(true, None);
+    if checked < once * 2 {
+        eprintln!("skipped: no check, the first decode takes {once:?} on this computer");
+        return;
+    }
+    assert!(
+        unclear,
+        "the check does not mark {text:?} any more: choose another clip"
+    );
+    // In the middle of the second decode.
+    let (stopped_text, unclear, stopped) = run(true, Some(once * 3 / 2));
+    println!("one decode {once:?}, with check {checked:?}, stopped {stopped:?}");
+    assert_eq!((stopped_text, unclear), (text.clone(), false));
+    assert!(stopped < checked, "the check went on");
+    let (again, unclear, _) = run(true, None);
+    assert_eq!((again, unclear), (text, true), "the model works after it");
 }
 
 /// The same audio without a word: nothing at all when nobody spoke, "not understood" when the voice

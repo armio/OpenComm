@@ -52,9 +52,12 @@ pub(crate) fn padded(audio: &[f32]) -> Vec<f32> {
 
 /// Whether the model says something else when it hears the same speech again.
 ///
-/// `text` is its answer for `audio`, and `decode` runs it on other audio. `decode` gives `None` when
-/// the run failed or was cancelled, which says nothing about the text. `spent` is the time since the
-/// first decode began.
+/// `text` is its answer for `audio`, and `decode` runs it on other audio until its second argument
+/// says that it must stop. `decode` gives `None` when the run failed or was stopped, which says nothing
+/// about the text. `spent` is the time since the first decode began.
+///
+/// Other speech is more important than this check: as soon as some waits, a running decode is told to stop
+/// and no other one begins. The text then counts as if there had been no check.
 ///
 /// Measured with Cohere Transcribe 2 through the engine on 1256 clips, most of them noisy: marks 60 of
 /// 149 messages with half of the words wrong or more, and 3 of 788 correct ones. All 3 are among the
@@ -65,17 +68,18 @@ pub(crate) fn is_doubtful(
     audio: &[f32],
     options: &TranscribeOptions,
     spent: impl Fn() -> Duration,
-    mut decode: impl FnMut(&[f32]) -> Option<String>,
+    mut decode: impl FnMut(&[f32], &(dyn Fn() -> bool + Sync)) -> Option<String>,
 ) -> bool {
-    let may_decode = |limit| !options.other_speech.is_waiting() && spent() <= limit;
-    if !options.double_check || !may_decode(BUDGET) {
+    let other_speech_waits = || options.other_speech.is_waiting();
+    let must_stop = || options.cancel.is_cancelled() || other_speech_waits();
+    if !options.double_check || other_speech_waits() || spent() > BUDGET {
         return false;
     }
     let Some(trimmed) = trimmed(audio, options.margins) else {
         return false;
     };
     let mut differs = |audio: &[f32], limit: f32| {
-        decode(audio).is_some_and(|other| {
+        decode(audio, &must_stop).is_some_and(|other| {
             // Now and then the model writes a correct Spanish call in Japanese letters by its sound.
             !filter::is_foreign_script(&other) && filter::difference(text, &other) >= limit
         })
@@ -83,11 +87,15 @@ pub(crate) fn is_doubtful(
     if !differs(trimmed, MAX_DIFFERENCE) {
         return false;
     }
+    if filter::word_count(text) > SHORT_WORDS {
+        return true;
+    }
     // One other sound is a large part of a short text, so there a single different answer is weak.
+    if other_speech_waits() {
+        return false;
+    }
     // Without time for a third one it counts.
-    filter::word_count(text) > SHORT_WORDS
-        || !may_decode(2 * BUDGET)
-        || differs(&padded(audio), MAX_DIFFERENCE_THIRD)
+    spent() > 2 * BUDGET || differs(&padded(audio), MAX_DIFFERENCE_THIRD)
 }
 
 #[cfg(test)]
@@ -121,7 +129,7 @@ mod tests {
             &audio(),
             options,
             || Duration::ZERO,
-            |_| {
+            |_, _| {
                 used += 1;
                 answers[used - 1].map(str::to_owned)
             },
@@ -235,13 +243,15 @@ mod tests {
             &audio(),
             &options(WIDE),
             || BUDGET + Duration::from_millis(1),
-            |_| unreachable!("no time"),
+            |_, _| unreachable!("no time"),
         );
         assert!(!slow);
     }
 
-    #[test]
-    fn speech_that_arrives_during_the_second_decode_stops_the_third() {
+    /// Speech arrives while decode number `during` runs. A decode that is told to stop gives no answer,
+    /// like the model; one that `finishes` had its answer just before. Returns the result and the number
+    /// of decodes that began.
+    fn interrupted(text: &str, during: usize, finishes: bool) -> (bool, usize) {
         let waiting = SpeechWaiting::default();
         let options = TranscribeOptions {
             other_speech: waiting.clone(),
@@ -249,13 +259,67 @@ mod tests {
         };
         let mut runs = 0;
         let doubtful = is_doubtful(
+            text,
+            &audio(),
+            &options,
+            || Duration::ZERO,
+            |_, must_stop| {
+                runs += 1;
+                assert!(!must_stop(), "nothing waits yet");
+                if runs == during {
+                    waiting.set(true);
+                    assert!(must_stop(), "decode {runs} goes on although speech waits");
+                }
+                (finishes || !must_stop()).then(|| "store.".into())
+            },
+        );
+        (doubtful, runs)
+    }
+
+    #[test]
+    fn a_check_gives_way_to_other_speech() {
+        let long = "Cambia la batería ya, dale.";
+        // A stopped decode is no answer, so the text stays as it is.
+        assert_eq!(interrupted("Listo.", 1, false), (false, 1));
+        assert_eq!(interrupted("Listo.", 2, false), (false, 2));
+        assert_eq!(interrupted(long, 1, false), (false, 1));
+        // The second answer came in time. A long text needs no other one, a short text does not get it.
+        assert_eq!(interrupted(long, 1, true), (true, 1));
+        assert_eq!(interrupted("Listo.", 1, true), (false, 1));
+        // Nothing arrived.
+        assert_eq!(interrupted("Listo.", 0, false), (true, 2));
+    }
+
+    #[test]
+    fn a_cancelled_transcription_stops_its_check() {
+        let options = options(WIDE);
+        let doubtful = is_doubtful(
             "Listo.",
             &audio(),
             &options,
             || Duration::ZERO,
-            |_| {
+            |_, must_stop| {
+                assert!(!must_stop());
+                options.cancel.cancel();
+                assert!(must_stop());
+                None
+            },
+        );
+        assert!(!doubtful);
+    }
+
+    #[test]
+    fn without_time_for_a_third_decode_the_second_one_counts() {
+        let spent = std::cell::Cell::new(BUDGET);
+        let mut runs = 0;
+        let doubtful = is_doubtful(
+            "Listo.",
+            &audio(),
+            &options(WIDE),
+            || spent.get(),
+            |_, _| {
                 runs += 1;
-                waiting.set(true);
+                spent.set(2 * BUDGET + Duration::from_millis(1));
                 Some("store.".into())
             },
         );

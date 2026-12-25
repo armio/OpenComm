@@ -11,8 +11,8 @@ use opencomm_core::{
     SAMPLE_RATE_HZ,
     status::ModelBackend,
     traits::{
-        CancelToken, ModelSpec, RejectReason, SpeechMargins, SttError, TranscribeOptions,
-        Transcriber, TranscriberLoader, Transcript,
+        ModelSpec, RejectReason, SpeechMargins, SttError, TranscribeOptions, Transcriber,
+        TranscriberLoader, Transcript,
     },
 };
 use std::{
@@ -174,7 +174,9 @@ impl SpeechEngine {
         audio: &[f32],
         options: &TranscribeOptions,
     ) -> Result<bool, SttError> {
-        let result = self.run(&check::padded(audio), options);
+        let result = self.run(&check::padded(audio), options, &|| {
+            options.cancel.is_cancelled()
+        });
         if options.cancel.is_cancelled() {
             return Err(SttError::Cancelled);
         }
@@ -195,7 +197,7 @@ impl SpeechEngine {
             audio,
             options,
             || started.elapsed(),
-            |audio| self.run(audio, options).ok().map(|t| t.text),
+            |audio, must_stop| self.run(audio, options, must_stop).ok().map(|t| t.text),
         );
         if options.cancel.is_cancelled() {
             return Err(SttError::Cancelled);
@@ -203,7 +205,13 @@ impl SpeechEngine {
         Ok(doubtful)
     }
 
-    fn run(&mut self, audio: &[f32], options: &TranscribeOptions) -> tc::Result<tc::Transcript> {
+    /// One decode. It ends early with [`tc::Error::Aborted`] when `must_stop` says so.
+    fn run(
+        &mut self,
+        audio: &[f32],
+        options: &TranscribeOptions,
+        must_stop: &(dyn Fn() -> bool + Sync),
+    ) -> tc::Result<tc::Transcript> {
         let vocabulary = if self.vocabulary {
             usable_terms(&options.vocabulary)
         } else {
@@ -216,7 +224,7 @@ impl SpeechEngine {
             Some(session) if short => session,
             _ => &mut self.session,
         };
-        match run_cancellable(session, audio, &run, &options.cancel) {
+        match run_until(session, audio, &run, must_stop) {
             Err(
                 error @ (tc::Error::InvalidArgument(_)
                 | tc::Error::Unsupported(_)
@@ -229,7 +237,7 @@ impl SpeechEngine {
                     vocabulary: Vec::new(),
                     ..run
                 };
-                run_cancellable(session, audio, &run, &options.cancel)
+                run_until(session, audio, &run, must_stop)
             }
             result => result,
         }
@@ -280,7 +288,7 @@ impl Transcriber for SpeechEngine {
         }
 
         let started = Instant::now();
-        let result = self.run(&samples, options);
+        let result = self.run(&samples, options, &|| options.cancel.is_cancelled());
         if options.cancel.is_cancelled() {
             return Err(SttError::Cancelled);
         }
@@ -345,12 +353,14 @@ impl Transcriber for SpeechEngine {
     }
 }
 
-/// `transcribe-cpp` has its own cancel token, so a helper thread forwards ours during the run.
-fn run_cancellable(
+/// `transcribe-cpp` has its own cancel token, so a helper thread asks `must_stop` during the run. The
+/// library looks at the token before it takes in the audio and between the words it writes. Taking in the
+/// audio cannot be stopped, and on a processor it is about 85 % of a decode.
+fn run_until(
     session: &mut tc::Session,
     audio: &[f32],
     options: &tc::RunOptions,
-    cancel: &CancelToken,
+    must_stop: &(dyn Fn() -> bool + Sync),
 ) -> tc::Result<tc::Transcript> {
     let native = tc::CancelToken::new();
     session.set_cancel_token(&native);
@@ -358,7 +368,7 @@ fn run_cancellable(
         let (done, finished) = mpsc::channel::<()>();
         let forward = move || {
             while let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(CANCEL_POLL) {
-                if cancel.is_cancelled() {
+                if must_stop() {
                     native.cancel();
                     return;
                 }
