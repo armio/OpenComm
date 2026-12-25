@@ -33,6 +33,8 @@ struct Pattern {
     keyword: String,
     /// Counts only at the start of a sentence or after a punctuation mark.
     only_as_call: bool,
+    /// The number of an entry that is only a cue, and whether a letter follows: 42 for "Q42A".
+    cue: Option<(Number, bool)>,
 }
 
 /// What a caller says in Spanish for "standby", and whether it is a common word too: "el público
@@ -120,19 +122,28 @@ impl KeywordMatcher {
     ///   "cuatro y medio". So `Q4` is neither in "cue forty two" nor in "cue four point five".
     /// - Separate numbers in a row can be one number ("four two", "one twenty", "one oh five") or
     ///   several. The longest beginning that is the number of a keyword counts: "cue four two" is
-    ///   `Q42`, and `Q4` when there is no `Q42`. A countdown to one at the end does not belong to it
-    ///   ("cue five three two one" is `Q5`), and neither does a count: in "cue four two minutes" the
-    ///   count is "two minutes", and the cue is 4. The first number always belongs to the cue. A
-    ///   countdown is a part of the number only when no other keyword matches there: `Q321` in "cue
-    ///   three two one".
+    ///   `Q42`, and `Q4` when there is no `Q42`. The first number always belongs to the cue.
+    /// - A text that can be read in two ways, one of them a call of a keyword, is a hit: a missed call is
+    ///   worse than a doubtful alert. When both ways are keywords, the likely one is found.
+    /// - A countdown of three or more steps down to one does not belong to the cue, also when the
+    ///   grammar takes its first step for a part of the number: "cue five three two one" is `Q5`, "cue
+    ///   twenty three two one go" is `Q20`, "Q1 3, 2, 1" is `Q1`. The longer number, `Q23`, is found
+    ///   when `Q20` is no keyword. In the same way "cue twenty five minutes" is `Q20`.
     /// - A model can write a cue and its countdown in one: "Q5321 go". From four digits on, `Q5` is
     ///   found there when no other keyword is.
     /// - Before a number, `Q`, `cue`, `queue` and `pie` are the same, also when the Q hangs on the
     ///   letters before it: `Q42` matches `cue cuarenta y dos`, `cue number 42` and `cue no. 42`, and
-    ///   `LX` and `cue 17` match in `LXQ17`. In "cues 42, 43 and 44" all three are cues.
-    /// - A cue is not a cue when a single number counts something: "the cue one more time", "al pie
-    ///   dos segundos", "cue two of them". "Cue 42 more light", "cue 42 of the second act" and "cue
-    ///   one second verse" are cues.
+    ///   `LX` and `cue 17` match in `LXQ17`.
+    /// - A single letter behind the number of a cue belongs to it: `Q42A`, `Q42 A`, "cue 42-A" and "cue
+    ///   forty two A" are the same. Behind a space it must be a capital, and "a", "y", "o", "e" and "I"
+    ///   are always words. `Q42` is found in "cue 42A" too, unless `Q42A` is a keyword.
+    /// - After "cues" or "pies" every number of a list is a cue: "cues 5, 6 and 7", "cues 42 & 43".
+    ///   After one "cue", the numbers behind "and", "y" or "&" are too. A range, "cues 42 to 45", "pies 5
+    ///   al 8", "from cue 42 to cue 45", is each keyword whose number lies in it, for up to 100 numbers.
+    /// - A cue is not a cue when its number counts units of time or "times": "al pie dos segundos",
+    ///   "cue 42 times". Other nouns, and "of" with a number, make a count only at the end of the
+    ///   clause: "cue two of them" and "cue twelve people" are none, "cue twelve people are clear" is
+    ///   one. "Cue one more time" is none, "cue 42 more light" is one.
     /// - `standby` also matches the Spanish calls "prevenidos" and, at the start of a sentence or
     ///   after a comma, "atentos".
     /// - A keyword with [`Keyword::exact`] has none of these spellings: its words must be in the text
@@ -140,6 +151,12 @@ impl KeywordMatcher {
     ///
     /// The hits are sorted and do not overlap (the longest wins), and their byte ranges refer to the
     /// original `text`, on character boundaries, from the first to the last matched letter or digit.
+    /// Only the cues in a range share one place in the text, its end: "cues 42 to 45" gives `Q43` and
+    /// `Q44` with the same byte range as `Q45`.
+    ///
+    /// Speech needs about a millisecond with the longest list of keywords. The worst texts and lists
+    /// that anybody could make up, such as "q1 q1 q1" in both, need 1.5 s for 1,000 characters and 7.5 s
+    /// for 5,000, on the thread that calls this.
     pub fn find(&self, text: &str) -> Vec<KeywordHit> {
         if self.is_empty() {
             return Vec::new();
@@ -152,7 +169,16 @@ impl KeywordMatcher {
         // Numbers with their countdown. They count only where nothing else does.
         let mut doubtful: Vec<KeywordHit> = Vec::new();
         let words = words(text, tokens);
+        // The cues in the ranges, each with the range in the text that marks them all.
+        let mut ranges: Vec<(KeywordHit, Vec<String>)> = Vec::new();
         for (first, word) in words.iter().enumerate() {
+            if let Some(range) = &word.range {
+                ranges.extend(self.in_range(range, word, &words));
+            }
+            // The A of "Q42A" is not the name "A".
+            if word.is_glued_letter {
+                continue;
+            }
             let letter = word.token.word.chars().next();
             let by_first = letter.filter(|_| !word.is_cue);
             let by_first = by_first.and_then(|letter| self.by_first.get(&letter));
@@ -178,7 +204,9 @@ impl KeywordMatcher {
                 }
             }
         }
-        // The sort is stable: with equal ranges, the keyword that is configured first wins.
+        // The sort is stable: with equal ranges, the keyword that is configured first wins, and
+        // before it all the cues that end there.
+        hits.splice(0..0, ranges.iter().map(|(hit, _)| hit.clone()));
         for hits in [&mut hits, &mut doubtful] {
             hits.sort_by_key(|hit| (Reverse(hit.end - hit.start), hit.start));
         }
@@ -191,18 +219,79 @@ impl KeywordMatcher {
                 kept.insert(at, hit);
             }
         }
-        kept
+        if ranges.is_empty() {
+            return kept;
+        }
+        let in_range = |hit: KeywordHit| {
+            let range = ranges.iter().find(|(range, _)| *range == hit);
+            let Some((range, keywords)) = range else {
+                return vec![hit];
+            };
+            let each = keywords.iter().map(|keyword| KeywordHit {
+                keyword: keyword.clone(),
+                ..*range
+            });
+            each.collect()
+        };
+        kept.into_iter().flat_map(in_range).collect()
+    }
+
+    /// The keywords whose number is in the range that ends at `word`, in the order of the numbers.
+    fn in_range(
+        &self,
+        range: &Range,
+        word: &Word,
+        words: &[Word],
+    ) -> Option<(KeywordHit, Vec<String>)> {
+        let cues = self
+            .at_cue
+            .iter()
+            .filter_map(|at| self.patterns.get(*at))
+            .filter_map(|pattern| Some((pattern.cue.as_ref()?, &pattern.keyword)));
+        // The first number itself is found where it stands.
+        let mut found: Vec<_> = cues
+            .filter(|((number, letter), _)| {
+                let above = number.whole > range.from || !number.fraction.is_empty() || *letter;
+                let is_last = number.whole == range.to && number.fraction.is_empty();
+                number.whole >= range.from && above && (number.whole < range.to || is_last)
+            })
+            .collect();
+        found.sort_by(|((a, _), _), ((b, _), _)| {
+            (a.whole, &a.fraction).cmp(&(b.whole, &b.fraction))
+        });
+        let mut keywords: Vec<String> = Vec::new();
+        for (_, keyword) in found {
+            if !keywords.contains(keyword) {
+                keywords.push(keyword.clone());
+            }
+        }
+        let hit = KeywordHit {
+            keyword: keywords.first()?.clone(),
+            start: word.token.start,
+            end: words.get(range.end.checked_sub(1)?)?.token.end,
+        };
+        Some((hit, keywords))
     }
 }
 
 impl Pattern {
     fn new(spelling: &str, keyword: &Keyword, only_as_call: bool) -> Self {
+        let words = words(spelling, tokens(spelling));
         Self {
-            words: words(spelling, tokens(spelling)),
+            cue: only_cue(&words),
+            words,
             keyword: keyword.word.clone(),
             only_as_call,
         }
     }
+}
+
+fn only_cue(words: &[Word]) -> Option<(Number, bool)> {
+    words.first().filter(|word| word.is_cue)?;
+    let at = if words.get(1)?.is_filler { 2 } else { 1 };
+    let (number, end) = words.get(at)?.number.as_ref()?.longest()?;
+    let has_letter = words.get(*end).is_some_and(|word| word.is_cue_letter);
+    (end + usize::from(has_letter) == words.len()).then(|| (number.clone(), has_letter))
 }
 
 fn find_exact(entry: &Exact, text: &[Token], hits: &mut Vec<KeywordHit>) {
@@ -242,8 +331,23 @@ struct Word {
     is_filler: bool,
     /// A further number of "cues 42 and 43": it is a cue without a word of its own.
     after_cues: bool,
+    /// The last number of a range of cues starts here, or the word for a cue before it.
+    range: Option<Range>,
+    /// The A of "cue 42 A", which belongs to the cue.
+    is_cue_letter: bool,
+    /// The A of "42A".
+    is_glued_letter: bool,
     /// The number that starts here, in digits or in words.
     number: Option<Reading>,
+}
+
+/// "42 to 45" after "cues".
+#[derive(Clone)]
+struct Range {
+    from: u64,
+    to: u64,
+    /// The position behind the last number and its letter.
+    end: usize,
 }
 
 impl Word {
@@ -266,113 +370,381 @@ fn is_q(word: &str) -> bool {
     matches!(word, "q" | "cue" | "queue")
 }
 
+/// A range with more numbers is more likely a mistake than a call.
+const MAX_RANGE: u64 = 100;
+
 fn words(text: &str, tokens: Vec<Token>) -> Vec<Word> {
     let tokens = split_cues(text, tokens);
-    let numbers: Vec<_> = (0..tokens.len()).map(|at| number(&tokens, at)).collect();
-    let word = |at: usize| tokens.get(at).map_or("", |token| token.word.as_str());
-    let connected = |at: usize| tokens.get(at).is_some_and(Token::is_connected);
-    // The position behind the filler, if there is one at `at`.
-    let behind_filler = |at: usize| {
-        let is_filler = match word(at) {
+    let mut numbers: Vec<_> = (0..tokens.len()).map(|at| number(&tokens, at)).collect();
+    let cues = Cues::find(text, &tokens, &mut numbers);
+    let is_glued = |at: usize| is_glued_letter(&tokens, at);
+    let is_glued: Vec<bool> = (0..tokens.len()).map(is_glued).collect();
+    tokens
+        .into_iter()
+        .zip(numbers)
+        .zip(cues.0.into_iter().zip(is_glued))
+        .map(|((token, number), (cue, is_glued_letter))| Word {
+            token,
+            is_cue: cue.is_cue,
+            is_filler: cue.is_filler,
+            after_cues: cue.after_cues,
+            range: cue.range,
+            is_cue_letter: cue.is_letter,
+            is_glued_letter,
+            number,
+        })
+        .collect()
+}
+
+/// A letter directly behind a digit, as [`split_cues`] leaves it.
+fn is_glued_letter(tokens: &[Token], at: usize) -> bool {
+    let before = at.checked_sub(1).and_then(|before| tokens.get(before));
+    before.zip(tokens.get(at)).is_some_and(|(left, right)| {
+        left.end == right.start && left.is_digits() && !right.is_digits()
+    })
+}
+
+/// What a word is for a cue, see [`Word`].
+#[derive(Clone, Default)]
+struct Cue {
+    is_cue: bool,
+    is_filler: bool,
+    after_cues: bool,
+    range: Option<Range>,
+    is_letter: bool,
+}
+
+struct Cues(Vec<Cue>);
+
+impl Cues {
+    fn find(text: &str, tokens: &[Token], numbers: &mut [Option<Reading>]) -> Self {
+        let mut cues = Self(vec![Cue::default(); tokens.len()]);
+        let row = Row { text, tokens };
+        for at in 0..tokens.len() {
+            let number_at = row.behind_filler(at + 1);
+            let is_call = numbers.get(number_at).and_then(Option::as_ref);
+            if is_call.is_none_or(|number| number.counts) {
+                continue;
+            }
+            // "Was that the cue? 42 people are waiting."
+            if !row.goes_on(at + 1) && row.counts(number_at) {
+                continue;
+            }
+            // "Cue, 12, go." is a cue, but "me duele el pie, 42 personas" is not.
+            let close = || row.connected(at + 1) && row.connected(number_at);
+            let word = row.word(at);
+            if is_q(word) || row.is_plural(at) || (word == "pie" && close()) {
+                cues.list(&row, numbers, at, number_at);
+            } else if word == "pies" && close() {
+                // One number after "pies" is a length.
+                let before = cues.0.clone();
+                if cues.list(&row, numbers, at, number_at) < 2 {
+                    cues = Self(before);
+                }
+            }
+        }
+        cues
+    }
+
+    fn set(&mut self, at: usize, change: impl FnOnce(&mut Cue)) {
+        if let Some(cue) = self.0.get_mut(at) {
+            change(cue);
+        }
+    }
+
+    /// Marks the cue at `at`, whose number is at `number_at`, and the numbers that go on with it: "cues
+    /// 5, 6 and 7", "cue 42 and 43", "cues 42 to 45". Gives how many numbers there are.
+    fn list(
+        &mut self,
+        row: &Row,
+        numbers: &mut [Option<Reading>],
+        at: usize,
+        number_at: usize,
+    ) -> usize {
+        self.set(at, |cue| cue.is_cue = true);
+        if number_at > at + 1 {
+            self.set(at + 1, |cue| cue.is_filler = true);
+        }
+        let is_list = row.is_plural(at) || row.word(at) == "pies";
+        let from_here = (1..=3).filter_map(|back| at.checked_sub(back));
+        let is_range = is_list
+            || from_here
+                .into_iter()
+                .any(|at| matches!(row.word(at), "from" | "del" | "desde"));
+        // Where each number starts, with the value of the first of those that follow it directly.
+        let mut found: Vec<(usize, u64)> = Vec::new();
+        let mut number_at = number_at;
+        // The position behind the numbers that can be read as one from an earlier position, and
+        // that one.
+        let mut whole = (0, 0);
+        // Whether a range is written like the digits of one number.
+        let mut spelled = false;
+        while let Some(reading) = numbers.get(number_at).and_then(Option::as_ref) {
+            let (Some((first, first_end)), Some((longest, _))) =
+                (reading.numbers.first(), reading.numbers.last())
+            else {
+                break;
+            };
+            if number_at >= whole.0 {
+                whole = (reading.end, longest.whole);
+            }
+            let has_letter = row.has_letter(reading.end);
+            if has_letter {
+                self.set(reading.end, |cue| cue.is_letter = true);
+            }
+            found.push((number_at, first.whole));
+            // "Cues one oh five and one oh six" has no cue 5.
+            let is_zero = |at: usize| row.word(at) == "oh" || row.value(at) == Some(0);
+            let split = is_list && *first_end < reading.end && !is_zero(*first_end);
+            let next = if split {
+                *first_end
+            } else {
+                reading.end + usize::from(has_letter)
+            };
+            let Some((link, next_at)) = row.link(next, is_list, is_range) else {
+                break;
+            };
+            // "From cue 42 to cue 45" has its second cue already.
+            let is_named = link == Link::To && is_q(row.word(next_at));
+            let start = next_at;
+            let next_at = if is_named {
+                row.behind_filler(next_at + 1)
+            } else {
+                next_at
+            };
+            let Some(next) = numbers.get(next_at).and_then(Option::as_ref) else {
+                break;
+            };
+            if next.is_count
+                || row.is_no_cue(next_at, next, first.whole, is_list && link == Link::And)
+            {
+                break;
+            }
+            if !is_named {
+                self.set(next_at, |cue| cue.after_cues = true);
+            }
+            if link == Link::To
+                && let Some((to, end)) = next.numbers.last()
+                // "4-7" can also be a spelled 47, but after "cues" it is no such number.
+                && let from = if split { first.whole } else { whole.1 }
+                && let Some(1..MAX_RANGE) = to.whole.checked_sub(from)
+            {
+                spelled |= split;
+                let range = Range {
+                    from,
+                    to: to.whole,
+                    end: end + usize::from(row.has_letter(*end)),
+                };
+                self.set(start, |cue| cue.range = Some(range));
+            }
+            number_at = next_at;
+        }
+        // "Cues five six and seven" goes up in steps of one, so that is not cue 56.
+        let in_steps = found
+            .windows(2)
+            .all(|pair| matches!(pair, [(_, a), (_, b)] if a.checked_add(1) == Some(*b)));
+        if spelled || (found.len() > 2 && in_steps) {
+            for (at, _) in &found {
+                if let Some(reading) = numbers.get_mut(*at).and_then(Option::as_mut) {
+                    reading.prefer_first();
+                }
+            }
+        }
+        found.len()
+    }
+}
+
+/// How a number goes on with the one before it.
+#[derive(PartialEq, Eq)]
+enum Link {
+    And,
+    To,
+}
+
+/// The words around the numbers of cues.
+struct Row<'a> {
+    text: &'a str,
+    tokens: &'a [Token],
+}
+
+impl Row<'_> {
+    fn word(&self, at: usize) -> &str {
+        self.tokens.get(at).map_or("", |token| token.word.as_str())
+    }
+
+    fn value(&self, at: usize) -> Option<u64> {
+        up_to_thousands(self.tokens, at).map(|(value, _)| value)
+    }
+
+    fn goes_on(&self, at: usize) -> bool {
+        self.tokens.get(at).is_some_and(Token::goes_on)
+    }
+
+    /// Whether the number at `at` counts something, also when the clause goes on behind it.
+    fn counts(&self, at: usize) -> bool {
+        up_to_thousands(self.tokens, at)
+            .is_some_and(|(value, end)| counts_something(self.tokens, end, value, false))
+    }
+
+    fn connected(&self, at: usize) -> bool {
+        self.tokens.get(at).is_some_and(Token::is_connected)
+    }
+
+    /// What is written between the word at `at` and the one before it.
+    fn gap(&self, at: usize) -> &str {
+        let before = at.checked_sub(1).and_then(|before| self.tokens.get(before));
+        let gap = before.zip(self.tokens.get(at));
+        gap.and_then(|(left, right)| self.text.get(left.end..right.start))
+            .map_or("", str::trim)
+    }
+
+    fn is_plural(&self, at: usize) -> bool {
+        matches!(self.word(at), "cues" | "queues" | "qs")
+            // "Q's 42 and 43".
+            || (is_q(self.word(at)) && self.is_plural_s(at + 1))
+    }
+
+    fn is_plural_s(&self, at: usize) -> bool {
+        self.tokens
+            .get(at)
+            .is_some_and(|token| token.suffix && token.word == "s")
+    }
+
+    /// The position behind the filler, if there is one at `at`.
+    fn behind_filler(&self, at: usize) -> usize {
+        let is_filler = match self.word(at) {
             "number" | "numero" | "nº" => true,
             // "Cue no. 42", but not "cue? No, 42".
             "no" | "num" => {
-                let end = tokens.get(at).map_or(text.len(), |token| token.end);
-                connected(at) && text.get(end..).is_some_and(|rest| rest.starts_with('.'))
+                let end = self
+                    .tokens
+                    .get(at)
+                    .map_or(self.text.len(), |token| token.end);
+                let rest = self.text.get(end..);
+                self.connected(at) && rest.is_some_and(|rest| rest.starts_with('.'))
+            }
+            // "Cues del 42 al 45".
+            "del" | "from" => at
+                .checked_sub(1)
+                .is_some_and(|before| self.is_plural(before)),
+            "s" => {
+                let before = at.checked_sub(1).map(|before| self.word(before));
+                before.is_some_and(is_q) && self.is_plural_s(at)
             }
             _ => false,
         };
         at + usize::from(is_filler)
-    };
-    // The position behind the number of a cue at `at`.
-    let cue_number = |at: usize| {
-        let reading = numbers.get(at)?.as_ref()?;
-        (!reading.counts).then_some(reading.end)
-    };
-    let is_plural = |at: usize| matches!(word(at), "cues" | "queues");
-    let is_cue: Vec<bool> = (0..tokens.len())
-        .map(|at| {
-            let number_at = behind_filler(at + 1);
-            // "Cue, 12, go." is a cue, but "me duele el pie, 42 personas" is not.
-            cue_number(number_at).is_some()
-                && (is_q(word(at))
-                    || is_plural(at)
-                    || (word(at) == "pie" && connected(at + 1) && connected(number_at)))
-        })
-        .collect();
-    let mut after_cues = vec![false; tokens.len()];
-    for at in (0..tokens.len()).filter(|at| is_cue[*at] && is_plural(*at)) {
-        // Found since the last "and". What only commas separate can be a countdown.
-        let mut open = Vec::new();
-        let mut end = cue_number(behind_filler(at + 1));
-        while let Some(next) = end {
-            let is_and = matches!(word(next), "and" | "y");
-            let is_listed = tokens.get(next).is_some_and(|token| token.after_comma);
-            if !is_and && !is_listed {
-                break;
-            }
-            let number_at = next + usize::from(is_and);
-            end = cue_number(number_at).filter(|_| !is_and || connected(number_at));
-            if end.is_some() {
-                open.push(number_at);
-                if is_and {
-                    for listed in open.drain(..) {
-                        if let Some(flag) = after_cues.get_mut(listed) {
-                            *flag = true;
-                        }
-                    }
-                }
-            }
-        }
     }
-    let is_filler: Vec<bool> = (0..tokens.len())
-        .map(|at| {
-            let after_cue = at.checked_sub(1).and_then(|before| is_cue.get(before));
-            after_cue == Some(&true) && behind_filler(at) > at
-        })
-        .collect();
-    tokens
-        .into_iter()
-        .zip(numbers)
-        .zip(is_cue.into_iter().zip(is_filler).zip(after_cues))
-        .map(
-            |((token, number), ((is_cue, is_filler), after_cues))| Word {
-                token,
-                is_cue,
-                is_filler,
-                after_cues,
-                number,
-            },
-        )
-        .collect()
+
+    /// Whether the letter of a cue is at `at`, behind its number: "42A", "42-A", "42 A". The words
+    /// "a", "y", "o", "e" and "I" are none.
+    fn has_letter(&self, at: usize) -> bool {
+        let Some(token) = self.tokens.get(at) else {
+            return false;
+        };
+        if !token.single().is_some_and(char::is_alphabetic) {
+            return false;
+        }
+        if is_glued_letter(self.tokens, at) {
+            return true;
+        }
+        let written = self.text.get(token.start..token.end).unwrap_or_default();
+        let next = self.tokens.get(at + 1);
+        // "Cue 42 A-2" speaks to A2.
+        let is_alone = next.is_none_or(|next| !next.tight || next.joined_by.is_none());
+        (token.spaced || token.joined_by == Some('-'))
+            && written.chars().next().is_some_and(char::is_uppercase)
+            && token.word != "i"
+            && is_alone
+    }
+
+    /// How a list goes on at `at`, behind a number, and where the next number must be. `is_list`:
+    /// after "cues", where commas and separate numbers go on with it too.
+    fn link(&self, at: usize, is_list: bool, is_range: bool) -> Option<(Link, usize)> {
+        let token = self.tokens.get(at)?;
+        let gap = self.gap(at);
+        let word = self.word(at);
+        let follows = token.is_connected() || token.after_pause;
+        // After "cues" also "42. And 43".
+        if matches!(word, "and" | "y") && (is_list || (follows && self.connected(at + 1))) {
+            return Some((Link::And, at + 1));
+        }
+        if gap.trim_start_matches([',', ' ']) == "&" {
+            return Some((Link::And, at));
+        }
+        let is_to = matches!(word, "to" | "through" | "thru" | "al" | "a" | "hasta");
+        if is_range && token.is_connected() && is_to && self.connected(at + 1) {
+            let is_article = word == "hasta" && self.word(at + 1) == "el";
+            return Some((Link::To, at + 1 + usize::from(is_article)));
+        }
+        if is_list && matches!(gap, "-" | "\u{2013}" | "\u{2014}") && token.is_digits() {
+            return Some((Link::To, at));
+        }
+        (is_list && (token.spaced || token.after_pause || matches!(gap, "/" | "+")))
+            .then_some((Link::And, at))
+    }
+
+    /// Whether the number at `at` belongs to something else than a list of cues: a count, a
+    /// countdown, or outside of a list after "cues" a percentage. `before`: the number before it.
+    fn is_no_cue(&self, at: usize, reading: &Reading, before: u64, in_list: bool) -> bool {
+        let is_countdown = countdown(self.tokens, at)
+            .is_some_and(|steps| steps > 2 || (steps == 2 && before == 3));
+        let rest = self.tokens.get(reading.end.saturating_sub(1));
+        let rest = rest.and_then(|token| self.text.get(token.end..));
+        let is_percent = rest.is_some_and(|rest| rest.trim_start().starts_with('%'))
+            || self.word(reading.end) == "percent"
+            || (self.word(reading.end) == "por" && self.word(reading.end + 1) == "ciento");
+        is_countdown || (is_percent && !in_list) || self.counts(at)
+    }
 }
 
-/// Takes the cue out of "Q42", "LXQ17" and "LXQ quince", as if it was written "LX-Q-17".
+/// Takes the cue out of "Q42", "LXQ17" and "LXQ quince", as if it was written "LX-Q-17", and its
+/// letter off the number: "Q42A", "cue 42A".
 fn split_cues(text: &str, tokens: Vec<Token>) -> Vec<Token> {
     let mut split = Vec::with_capacity(tokens.len());
+    // Whether a cue was named before, so that "42A" can be one more.
+    let mut after_cue = false;
     for at in 0..tokens.len() {
         let token = &tokens[at];
-        let digits = token.word.bytes().rev().take_while(u8::is_ascii_digit);
-        let (letters, digits) = token.word.split_at(token.word.len() - digits.count());
+        // The A of "Q42A", and of "cue 42A".
+        let glued = token
+            .word
+            .bytes()
+            .next_back()
+            .filter(u8::is_ascii_lowercase);
+        let cut = token.word.len() - usize::from(glued.is_some());
+        let (word, letter) = token.word.split_at_checked(cut).unwrap_or_default();
+        let (word, letter) = if word.ends_with(|c: char| c.is_ascii_digit()) {
+            (word, letter)
+        } else {
+            (token.word.as_str(), "")
+        };
+        let digits = word.bytes().rev().take_while(u8::is_ascii_digit);
+        let (letters, digits) = word.split_at(word.len() - digits.count());
         let (prefix, cue) = match letters.strip_suffix("cue") {
             Some("") => ("", letters),
             _ if letters == "queue" => ("", letters),
             _ => letters.split_at(letters.strip_suffix('q').map_or(0, str::len)),
         };
+        // Then the positions in the word are the positions in the text.
+        let is_ascii = text.get(token.start..token.end).is_some_and(str::is_ascii);
         let has_cue = is_q(cue)
             // A short name without a vowel, such as LX: "Iraq 12" is no cue.
             && prefix.len() <= 3
             && prefix.bytes().all(|b| b.is_ascii_alphabetic() && !is_vowel(b.into()))
             && !(prefix.is_empty() && digits.is_empty())
             && (!digits.is_empty() || number(&tokens, at + 1).is_some())
-            // Then the positions in the word are the positions in the text.
-            && text[token.start..token.end].is_ascii();
-        if !has_cue {
+            && is_ascii;
+        after_cue |=
+            has_cue || is_q(&token.word) || matches!(&*token.word, "pie" | "cues" | "queues");
+        let has_letter =
+            after_cue && letters.is_empty() && !letter.is_empty() && !token.suffix && is_ascii;
+        if !has_cue && !has_letter {
             split.push(token.clone());
             continue;
         }
         let mut start = token.start;
-        for (i, part) in [prefix, cue, digits]
+        for (i, part) in [prefix, cue, digits, letter]
             .into_iter()
             .filter(|part| !part.is_empty())
             .enumerate()
@@ -386,7 +758,7 @@ fn split_cues(text: &str, tokens: Vec<Token>) -> Vec<Token> {
                 spaced: i == 0 && token.spaced,
                 joined_by: token.joined_by.filter(|_| i == 0),
                 starts_clause: i == 0 && token.starts_clause,
-                after_comma: i == 0 && token.after_comma,
+                after_pause: i == 0 && token.after_pause,
             });
             start += part.len();
         }
@@ -410,6 +782,8 @@ fn match_words(pattern: &[Word], text: &[Word], first: usize) -> Option<Match> {
     let (mut p, mut t) = (0, first);
     let (mut p_rest, mut t_rest) = ("", "");
     let mut with_countdown = false;
+    // Where a countdown begins, which can hang on the number: "Q5-3-2-1".
+    let mut countdown_at = None;
     if text.get(first)?.after_cues && pattern.first()?.is_cue {
         // The word for a cue stands before the first number of the list.
         p = behind_cue(pattern, 0);
@@ -418,7 +792,7 @@ fn match_words(pattern: &[Word], text: &[Word], first: usize) -> Option<Match> {
         match (p_rest.is_empty(), t_rest.is_empty()) {
             (true, true) => {
                 let Some(wanted) = pattern.get(p) else {
-                    return (!is_cut(text, first, t)).then_some(Match {
+                    return (!is_cut(text, first, t, countdown_at == Some(t))).then_some(Match {
                         end: t,
                         with_countdown,
                     });
@@ -430,8 +804,8 @@ fn match_words(pattern: &[Word], text: &[Word], first: usize) -> Option<Match> {
                     (p, t) = (behind_cue(pattern, p), behind_cue(text, t));
                     continue;
                 }
-                // "Q 2 minutes" is not cue 2.
-                if wanted.is_cue {
+                // "Q 2 minutes" is not cue 2, and "cue 42 a la una" not cue 42A.
+                if wanted.is_cue || (wanted.is_cue_letter && !word.is_cue_letter) {
                     return None;
                 }
                 // A keyword that begins with a number means what is written: "one" is not "1".
@@ -446,9 +820,18 @@ fn match_words(pattern: &[Word], text: &[Word], first: usize) -> Option<Match> {
                         let (before, end) = number.glued.as_ref().filter(|_| after_cue)?;
                         (before == wanted).then_some((*end, true))
                     };
-                    let (t_next, countdown) =
-                        number.end_of(|number| number == wanted).or_else(glued)?;
+                    // "Cue 25 minutes" as a keyword, with the unit.
+                    let count = || {
+                        let has_more = number.is_count && *p_next < pattern.len();
+                        let (value, end) = number.longest().filter(|_| has_more)?;
+                        (value == wanted).then_some((*end, false))
+                    };
+                    let (t_next, countdown) = number
+                        .end_of(|number| number == wanted)
+                        .or_else(count)
+                        .or_else(glued)?;
                     with_countdown |= countdown;
+                    countdown_at = number.countdown_at;
                     (p, t) = (*p_next, t_next);
                     continue;
                 }
@@ -546,18 +929,28 @@ const SHORT_WORDS: &[&str] = &[
 /// Whether the match is a part of a longer spelled word: "RF" is not in "R.F.I.D.", and the F of
 /// "F.O.H." is not "F". Beside a space, words of one letter are allowed: "avísale a F O H", "F O H y
 /// monitores", and so is the Q of a cue: "L. X. Q. Seventeen". "CH12" is not in "CH12.5" either.
-fn is_cut(words: &[Word], first: usize, end: usize) -> bool {
+///
+/// A cue is not cut by its letter or by the next one of a list, and nothing is cut by a countdown (`before_countdown`).
+fn is_cut(words: &[Word], first: usize, end: usize, before_countdown: bool) -> bool {
     let matched = words.get(first..end).unwrap_or_default();
     let is_single = |word: &Word| word.token.single().is_some();
     let before = first.checked_sub(1).and_then(|at| words.get(at));
     let cut_before = match (before, matched) {
-        (Some(before), [start, rest @ ..]) if !start.is_cue && is_single(start) => {
+        (Some(before), [start, rest @ ..])
+            if !start.is_cue && !start.after_cues && is_single(start) =>
+        {
             let spelled = start.is_letter() && rest.first().is_some_and(is_single);
             (start.token.tight && is_single(before)) || (spelled && before.is_consonant())
         }
         _ => false,
     };
-    let cut_after = match (matched, words.get(end)) {
+    let has_cue = matched.iter().any(|word| word.is_cue || word.after_cues);
+    let after = words.get(end).filter(|after| {
+        !before_countdown && !(has_cue && (after.is_cue_letter || after.after_cues))
+    });
+    let cut_after = match (matched, after) {
+        // A keyword such as "42" or "mic 3" is not in "42A" and "mic 3A".
+        (_, Some(after)) if after.is_glued_letter => true,
         ([rest @ .., last], Some(after)) if !after.is_cue && is_single(last) => {
             let spelled = last.is_letter() && rest.last().is_some_and(is_single);
             (after.token.tight && is_single(after)) || (spelled && after.is_consonant())
@@ -571,7 +964,7 @@ fn is_cut(words: &[Word], first: usize, end: usize) -> bool {
     cut_before
         || cut_after
         || more_number(before, matched.first())
-        || more_number(matched.last(), words.get(end))
+        || more_number(matched.last(), after)
 }
 
 /// Whether `right` goes on with a number in digits that `left` ends with: "42.5", "1,500".
@@ -609,31 +1002,45 @@ struct Reading {
     /// One entry when it is one number by its writing or its grammar. Separate numbers in a row have
     /// one for each beginning that can be read as one number: 4 and 42 for "four two". Never empty.
     numbers: Vec<(Number, usize)>,
-    /// All of the row when it ends with a countdown: 5321 for "five three two one". Hardly ever meant.
-    with_countdown: Option<(Number, usize)>,
+    /// Other meanings, which count only where no keyword has one of `numbers`: 23 for "twenty three
+    /// two one", which is 20 and a countdown, and 321 for "three two one".
+    doubtful: Vec<(Number, usize)>,
     /// What stands before a countdown in the digits of one number: 5 for "5321". Hardly ever meant
     /// after anything but a cue.
     glued: Option<(Number, usize)>,
+    /// What a keyword with these words means, which nobody writes with a countdown behind it.
+    whole: (Number, usize),
     /// The position behind the longest of `numbers`.
     end: usize,
+    /// Where a countdown begins, if there is one.
+    countdown_at: Option<usize>,
     /// A single number that tells how many: "two minutes", "one more time".
+    is_count: bool,
+    /// The same, and no part of it can be a cue: "twenty five minutes" can be cue 20 and a time.
     counts: bool,
 }
 
 impl Reading {
-    /// The meaning in a keyword, which nobody writes with a countdown or a count behind it.
     fn longest(&self) -> Option<&(Number, usize)> {
-        self.with_countdown.as_ref().or(self.numbers.last())
+        Some(&self.whole)
     }
 
-    /// The position behind the longest number that `is_wanted`, and whether a countdown is a part of
-    /// it.
+    /// The position behind the longest number that `is_wanted`, and whether it is a doubtful one.
     fn end_of(&self, is_wanted: impl Fn(&Number) -> bool) -> Option<(usize, bool)> {
-        let find = |(number, end): &(Number, usize)| is_wanted(number).then_some(*end);
-        let end = self.numbers.iter().rev().find_map(find);
-        let with_countdown = || self.with_countdown.as_ref().and_then(find);
-        end.map(|end| (end, false))
-            .or_else(|| with_countdown().map(|end| (end, true)))
+        let find = |numbers: &[(Number, usize)]| {
+            let mut from_longest = numbers.iter().rev();
+            from_longest.find_map(|(number, end)| is_wanted(number).then_some(*end))
+        };
+        find(&self.numbers)
+            .map(|end| (end, false))
+            .or_else(|| find(&self.doubtful).map(|end| (end, true)))
+    }
+
+    /// Only the first of several numbers is sure.
+    fn prefer_first(&mut self) {
+        let longer = self.numbers.split_off(1.min(self.numbers.len()));
+        self.doubtful.extend(longer);
+        self.doubtful.sort_by_key(|(_, end)| *end);
     }
 }
 
@@ -647,6 +1054,11 @@ impl Token {
     /// Whether it belongs to the word before: "cue cuarenta, dos minutos" is cue 40.
     fn is_connected(&self) -> bool {
         self.spaced || self.tight
+    }
+
+    /// Whether a countdown can go on with it: "3 2", "3, 2", "3-2", "3... 2".
+    fn goes_on(&self) -> bool {
+        self.is_connected() || self.after_pause
     }
 
     fn is_digits(&self) -> bool {
@@ -665,6 +1077,8 @@ type Part = (u64, usize);
 
 /// One of several numbers in a row.
 struct Group {
+    /// Where it starts.
+    start: usize,
     /// All numbers up to here as one, and `None` when they cannot be one: "forty two forty three".
     joined: Option<Number>,
     /// The position behind it.
@@ -673,59 +1087,219 @@ struct Group {
     value: u64,
 }
 
+impl Group {
+    /// The parts that are a number of their own when the group ends before its last words, each with
+    /// what is left: 20 and 3 for "twenty three", 100 and 25, and 120 and 5, for "one hundred twenty
+    /// five". None for "treinta y tres" and "ciento tres", which nobody says for two numbers.
+    fn splits(&self, tokens: &[Token]) -> Vec<(Part, u64)> {
+        let split = |cut: usize| {
+            let before = tokens.get(cut.checked_sub(1)?)?;
+            if matches!(&*before.word, "and" | "y" | "ciento") {
+                return None;
+            }
+            let (value, end) = up_to_thousands(tokens.get(..cut)?, self.start)?;
+            let (rest, rest_end) = up_to_thousands(tokens, cut)?;
+            let fits = end == cut && rest_end == self.end;
+            (fits && value.checked_add(rest) == Some(self.value)).then_some(((value, cut), rest))
+        };
+        (self.start + 1..self.end).filter_map(split).collect()
+    }
+
+    /// The group without its last part, see [`splits`](Self::splits).
+    fn without(&self, (_, end): Part, rest: u64) -> Option<(Number, usize)> {
+        let joined = self.joined.as_ref()?;
+        let whole = joined.whole.checked_sub(rest)?;
+        joined.fraction.is_empty().then(|| (whole.into(), end))
+    }
+}
+
 /// The number that starts at `at`, in digits or in English or Spanish words, see [`Reading`]. `None`
 /// also when it cannot be read to its end.
 fn number(tokens: &[Token], at: usize) -> Option<Reading> {
     let mut groups = groups(tokens, at)?;
+    let all = |groups: &[Group]| -> Vec<(Number, usize)> {
+        let joined = groups.iter();
+        let joined = joined.filter_map(|group| Some((group.joined.clone()?, group.end)));
+        joined.collect()
+    };
+    let everything = all(&groups);
     let last = groups.last()?;
+    let mut whole = None;
+    let mut doubtful = Vec::new();
+    let mut countdown_at = None;
     let mut counts = false;
-    let mut with_countdown = None;
-    if counts_something(tokens, last.end, last.value, groups.len() == 1) {
+    let is_count = counts_something(tokens, last.end, last.value, groups.len() == 1);
+    // "Cue twenty five minutes": cue 20, and five minutes.
+    let rounds = |last: &Group| -> Vec<(Number, usize)> {
+        let splits = last.splits(tokens).into_iter();
+        splits
+            .filter_map(|(part, rest)| last.without(part, rest))
+            .collect()
+    };
+    let numbers = if is_count {
+        let rounds = rounds(last);
+        let last = groups.pop()?;
         // "Cue four two minutes": cue 4, and two minutes.
-        counts = groups.len() == 1;
-        if !counts {
-            groups.pop();
+        if groups.is_empty() {
+            whole = last.joined.clone().map(|number| (number, last.end));
+            counts = rounds.is_empty();
+            if counts { all(&[last]) } else { rounds }
+        } else {
+            doubtful = rounds;
+            all(&groups)
+        }
+    } else if let Some(split) = countdown_split(tokens, &groups) {
+        countdown_at = split.is_sure.then_some(split.end);
+        whole = everything.last().cloned();
+        let mut numbers = all(groups.get(..split.groups)?);
+        if let Some(round) = split.round {
+            if split.is_sure {
+                numbers.push(round);
+            } else {
+                doubtful.push(round);
+                numbers.clone_from(&everything);
+            }
+        }
+        doubtful.extend(
+            everything
+                .iter()
+                .filter(|one| !numbers.contains(one))
+                .cloned(),
+        );
+        numbers
+    } else if last.value % 10 == 1 && last.end > last.start + 1 {
+        // "Cue twenty one minute": more likely cue 20 and a minute than cue 21.
+        let rounds = rounds(last);
+        let one_counts = |alone| counts_something(tokens, last.end, 1, alone);
+        if rounds.is_empty() || !one_counts(false) {
+            everything
+        } else if one_counts(true) && is_time(connected(tokens, last.end)) {
+            let last = groups.pop()?;
+            doubtful = all(&[last]);
+            let mut numbers = all(&groups);
+            numbers.extend(rounds);
+            numbers
+        } else {
+            doubtful = rounds;
+            everything
         }
     } else {
-        let in_steps = groups.iter().rev().zip(1..);
-        let steps = in_steps.take_while(|(group, step)| group.value == *step);
-        // The first number is what is called.
-        let countdown = steps.count().min(groups.len() - 1);
-        if countdown >= 2 {
-            let all = groups.last_mut()?;
-            with_countdown = all.joined.take().map(|number| (number, all.end));
-            groups.truncate(groups.len() - countdown);
+        // "Cue twenty two people are ready": cue 22, or cue 20 and two people.
+        if counts_something(tokens, last.end, last.value, false) {
+            doubtful = rounds(last);
         }
-    }
-    let numbers: Vec<_> = groups
-        .into_iter()
-        .filter_map(|group| Some((group.joined?, group.end)))
-        .collect();
-    let end = numbers.last()?.1;
-    let glued = before_countdown(tokens.get(at)?)
-        .filter(|_| end == at + 1 && !counts)
-        .map(|number| (number, end));
+        everything
+    };
+    doubtful.sort_by_key(|(_, end)| *end);
+    let longest = numbers.last()?.clone();
+    let end = longest.1;
+    let glued = before_countdown(tokens, at).filter(|(_, glued_end)| end == *glued_end && !counts);
     Some(Reading {
         numbers,
-        with_countdown,
+        doubtful,
         glued,
+        whole: whole.unwrap_or(longest),
         end,
+        countdown_at,
+        is_count: is_count && groups.is_empty(),
         counts,
     })
 }
 
-/// 5 for "5321" and 42 for "42321". Shorter ones, such as "421", are more likely one number.
-fn before_countdown(token: &Token) -> Option<Number> {
-    if token.word.len() < 4 || !token.is_digits() {
+/// Where the countdown at the end of a row of numbers begins.
+struct CountdownSplit {
+    /// How many groups stand before it.
+    groups: usize,
+    /// The number before it when it begins inside the next group: 20 for "twenty three two one".
+    round: Option<(Number, usize)>,
+    /// The position behind the number before it.
+    end: usize,
+    /// Whether `round` is more likely than the longer number.
+    is_sure: bool,
+}
+
+/// The countdown to one with which the row ends, or with which it goes on behind commas: "five three
+/// two one", "five three, two, one". What stands before it is what is called.
+fn countdown_split(tokens: &[Token], groups: &[Group]) -> Option<CountdownSplit> {
+    let last = groups.last()?;
+    let behind = countdown(tokens, last.end).unwrap_or(0);
+    let in_steps = groups.iter().rev().zip(behind + 1..);
+    let steps = in_steps.take_while(|(group, step)| group.value == *step);
+    // The first number is what is called.
+    let steps = steps.count().min(groups.len() - 1);
+    let before = groups.len() - steps;
+    let next = behind + steps as u64 + 1;
+    let called = groups.get(before - 1)?;
+    // The first step can hang on the number before it: "twenty three two one".
+    let round = called.splits(tokens).into_iter().rev();
+    let mut round = round.filter(|(_, rest)| *rest == next);
+    if next >= 2
+        && let Some((part, rest)) = round.next()
+    {
+        return Some(CountdownSplit {
+            groups: before - 1,
+            round: called.without(part, rest),
+            end: part.1,
+            // Two steps are too few to take a number apart.
+            is_sure: next >= 3,
+        });
+    }
+    // In one word, "veintitrés dos uno" and "23 2 1", the longer number is more likely.
+    let one_word = called.end == called.start + 1 && (3..10).contains(&next);
+    if one_word && called.value > 20 && called.value % 10 == next {
+        return Some(CountdownSplit {
+            groups: before,
+            round: called.without((0, called.end), next),
+            end: called.end,
+            is_sure: false,
+        });
+    }
+    let is_countdown = if behind == 0 { steps >= 2 } else { next > 3 };
+    is_countdown.then_some(CountdownSplit {
+        groups: before,
+        round: None,
+        end: called.end,
+        is_sure: true,
+    })
+}
+
+/// The first number of a countdown to one that starts at `at`, with or without commas: 3 for "three,
+/// two, one".
+fn countdown(tokens: &[Token], at: usize) -> Option<u64> {
+    let (first, mut end) = up_to_thousands(tokens, at)?;
+    if first == 0 || first > MAX_GROUPS as u64 || !tokens.get(at)?.goes_on() {
         return None;
     }
-    let steps = token.word.bytes().rev().zip(b'1'..=b'9');
+    for step in (1..first).rev() {
+        let (value, next) = up_to_thousands(tokens, end)?;
+        if value != step || !tokens.get(end)?.goes_on() {
+            return None;
+        }
+        end = next;
+    }
+    Some(first)
+}
+
+/// 5 for "5321", "5,321" and 42 for "42321", with the position behind it. Shorter ones, such as "421",
+/// are more likely one number.
+fn before_countdown(tokens: &[Token], at: usize) -> Option<(Number, usize)> {
+    let token = tokens.get(at).filter(|token| token.is_digits())?;
+    let (value, end) = up_to_thousands(tokens, at)?;
+    let digits = if end == at + 1 {
+        token.word.clone()
+    } else {
+        value.to_string()
+    };
+    if digits.len() < 4 {
+        return None;
+    }
+    let steps = digits.bytes().rev().zip(b'1'..=b'9');
     let steps = steps.take_while(|(digit, step)| digit == step).count();
     // The first digit is what is called.
-    let countdown = steps.min(token.word.len() - 1);
-    let (before, _) = token.word.split_at_checked(token.word.len() - countdown)?;
+    let countdown = steps.min(digits.len() - 1);
+    let (before, _) = digits.split_at_checked(digits.len() - countdown)?;
     let number: u64 = before.parse().ok().filter(|_| countdown >= 3)?;
-    Some(number.into())
+    Some((number.into(), end))
 }
 
 /// The numbers that follow each other from `at` without a mark between them.
@@ -744,6 +1318,7 @@ fn groups(tokens: &[Token], at: usize) -> Option<Vec<Group>> {
     let mut only_digits = is_digit(first, at, end);
     let mut whole = Some(first);
     let mut groups = vec![Group {
+        start: at,
         joined: whole.map(Number::from),
         end,
         value: first,
@@ -763,12 +1338,22 @@ fn groups(tokens: &[Token], at: usize) -> Option<Vec<Group>> {
             only_digits = false;
         }
         can_pair = false;
-        end = next;
         groups.push(Group {
+            start: end,
             joined: whole.map(Number::from),
-            end,
+            end: next,
             value,
         });
+        end = next;
+    }
+    // "Q5,3,2,1".
+    if tokens
+        .get(end)
+        .is_some_and(|token| token.tight || token.after_pause)
+        && fraction(tokens, end).is_none()
+        && countdown(tokens, end).is_some_and(|steps| steps > 2)
+    {
+        return Some(groups);
     }
     // A decimal part belongs to the last one.
     let Some(parts) = fraction(tokens, end) else {
@@ -784,6 +1369,8 @@ fn groups(tokens: &[Token], at: usize) -> Option<Vec<Group>> {
     }
     for (i, (fraction, end, value)) in parts.into_iter().enumerate() {
         groups.push(Group {
+            // Never split.
+            start: end,
             joined: whole.map(|whole| Number { whole, fraction }),
             end,
             // "Point three" belongs to the number, whatever follows.
@@ -832,7 +1419,9 @@ fn counts_something(tokens: &[Token], end: usize, value: u64, alone: bool) -> bo
     };
     let few = value < 10;
     match word(0) {
-        Some(next) if COUNTED.contains(&next) => true,
+        Some(next) if COUNTED_TIMES.contains(&next) => true,
+        // "Cue two bars." is a count, "cue 42 bars before the end" a call.
+        Some(next) if COUNTED.contains(&next) => !alone || ends(1),
         // "Cue one second verse" is a cue, and so is "cue three one second verse".
         Some("second" | "segundo") => value == 1 && ends(1),
         Some(next) if COUNTED_ONCE.contains(&next) => value == 1 && (!alone || ends(1)),
@@ -840,23 +1429,40 @@ fn counts_something(tokens: &[Token], end: usize, value: u64, alone: bool) -> bo
         Some("more" | "mas") => match word(1) {
             Some("people" | "personas") => false,
             Some("second" | "segundo") => value == 1,
-            Some(next) => COUNTED.contains(&next) || COUNTED_ONCE.contains(&next),
+            Some(next) if COUNTED.contains(&next) => !alone || ends(2),
+            Some(next) => COUNTED_TIMES.contains(&next) || COUNTED_ONCE.contains(&next),
             None => few && ends(1),
         },
-        // "Two of them", "1 of 3", but "cue 42 of the second act".
+        // "Two of them", "1 of 3", but "cue 42 of the second act" and "cue 5 of 12 is ready".
         Some("of" | "de") => match word(1) {
             Some(next) if PRONOUNS.contains(&next) => true,
-            Some(_) => few && up_to_thousands(tokens, end + 1).is_some(),
+            Some(_) => {
+                let number = up_to_thousands(tokens, end + 1).filter(|_| few);
+                number.is_some_and(|(_, behind)| !alone || ends(behind - end))
+            }
             None => false,
         },
         _ => false,
     }
 }
 
-/// What a number counts, whatever it is.
+/// A single unit of time.
+fn is_time(word: Option<&str>) -> bool {
+    matches!(
+        word,
+        Some("second" | "minute" | "hour" | "segundo" | "minuto" | "hora")
+    )
+}
+
+/// What a number always counts.
+const COUNTED_TIMES: &[&str] = &[
+    "seconds", "minutes", "hours", "times", "segundos", "minutos", "horas", "veces",
+];
+
+/// What a number counts at the end of a clause. Behind the number of a cue the next sentence can begin
+/// with it: "cue 12, people are clear" comes without the comma too.
 const COUNTED: &[&str] = &[
-    "seconds", "minutes", "hours", "times", "bars", "beats", "measures", "people", "segundos",
-    "minutos", "horas", "veces", "compases", "tiempos", "personas",
+    "bars", "beats", "measures", "people", "compases", "tiempos", "personas",
 ];
 
 /// The same after "one", besides "second" and "segundo".
@@ -866,7 +1472,7 @@ const COUNTED_ONCE: &[&str] = &[
 ];
 
 const PRONOUNS: &[&str] = &[
-    "them", "us", "you", "ellos", "ellas", "nosotros", "nosotras", "ustedes",
+    "them", "those", "us", "you", "ellos", "ellas", "nosotros", "nosotras", "ustedes",
 ];
 
 /// One digit behind a decimal point, written or spoken, that stands alone.

@@ -32,8 +32,8 @@ struct Token {
     joined_by: Option<char>,
     /// The first word, or a punctuation mark such as `.` or `,` is before it.
     starts_clause: bool,
-    /// Only a comma, with or without spaces, is before it.
-    after_comma: bool,
+    /// Only a comma or "...", with or without spaces, is before it.
+    after_pause: bool,
 }
 
 impl Token {
@@ -67,6 +67,7 @@ fn tokens(text: &str) -> Vec<Token> {
         if tokens.is_empty() || !separator.is_empty() {
             let mut marks = separator.chars();
             let joined_by = marks.next().filter(|_| marks.next().is_none());
+            let pause = separator.trim();
             tokens.push(Token {
                 word: String::new(),
                 start,
@@ -77,7 +78,8 @@ fn tokens(text: &str) -> Vec<Token> {
                 joined_by,
                 starts_clause: tokens.is_empty()
                     || separator.contains(['.', ',', ';', ':', '!', '?', '¡', '¿', '…', '\n']),
-                after_comma: separator.trim() == ",",
+                after_pause: matches!(pause, "," | "…")
+                    || (pause.len() > 1 && pause.bytes().all(|b| b == b'.')),
             });
             separator.clear();
         }
@@ -758,8 +760,17 @@ mod tests {
             let [keywords, text, expected] = line.split('|').collect::<Vec<_>>()[..] else {
                 panic!("not three parts: {line}");
             };
-            let matcher = matcher(&keywords.split(';').collect::<Vec<_>>());
-            let hits = matcher.find(text);
+            // "=" stands before a keyword that is searched exactly.
+            let keywords = keywords
+                .split(';')
+                .map(|word| match word.strip_prefix('=') {
+                    Some(word) => Keyword {
+                        exact: true,
+                        ..Keyword::new(word)
+                    },
+                    None => Keyword::new(word),
+                });
+            let hits = KeywordMatcher::new(&keywords.collect::<Vec<_>>()).find(text);
             let hits: Vec<_> = hits.iter().map(|hit| hit.keyword.as_str()).collect();
             let expected: Vec<_> = expected.split(';').filter(|name| *name != "-").collect();
             if hits != expected {
@@ -767,7 +778,7 @@ mod tests {
             }
             count += 1;
         }
-        assert!(count > 480, "{count}");
+        assert!(count > 1200, "{count}");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -850,11 +861,24 @@ mod tests {
 
     #[test]
     fn hits_are_on_character_boundaries_for_any_text() {
-        let keywords = matcher(&["standby", "Q42", "CH-12", "LX", "¿qué?", "cámara dos", "ñ"]);
+        // An accent on a digit, and a letter of a cue behind it.
+        assert_eq!(found(&["42é"], "cues 42\u{301}é"), ["42\u{301}é"]);
+        let keywords = matcher(&[
+            "standby",
+            "Q42",
+            "Q12",
+            "Q41",
+            "Q42A",
+            "CH-12",
+            "LX",
+            "¿qué?",
+            "cámara dos",
+            "ñ",
+        ]);
         let parts = [
-            "Q", "q", "42", "4", "LXQ", "ñ", "n\u{303}", " ", "-", ". ", "stand", "by", "cuarenta",
-            " y ", "dos", "ß", "İ", "４２", "²", "c\u{301}", "\u{301}", "'", "🎤", "que", "ch",
-            "12", "hundred", "cien",
+            "cues ", " to ", "A", "a", "Q", "q", "42", "4", "LXQ", "ñ", "n\u{303}", " ", "-", ". ",
+            "stand", "by", "cuarenta", " y ", "dos", "ß", "İ", "４２", "²", "c\u{301}", "\u{301}",
+            "'", "🎤", "que", "ch", "12", "hundred", "cien",
         ];
         // A simple generator is enough, and gives the same texts each time.
         let mut state = 1_u32;
@@ -864,11 +888,16 @@ mod tests {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 text += parts[(state >> 16) as usize % parts.len()];
             }
-            let mut end = 0;
+            let mut before = 0..0;
             for hit in keywords.find(&text) {
-                assert!(hit.start >= end && hit.start < hit.end, "{text}");
-                assert!(text.get(hit.start..hit.end).is_some(), "{text}");
-                end = hit.end;
+                // The cues of a range share one place.
+                let place = hit.start..hit.end;
+                assert!(place.start >= before.end || place == before, "{text}");
+                assert!(
+                    text.get(place.clone()).is_some_and(|hit| !hit.is_empty()),
+                    "{text}"
+                );
+                before = place;
             }
         }
     }
