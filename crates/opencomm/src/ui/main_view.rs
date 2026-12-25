@@ -22,7 +22,7 @@ use gpui_kit_assets::IconName;
 use opencomm_core::{
     config::McpAccess,
     events::AlertLevel,
-    status::{CaptureState, McpHttpState, ModelBackend, ModelState},
+    status::{CaptureState, McpHttpState, ModelState, ProblemKind},
 };
 use std::time::Duration;
 
@@ -136,12 +136,12 @@ impl Render for StatusLine {
                 .child(content)
         };
         let behind = state.is_behind();
+        // Only a Mac with Apple Silicon expects the graphics processor.
+        let slow = state.problem(ProblemKind::ModelOnProcessor).is_some();
         let model = state.model.as_ref().map(|model| {
             let percent = format!("{:.0}", model.progress.unwrap_or_default() * 100.);
             let (tint, label) = match model.state {
-                ModelState::Ready if behind || model.backend == Some(ModelBackend::Processor) => {
-                    (theme::WARNING, s.model_ready.to_owned())
-                }
+                ModelState::Ready if behind || slow => (theme::WARNING, s.model_ready.to_owned()),
                 ModelState::Ready => (theme::ACCENT, s.model_ready.to_owned()),
                 ModelState::Loading => (theme::WARNING, s.model_loading.into()),
                 ModelState::Downloading => (theme::WARNING, fill(s.model_downloading, &[&percent])),

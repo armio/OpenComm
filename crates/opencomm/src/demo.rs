@@ -688,7 +688,7 @@ impl State {
         }
         self.queue = QueueStatus {
             depth: WAITING as u32,
-            oldest_wait_ms: 37_000,
+            oldest_wait_ms: 11_600,
             dropped: 2,
         };
     }

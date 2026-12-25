@@ -25,7 +25,7 @@ use opencomm_core::{
     config::{AUTO_OUTPUT, Keyword, McpAccess, TimeFormat, UiLanguage},
     levels::Meters,
     model::ChannelIndex,
-    status::{McpHttpState, ModelBackend, ModelState, PermissionState},
+    status::{McpHttpState, ModelBackend, ModelState, PermissionState, ProblemKind},
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
@@ -669,10 +669,15 @@ impl SettingsView {
                 .then_some(status.backend)
                 .flatten()
         });
+        let slow = self
+            .state
+            .read(cx)
+            .problem(ProblemKind::ModelOnProcessor)
+            .is_some();
         let runs_on = running.map(|backend| match backend {
             ModelBackend::Gpu => muted(s.runs_on_gpu, cx),
             ModelBackend::Processor => {
-                muted(s.runs_on_processor, cx).text_color(color(theme::WARNING))
+                muted(s.runs_on_processor, cx).when(slow, |el| el.text_color(color(theme::WARNING)))
             }
         });
         let note = model_note(model, Look::get(cx).lang).to_owned();

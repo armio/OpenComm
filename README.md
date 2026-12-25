@@ -146,9 +146,9 @@ people at the same time, on 2, 4 and 16 channels.
 
 | Model | Wrong words | Median delay after the speech | Memory |
 |---|---|---|---|
-| Cohere Transcribe 2.0 | 3.4 % | 2.6 s | 1.4 GB |
+| Cohere Transcribe 2.0 | 3.4 % | 2.8 s | 1.4 GB |
 | Parakeet Ultra | 4.4 % | 1.6 s | 1.2 GB |
-| Cohere Transcribe 2.0 Nano | 4.9 % | 1.5 s | 0.6 GB |
+| Cohere Transcribe 2.0 Nano | 4.9 % | 2.1 s | 0.6 GB |
 
 The delay includes the 0.7 s of silence that ends a message. There are no measurements on a Mac yet.
 
