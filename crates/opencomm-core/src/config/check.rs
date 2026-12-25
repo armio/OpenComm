@@ -1,8 +1,8 @@
 //! Validation, warnings, migrations, and the step from an untyped document to a [`Config`].
 
 use super::{
-    CONFIG_VERSION, ChannelConfig, Config, ConfigIssue, MAX_CHANNEL_NAME_CHARS, MAX_KEYWORDS,
-    MAX_VOCABULARY, McpAccess,
+    CONFIG_VERSION, ChannelConfig, Config, ConfigIssue, MAX_ALIASES, MAX_CHANNEL_NAME_CHARS,
+    MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_VOCABULARY, McpAccess,
 };
 use crate::{MAX_CHANNELS, text};
 use serde_json::{Map, Value, json};
@@ -82,6 +82,20 @@ impl Range {
     }
 }
 
+/// What is wrong with a keyword or an alias. Settings fields use it too, before they save.
+pub fn keyword_problem(text: &str) -> Option<String> {
+    let length = text.chars().count();
+    if length > MAX_KEYWORD_CHARS {
+        Some(format!(
+            "must have at most {MAX_KEYWORD_CHARS} characters, got {length}"
+        ))
+    } else if text::normalize(text).is_empty() {
+        Some("must contain a letter or a digit".to_owned())
+    } else {
+        None
+    }
+}
+
 /// Checks everything that the types cannot express, and returns every problem, not only the first.
 ///
 /// - `channels`: at most [`MAX_CHANNELS`]; no index twice; names 1 to [`MAX_CHANNEL_NAME_CHARS`]
@@ -91,8 +105,8 @@ impl Range {
 ///   (compared after both defaults are applied); NaN and infinity are errors
 /// - `input.device`, `input.device_name`, `alerts.sound.device` and `transcription.model` not blank when set. Whether a
 ///   device is connected or a model is known is not checked here
-/// - at most [`MAX_KEYWORDS`] keywords, no blank word or alias, and each must contain a letter or
-///   a digit; at most [`MAX_VOCABULARY`] entries in the vocabulary, none blank, each on one line
+/// - at most [`MAX_KEYWORDS`] keywords with at most [`MAX_ALIASES`] aliases each; every word and
+///   alias has a letter or a digit and at most [`MAX_KEYWORD_CHARS`] characters; at most [`MAX_VOCABULARY`] entries in the vocabulary, none blank, each on one line
 /// - `logging.formats` without duplicates
 pub fn validate(config: &Config) -> Vec<ConfigIssue> {
     let mut issues = Vec::new();
@@ -152,18 +166,20 @@ pub fn validate(config: &Config) -> Vec<ConfigIssue> {
         );
     }
     for (i, keyword) in keywords.iter().enumerate() {
-        if text::normalize(&keyword.word).is_empty() {
+        let path = format!("alerts.keywords[{i}]");
+        let count = keyword.aliases.len();
+        if count > MAX_ALIASES {
             bad(
-                format!("alerts.keywords[{i}]"),
-                "must contain a letter or a digit".into(),
+                format!("{path}.aliases"),
+                format!("at most {MAX_ALIASES} aliases, got {count}"),
             );
         }
+        if let Some(problem) = keyword_problem(&keyword.word) {
+            bad(path.clone(), problem);
+        }
         for (j, alias) in keyword.aliases.iter().enumerate() {
-            if text::normalize(alias).is_empty() {
-                bad(
-                    format!("alerts.keywords[{i}].aliases[{j}]"),
-                    "must contain a letter or a digit".into(),
-                );
+            if let Some(problem) = keyword_problem(alias) {
+                bad(format!("{path}.aliases[{j}]"), problem);
             }
         }
     }
@@ -621,8 +637,8 @@ mod tests {
         config.alerts.keywords = vec![
             Keyword::new("..."),
             Keyword {
-                word: "FOH".into(),
                 aliases: vec![String::new()],
+                ..Keyword::new("FOH")
             },
         ];
         config.input.device = Some(String::new());
@@ -663,12 +679,21 @@ mod tests {
             ..Config::default()
         };
         config.channels[0].name = "ñ".repeat(MAX_CHANNEL_NAME_CHARS);
-        config.alerts.keywords = vec![Keyword::new("a"); MAX_KEYWORDS];
+        let longest = "ñ".repeat(MAX_KEYWORD_CHARS);
+        let keyword = Keyword {
+            aliases: vec![longest.clone(); MAX_ALIASES],
+            ..Keyword::new(longest)
+        };
+        config.alerts.keywords = vec![keyword; MAX_KEYWORDS];
         config.transcription.vocabulary = vec!["a".into(); MAX_VOCABULARY];
         assert_eq!(validate(&config), []);
         config.channels[0].name.push('x');
         config.channels.push(channel(1, "extra"));
         config.alerts.keywords.push(Keyword::new("b"));
+        let first = &mut config.alerts.keywords[0];
+        first.word.push('x');
+        first.aliases[1].push('x');
+        first.aliases.push("c".into());
         config.transcription.vocabulary.push("b".into());
         assert_eq!(
             paths(&validate(&config)),
@@ -677,6 +702,9 @@ mod tests {
                 "channels[0].name",
                 "channels[128].index",
                 "alerts.keywords",
+                "alerts.keywords[0].aliases",
+                "alerts.keywords[0]",
+                "alerts.keywords[0].aliases[1]",
                 "transcription.vocabulary"
             ]
         );

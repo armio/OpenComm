@@ -3,7 +3,8 @@
 //! `sessions/<session id>.jsonl` is the source of truth, one [`LogRecord`] per line, append only.
 //! Each line is written and flushed before the message is shown, because the app gets only 200 ms
 //! when it quits and nothing at all when the power fails. The other formats in `logging.formats`
-//! are written beside it, one entry per message. A damaged or unknown line is skipped with a log
+//! are written beside it, one entry per message. When one of them could not be written, it is made
+//! again from the session file, so it has no gap. A damaged or unknown line is skipped with a log
 //! entry when a file is read; it never stops the app.
 
 mod format;
@@ -25,7 +26,7 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -102,7 +103,8 @@ impl From<SessionLogError> for ApiError {
 pub struct Appended {
     pub message: Message,
     /// The message is valid and in memory also when saving failed (disk full): show it, and report
-    /// this error once.
+    /// this error once. `Ok` when only a text file could not be written, because the message is safe;
+    /// see [`SessionLog::text_trouble`].
     pub saved: Result<(), SessionLogError>,
     /// The file or its folder had been moved, deleted or replaced since the last write, and the file
     /// was made again at its place. The caller adds a `LogRestored` marker that names the folder.
@@ -125,6 +127,15 @@ pub struct LogTrouble {
     pub error: ApiError,
     /// Messages that are only in memory. At most [`RECENT_MESSAGES`].
     pub unsaved: usize,
+}
+
+/// While the session is saved but one of its text files is not, see [`SessionLog::text_trouble`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextTrouble {
+    /// When the first write failed.
+    pub since: DateTime<Utc>,
+    /// Names the file that cannot be written, and why.
+    pub error: ApiError,
 }
 
 const MAX_TITLE_CHARS: usize = 100;
@@ -152,6 +163,13 @@ pub struct SessionLog {
     unsaved: VecDeque<Message>,
     /// The last write failed.
     trouble: Option<(DateTime<Utc>, ApiError)>,
+    /// The formats that lack something, because a write failed.
+    broken: Vec<TextFormat>,
+    text_trouble: Option<TextTrouble>,
+    /// The ids of the messages that are not saved are above everything that a later run counts up to.
+    ids_are_safe: bool,
+    /// See [`interrupted_since`](Self::interrupted_since).
+    interrupted: Option<DateTime<Utc>>,
     /// Every session file with messages, sorted by id.
     index: Vec<IdRange>,
     last_id: MessageId,
@@ -175,14 +193,7 @@ fn identity(metadata: &fs::Metadata) -> Identity {
 fn is_in_place(file: &File, path: &Path) -> io::Result<bool> {
     match fs::metadata(path) {
         Ok(there) => Ok(there.len() > 0 && identity(&there) == identity(&file.metadata()?)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(false)
-        }
+        Err(error) if is_missing(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -202,7 +213,8 @@ impl SessionLog {
     /// from older sessions too, so a client with an old `since_id` misses nothing.
     ///
     /// The next id is one above the highest id in any session file, also when the newest file is
-    /// damaged or empty.
+    /// damaged or empty. When a file cannot be read, its ids are unknown, and the next one is at least
+    /// the Unix time in seconds; see [`open_in_memory`](Self::open_in_memory).
     pub fn open(
         paths: &AppPaths,
         options: SessionLogOptions,
@@ -210,14 +222,11 @@ impl SessionLog {
     ) -> Result<Self, SessionLogError> {
         fs::create_dir_all(&paths.sessions).map_err(io_error("create", &paths.sessions))?;
 
-        let mut summaries = Vec::new();
-        for id in session_ids(&paths.sessions)? {
-            match summarize(&session_path(paths, &id), &id) {
-                Ok(summary) => summaries.push(summary),
-                Err(error) => tracing::error!(session = %id, %error, "cannot read a session file"),
-            }
+        let (summaries, complete) = summarize_all(paths, session_ids(&paths.sessions)?);
+        let mut last_id = summaries.iter().map(|s| s.highest_id).max().unwrap_or(0);
+        if !complete {
+            last_id = last_id.max(id_from_time(now));
         }
-        let last_id = summaries.iter().map(|s| s.highest_id).max().unwrap_or(0);
         let mut index: Vec<IdRange> = summaries.iter().filter_map(Summary::ids).collect();
         index.sort_by_key(|range| range.last);
 
@@ -242,6 +251,16 @@ impl SessionLog {
             let age = (now - newest.last_record).abs().to_std();
             newest.has_header && age.is_ok_and(|age| age < options.resume_within)
         });
+        let interrupted = resumed
+            .as_ref()
+            .filter(|session| session.meta.ended_at.is_none())
+            .map(|session| {
+                let path = session_path(paths, &session.meta.id);
+                let changed = fs::metadata(path).and_then(|metadata| metadata.modified());
+                let changed = changed.ok().map(DateTime::<Utc>::from);
+                let alive = changed.filter(|time| *time <= now);
+                alive.map_or(session.last_record, |time| time.max(session.last_record))
+            });
         let (current, file) = match resumed {
             Some(newest) => {
                 let mut meta = newest.meta;
@@ -269,6 +288,10 @@ impl SessionLog {
             recent,
             unsaved: VecDeque::new(),
             trouble: None,
+            broken: Vec::new(),
+            text_trouble: None,
+            ids_are_safe: false,
+            interrupted,
             index,
             last_id,
         })
@@ -281,34 +304,23 @@ impl SessionLog {
     /// `append` and each [`retry`](Self::retry) tries the real folder again, and writes everything
     /// that is missing as soon as it can.
     ///
-    /// The ids go on after the highest one in the folder. When the folder or one of its files cannot
-    /// be read, that id is unknown, and the ids go on from the Unix time in seconds if that is
-    /// higher. No log reaches it by counting, so an id is never given twice in one installation.
+    /// Its messages may never reach the disk, and then the next run does not know their ids. The ids
+    /// therefore go on from the Unix time in seconds when that is higher than the highest id in the
+    /// folder. No log reaches it by counting. A later run that finds none of these messages starts
+    /// below them, and tells a client that asks with one of these ids that the ids have restarted
+    /// (`ids_restarted`); it never takes a new message for one that the client has seen.
+    /// [`append`](Self::append) does the same when saving fails while the app runs.
     pub fn open_in_memory(
         paths: &AppPaths,
         options: SessionLogOptions,
         now: DateTime<Utc>,
         error: &SessionLogError,
     ) -> Self {
-        let ids = session_ids(&paths.sessions);
-        let mut complete = ids.is_ok();
-        let mut last_id = 0;
-        let mut index = Vec::new();
-        for id in ids.unwrap_or_default() {
-            match summarize(&session_path(paths, &id), &id) {
-                Ok(summary) => {
-                    last_id = summary.highest_id.max(last_id);
-                    index.extend(summary.ids());
-                }
-                Err(error) => {
-                    tracing::error!(session = %id, %error, "cannot read a session file");
-                    complete = false;
-                }
-            }
-        }
-        if !complete {
-            last_id = last_id.max(MessageId::try_from(now.timestamp()).unwrap_or(0));
-        }
+        let ids = session_ids(&paths.sessions).unwrap_or_default();
+        let (summaries, _) = summarize_all(paths, ids);
+        let highest = summaries.iter().map(|s| s.highest_id).max().unwrap_or(0);
+        let last_id = highest.max(id_from_time(now));
+        let mut index: Vec<IdRange> = summaries.iter().filter_map(Summary::ids).collect();
         index.sort_by_key(|range| range.last);
         let id = (1..1000)
             .map(|attempt| SessionId::from_time(now, attempt))
@@ -332,6 +344,10 @@ impl SessionLog {
             recent: VecDeque::new(),
             unsaved: VecDeque::new(),
             trouble: Some((now, ApiError::new(ErrorCode::Io, error.to_string()))),
+            broken: Vec::new(),
+            text_trouble: None,
+            ids_are_safe: true,
+            interrupted: None,
             index,
             last_id,
         }
@@ -347,9 +363,36 @@ impl SessionLog {
         })
     }
 
+    /// Set while a text file (txt, csv, srt) of the current session lacks something because it could
+    /// not be written. It ends when every such file was made again from the session file. The controller
+    /// shows it as `ProblemKind::TextFiles`, never as `Log`, and adds no marker.
+    pub fn text_trouble(&self) -> Option<&TextTrouble> {
+        self.text_trouble.as_ref()
+    }
+
+    /// Set when this log continues a session that was not closed: the app crashed or lost power. The
+    /// last time at which it was certainly running, from the last record or
+    /// [`still_running`](Self::still_running). The controller adds one `AppNotRunning` marker at the
+    /// start with the time from then until now.
+    pub fn interrupted_since(&self) -> Option<DateTime<Utc>> {
+        self.interrupted
+    }
+
+    /// The controller calls it every 10 s or so, so that a later start knows how long the app was not
+    /// running although nobody spoke before. It only sets the time of the session file. Problems do not
+    /// matter: then the last message counts.
+    pub fn still_running(&self, now: DateTime<Utc>) {
+        if let Some(file) = &self.file
+            && let Err(error) = file.set_modified(now.into())
+        {
+            tracing::debug!(%error, "cannot set the time of the session file");
+        }
+    }
+
     /// Tries to write what is missing, without a new message. The controller calls it every few
-    /// seconds while there is [`trouble`](Self::trouble). After `Ok` everything is on disk, and the
-    /// controller adds a `LogRestored` marker.
+    /// seconds while there is [`trouble`](Self::trouble) or [`text_trouble`](Self::text_trouble).
+    /// After `Ok` every message is in the session file. When there was `trouble` before, the controller
+    /// adds a `LogRestored` marker. Look at `text_trouble` for the text files.
     pub fn retry(&mut self) -> Result<(), SessionLogError> {
         // Without a waiting message nothing else would touch the disk.
         let result = self.ready_file().and_then(|file| {
@@ -364,6 +407,9 @@ impl SessionLog {
     }
 
     fn note(&mut self, result: &Result<(), SessionLogError>) {
+        if result.is_ok() {
+            self.ids_are_safe = false;
+        }
         self.trouble = match result {
             Ok(()) => None,
             Err(error) => {
@@ -395,6 +441,10 @@ impl SessionLog {
         self.options.formats = formats;
         let wanted = self.text_formats();
         self.side_files.retain(|side| wanted.contains(&side.format));
+        self.broken.retain(|format| wanted.contains(format));
+        if self.broken.is_empty() {
+            self.text_trouble = None;
+        }
     }
 
     /// Ends the current session and starts another. Without a title it gets the local date and time.
@@ -417,14 +467,20 @@ impl SessionLog {
         self.file = Some(file);
         self.restoring = false;
         self.side_files.clear();
+        // The text files of the old session had their last chance in `write_unsaved`.
+        self.broken.clear();
+        self.text_trouble = None;
         Ok(&self.current)
     }
 
     /// Gives the message the next id, writes it, flushes, and keeps it in memory. After a write
     /// error the next call opens the file again and first writes what is missing.
+    ///
+    /// The first message that cannot be saved gets the Unix time in seconds as its id when that is
+    /// higher, and the next ones go on from there, see [`open_in_memory`](Self::open_in_memory).
     pub fn append(&mut self, message: NewMessage) -> Appended {
         self.last_id += 1;
-        let message = message.into_message(self.last_id, self.current.id.clone());
+        let mut message = message.into_message(self.last_id, self.current.id.clone());
         self.current.message_count += 1;
         self.current.ended_at = None;
         match self.index.last_mut() {
@@ -450,6 +506,12 @@ impl SessionLog {
         self.unsaved.push_back(message.clone());
         let saved = self.write_unsaved();
         self.note(&saved);
+        if saved.is_err() && !self.ids_are_safe {
+            self.ids_are_safe = true;
+            // Nobody has seen this message yet.
+            self.renumber_newest(id_from_time(Utc::now()));
+            message.id = self.last_id;
+        }
         let recreated = self.recreated.take();
         Appended {
             message,
@@ -457,6 +519,26 @@ impl SessionLog {
             recreated: recreated.is_some(),
             not_restored: recreated.unwrap_or(0),
         }
+    }
+
+    /// Gives the newest message a higher id. Does nothing when `id` is not higher.
+    fn renumber_newest(&mut self, id: MessageId) {
+        let old = self.last_id;
+        if id <= old {
+            return;
+        }
+        for messages in [&mut self.recent, &mut self.unsaved] {
+            if let Some(newest) = messages.back_mut().filter(|message| message.id == old) {
+                newest.id = id;
+            }
+        }
+        if let Some(range) = self.index.last_mut() {
+            if range.first == old {
+                range.first = id;
+            }
+            range.last = id;
+        }
+        self.last_id = id;
     }
 
     /// For any session. Returns the changed message.
@@ -609,6 +691,11 @@ impl SessionLog {
             paths: self.paths.clone(),
             current: self.current.clone(),
             unsaved: self.unsaved.iter().cloned().collect(),
+            file: self.file.as_ref().and_then(|file| file.try_clone().ok()),
+            recent: (self.recent.iter())
+                .filter(|message| message.session_id == self.current.id)
+                .cloned()
+                .collect(),
         }
     }
 
@@ -650,8 +737,9 @@ impl SessionLog {
             .collect()
     }
 
+    /// `Ok` when every message is in the session file. A problem with a text file is in
+    /// `text_trouble` then.
     fn write_unsaved(&mut self) -> Result<(), SessionLogError> {
-        let mut result = Ok(());
         while let Some(message) = self.unsaved.front() {
             let record = LogRecord::Message(message.clone());
             self.write_record(&record)?;
@@ -660,20 +748,75 @@ impl SessionLog {
                 continue;
             };
             for format in self.text_formats() {
-                if let Err(error) = self.write_side_file(format, &message) {
-                    result = Err(error);
+                if !self.broken.contains(&format)
+                    && let Err(error) = self.write_side_file(format, &message)
+                {
+                    self.broken.push(format);
+                    self.note_text_trouble(&error);
                 }
             }
         }
-        result
+        self.repair_text_files();
+        Ok(())
+    }
+
+    fn note_text_trouble(&mut self, error: &SessionLogError) {
+        let since = self.text_trouble.as_ref().map(|trouble| trouble.since);
+        self.text_trouble = Some(TextTrouble {
+            since: since.unwrap_or_else(Utc::now),
+            error: ApiError::new(ErrorCode::Io, error.to_string()),
+        });
+    }
+
+    /// Makes the text files again that lack something. A format that fails stays broken.
+    fn repair_text_files(&mut self) {
+        if self.broken.is_empty() {
+            return;
+        }
+        for format in std::mem::take(&mut self.broken) {
+            if let Err(error) = self.write_text_file_anew(format) {
+                self.broken.push(format);
+                self.note_text_trouble(&error);
+            }
+        }
+        if self.broken.is_empty() {
+            self.text_trouble = None;
+        }
+    }
+
+    fn write_text_file_anew(&mut self, format: TextFormat) -> Result<(), SessionLogError> {
+        let path = self.text_path(format);
+        self.side_files.retain(|side| side.format != format);
+        // Quick, and it tells what is wrong before the whole session is read.
+        open_for_append(&path, true).map_err(io_error("open", &path))?;
+        let mut content = read_file(&self.paths, &self.current.id)?;
+        content.messages.sort_by_key(|message| message.id);
+        let text = render(format, &self.current, &content.messages);
+        // In one step, so that the old file stays when the disk is still full.
+        atomic_write(&path, text.as_bytes()).map_err(io_error("write", &path))?;
+        let side = open_side_file(&path, format, &self.current, None);
+        self.side_files.push(side.map_err(io_error("open", &path))?);
+        Ok(())
+    }
+
+    fn text_path(&self, format: TextFormat) -> PathBuf {
+        let name = format!("{}.{}", self.current.id, format.extension());
+        self.paths.sessions.join(name)
     }
 
     /// Into the file of the current session.
     fn write_record(&mut self, record: &LogRecord) -> Result<(), SessionLogError> {
         let mut file = self.ready_file()?;
         let path = session_path(&self.paths, &self.current.id);
-        // After an error the file stays closed: the next call repairs a line that was cut.
-        write_line(&mut file, record).map_err(io_error("write", &path))?;
+        let length = file.metadata().map(|metadata| metadata.len());
+        if let Err(error) = write_line(&mut file, record) {
+            // The message may get another id, so a line that arrived although an error came must not
+            // stay. The file stays closed: the next call repairs a line that was cut.
+            if let Ok(length) = length {
+                let _ = file.set_len(length);
+            }
+            return Err(io_error("write", &path)(error));
+        }
         self.file = Some(file);
         Ok(())
     }
@@ -767,8 +910,7 @@ impl SessionLog {
         format: TextFormat,
         message: &Message,
     ) -> Result<(), SessionLogError> {
-        let name = format!("{}.{}", self.current.id, format.extension());
-        let path = self.paths.sessions.join(name);
+        let path = self.text_path(format);
         let open = self
             .side_files
             .iter()
@@ -792,7 +934,7 @@ impl SessionLog {
         side.file
             .write_all(entry.as_bytes())
             .map_err(io_error("write", &path))?;
-        // Not reached after an error: the next message opens the file again.
+        // Not reached after an error: the file is made again then.
         self.side_files.push(side);
         Ok(())
     }
@@ -824,13 +966,25 @@ pub struct SessionReader {
     paths: AppPaths,
     current: SessionMeta,
     unsaved: Vec<Message>,
+    /// The open file of the current session. It can be read also when it was moved or deleted.
+    file: Option<File>,
+    /// The newest messages of the current session.
+    recent: Vec<Message>,
 }
 
 impl SessionReader {
-    /// Newest first.
+    /// Newest first. The current session is always in the list, also while its file is missing: the
+    /// next message makes it again.
     pub fn sessions(&self) -> Result<Vec<SessionMeta>, SessionLogError> {
+        let ids = match session_ids(&self.paths.sessions) {
+            Err(SessionLogError::Io { source, .. }) if is_missing(&source) => Vec::new(),
+            ids => ids?,
+        };
         let mut sessions = Vec::new();
-        for id in session_ids(&self.paths.sessions)? {
+        if !ids.contains(&self.current.id) {
+            sessions.push(self.current.clone());
+        }
+        for id in ids {
             if id == self.current.id {
                 sessions.push(self.current.clone());
                 continue;
@@ -845,14 +999,18 @@ impl SessionReader {
 
     /// Writes `sessions/exports/<session id>.<ext>` and replaces an older export. The caller cannot
     /// choose the path. txt and csv use local time; csv is safe to open in a spreadsheet (a cell
-    /// never starts a formula); srt times count from the start of the session.
+    /// never starts a formula); srt times count from the start of the session. When the file of the
+    /// current session was moved away, the messages come from the open file or from memory.
     pub fn export(
         &self,
         session: Option<&SessionId>,
         format: ExportFormat,
     ) -> Result<ExportReply, SessionLogError> {
         let id = session.unwrap_or(&self.current.id);
-        let mut content = read_file(&self.paths, id)?;
+        let mut content = match read_file(&self.paths, id) {
+            Err(SessionLogError::NoSession(_)) if *id == self.current.id => self.moved_session(),
+            content => content?,
+        };
         if *id == self.current.id {
             content.meta = self.current.clone();
             // In case of a write error in the middle, the file may hold one of them already.
@@ -887,6 +1045,67 @@ impl SessionReader {
             message_count: meta.message_count,
         })
     }
+}
+
+impl SessionReader {
+    /// The current session when nothing is at its path.
+    fn moved_session(&self) -> SessionContent {
+        let bytes = self.file.as_ref().and_then(|file| read_shared(file).ok());
+        let mut content = parse_session(&bytes.unwrap_or_default(), &self.current.id);
+        let known = content.messages.last().map_or(0, |message| message.id);
+        let more = self.recent.iter().filter(|message| message.id > known);
+        content.messages.extend(more.cloned());
+        content
+    }
+}
+
+/// Without moving the position in the file, which the log uses on another thread.
+fn read_shared(file: &File) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; usize::try_from(file.metadata()?.len()).unwrap_or(0)];
+    let mut done = 0;
+    while let Some(rest) = bytes.get_mut(done..).filter(|rest| !rest.is_empty()) {
+        match file.read_at(rest, done as u64) {
+            Ok(0) => break,
+            Ok(count) => done += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    bytes.truncate(done);
+    Ok(bytes)
+}
+
+/// Nothing is at the path, or its folder is not a folder.
+fn is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// The lowest id that no log reaches by counting: the time in seconds.
+fn id_from_time(now: DateTime<Utc>) -> MessageId {
+    MessageId::try_from(now.timestamp()).unwrap_or(0)
+}
+
+/// The flag: every file could be read, so the highest id is known.
+fn summarize_all(paths: &AppPaths, ids: Vec<SessionId>) -> (Vec<Summary>, bool) {
+    let mut summaries = Vec::new();
+    let mut complete = true;
+    for id in ids {
+        match summarize(&session_path(paths, &id), &id) {
+            Ok(summary) => summaries.push(summary),
+            // Not made by the app, so there are no messages in it.
+            Err(error) if error.kind() == io::ErrorKind::IsADirectory => {
+                tracing::warn!(session = %id, "a folder has the name of a session file");
+            }
+            Err(error) => {
+                tracing::error!(session = %id, %error, "cannot read a session file");
+                complete = false;
+            }
+        }
+    }
+    (summaries, complete)
 }
 
 /// A query that was prepared by [`SessionLog::prepare_query`]. It can run on any thread.

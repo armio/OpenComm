@@ -190,6 +190,10 @@ pub enum SystemMarker {
     /// The log could not be written for a while and is written again. `duration_ms` is how long it
     /// could not. The text names the folder and says whether messages are missing in the file.
     LogRestored,
+    /// The app was closed without ending the session, by a crash or a power failure, and goes on with
+    /// it now. Nothing was heard in between. `time` is the new start and `duration_ms` is how long
+    /// the app was not running, exact to a few seconds.
+    AppNotRunning,
 }
 
 /// Why audio or speech gave no text. The UI shows a translated text for each.
@@ -226,6 +230,10 @@ pub const NOT_UNDERSTOOD: &str = "(speech, not understood)";
 /// A message whose text came later than this after the end of the speech is late.
 pub const LATE_AFTER_MS: u32 = 8000;
 
+/// So is one whose text came later than this after its first word: two calls that were joined into
+/// one message, or a long one, whose first words are old when they can be read.
+pub const LATE_AFTER_FIRST_WORD_MS: u32 = 12_000;
+
 /// One alert keyword found in a message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KeywordHit {
@@ -259,10 +267,10 @@ pub struct Message {
     pub text: String,
     #[serde(default)]
     pub language: Language,
-    /// Length of the speech in milliseconds.
+    /// Length of the speech in milliseconds, from its first to its last word. For some system messages, how long something lasted: see marker.
     #[serde(default)]
     pub duration_ms: u32,
-    /// Milliseconds from the end of the speech to the finished text. Unset for system messages.
+    /// Milliseconds from the end of the speech to the finished text. Unset for system messages. The first word is older: duration_ms + latency_ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u32>,
     /// Alert keywords in the text, sorted by position, without overlaps.
@@ -275,7 +283,8 @@ pub struct Message {
     #[serde(default)]
     pub continued: bool,
     /// Somebody spoke, but the text is the model's unreliable best guess. Show it marked as
-    /// unclear. Unclear messages have no keywords.
+    /// unclear. It can have keywords and then raises the keyword alert like any other: a missed call
+    /// is worse than a doubtful one. Such a hit is doubtful too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unclear: bool,
 }
@@ -295,10 +304,14 @@ impl Message {
         }
     }
 
-    /// The text came more than [`LATE_AFTER_MS`] after the speech ended. The UI shows a tag, so
-    /// that nobody takes an old call for a new one.
+    /// The text came more than [`LATE_AFTER_MS`] after the last word, or more than
+    /// [`LATE_AFTER_FIRST_WORD_MS`] after the first one. The UI shows a tag, so that nobody takes an
+    /// old call for a new one.
     pub fn is_late(&self) -> bool {
-        self.latency_ms.is_some_and(|ms| ms > LATE_AFTER_MS)
+        self.latency_ms.is_some_and(|ms| {
+            let first_word = self.duration_ms.saturating_add(ms);
+            ms > LATE_AFTER_MS || first_word > LATE_AFTER_FIRST_WORD_MS
+        })
     }
 }
 
@@ -408,6 +421,12 @@ mod tests {
         message.latency_ms = Some(LATE_AFTER_MS + 1);
         assert!(message.is_late());
         assert_eq!(message.readable_text(), "stand by");
+        // Two calls in one message: the first was 13.8 s old when it was shown.
+        message.latency_ms = Some(2341);
+        message.duration_ms = 9600;
+        assert!(!message.is_late());
+        message.duration_ms = 11_500;
+        assert!(message.is_late());
     }
 
     #[test]

@@ -29,6 +29,20 @@ impl CaptureState {
     }
 }
 
+/// Why the input device gives no audio although capture is wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceFailure {
+    /// The audio system does not list the device. Only this may be called "not connected".
+    NotConnected,
+    /// The device is there but cannot be opened or started. `reason` says why.
+    CannotOpen,
+    /// The device is there and was open, but it sends no audio, or it stopped with an error.
+    NoAudio,
+    /// The audio driver does not answer.
+    DriverStuck,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureStatus {
     pub state: CaptureState,
@@ -42,8 +56,14 @@ pub struct CaptureStatus {
     pub device_channels: Option<u16>,
     /// When `state` last changed.
     pub since: Option<DateTime<Utc>>,
-    /// Why the device is not open, for example "Dante Virtual Soundcard is not available".
+    /// Why nothing is heard, for example "Dante Virtual Soundcard is not available". Never null in get_status while capture is wanted and `state` is not "running".
     pub reason: Option<String>,
+    /// The kind of `reason` when the device failed. null while running, while stopped on request, and before the first attempt has ended.
+    #[serde(default)]
+    pub failure: Option<DeviceFailure>,
+    /// true when opening the device takes longer than 3 s. Some devices need up to 10 s; nothing is wrong yet, and there is no alert. false as soon as the device runs or counts as failed.
+    #[serde(default)]
+    pub slow: bool,
     /// true while the audio driver does not answer a call to open, check or close the device. Reconnecting the device or restarting the computer may help.
     #[serde(default)]
     pub driver_stuck: bool,
@@ -149,6 +169,8 @@ impl BehindDetector {
 pub enum ProblemKind {
     /// Messages are not saved in the sessions folder. They are kept in memory until they are.
     Log,
+    /// The session is saved, but one of its text files (txt, csv, srt) is not. It is written again from the session as soon as that works.
+    TextFiles,
     /// Audio clips are not saved.
     Clips,
     /// The configured model is not in memory.
@@ -161,8 +183,12 @@ pub enum ProblemKind {
     Download,
     /// Capture could not start.
     Capture,
-    /// The configured input device is not connected.
+    /// The configured input device gives no audio. `error.code` is device_not_found when it is not connected; otherwise it is there but does not open or sends nothing, and the message says why.
     InputDevice,
+    /// Capture is wanted, but no input device is set. Nothing is heard.
+    NoInputDevice,
+    /// Capture is wanted, but no channel is enabled. Nothing is transcribed.
+    NoChannels,
     /// The audio driver does not answer.
     AudioDriver,
     /// The last alert sound could not play.

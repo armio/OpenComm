@@ -68,8 +68,12 @@ pub trait CaptureControl: Send + Sync {
     ///
     /// The device is found with [`DeviceList::find_input_device`]: by its id, else by its name when
     /// exactly one input has it. The status then carries the new id, and a request with either id
-    /// counts as the same device. When the device is not open about 3 s after the start, `DeviceLost`
-    /// is sent, also when it was never there.
+    /// counts as the same device.
+    ///
+    /// Until the first audio after this call, a device has 10 s to open and to send its first buffer:
+    /// some need that long. After 3 s `CaptureStatus::slow` becomes true, which raises no alert, and
+    /// after 10 s `DeviceLost` is sent, also when the device was never there. A device that has sent
+    /// audio since this call counts as lost, and its driver as stuck, after 3 s.
     ///
     /// Each call into the audio driver (open, check, close) runs with a time limit, on a thread that
     /// may be left behind. When the limit passes, `CaptureStatus::driver_stuck` becomes true, with
@@ -148,6 +152,8 @@ pub struct EngineSettings {
     /// speech, is `Dropped` with `TooLate` before its transcription starts. Applies at once, also
     /// to the utterances that already wait.
     pub max_wait: Duration,
+    /// `transcription.double_check`, for [`TranscribeOptions::double_check`].
+    pub double_check: bool,
 }
 
 impl From<&Config> for EngineSettings {
@@ -164,6 +170,7 @@ impl From<&Config> for EngineSettings {
             vocabulary: config.transcription.vocabulary.clone(),
             keep_audio: config.logging.save_audio_clips,
             max_wait: Duration::from_secs(config.transcription.max_wait_s.into()),
+            double_check: config.transcription.double_check,
         }
     }
 }
@@ -237,6 +244,29 @@ impl CancelToken {
     }
 }
 
+/// Whether other speech waits for the transcriber. Clones share the state. The engine keeps it up to
+/// date while a transcription runs, so that speech which arrives in the middle counts too.
+#[derive(Clone, Debug, Default)]
+pub struct SpeechWaiting(Arc<AtomicBool>);
+
+impl SpeechWaiting {
+    pub fn set(&self, waiting: bool) {
+        self.0.store(waiting, Relaxed);
+    }
+    pub fn is_waiting(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+}
+
+/// How much of the audio of a segment is before its first and after its last speech frame. Real audio
+/// of the channel: silence that was added does not count. Both are 0 when that is not known, and 0
+/// means that nothing may be cut off there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentMargins {
+    pub before_ms: u32,
+    pub after_ms: u32,
+}
+
 /// What the speech detection measured. It does not depend on the speech model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpeechMeasures {
@@ -264,6 +294,20 @@ pub struct TranscribeOptions {
     /// Lets the text filter mark a text as unclear although the model is sure of it, and tell speech
     /// that was not understood from noise. `None` when unknown; the filter then works without.
     pub speech: Option<SpeechMeasures>,
+    /// Allows a second decode of the same speech with a little less audio around it. When the two
+    /// texts say different things, the transcript is `unclear`. A short text is decoded a third time
+    /// before it is marked. `transcribe` returns after the check.
+    ///
+    /// The transcriber leaves the second decode out when
+    /// - `other_speech` is waiting, asked directly before the second decode begins,
+    /// - `margins` leave too little to cut. It never removes more than a part of them, so no speech is
+    ///   ever cut, or
+    /// - it has another reason, such as a first text that is unclear already.
+    ///
+    /// A second text in a foreign script while the first is not in one is no disagreement.
+    pub double_check: bool,
+    pub other_speech: SpeechWaiting,
+    pub margins: SegmentMargins,
 }
 
 /// Why the text filter rejected a transcript.
@@ -291,8 +335,8 @@ pub struct Transcript {
     /// Set when the text must not become a message. `text` still holds what was decoded.
     pub rejected: Option<RejectReason>,
     /// Somebody spoke, but the text is not reliable (low confidence, a loop, too many words
-    /// for the time). The message is still shown, marked as unclear, and never raises a
-    /// keyword alert. Never set together with `rejected`.
+    /// for the time, two decodes that disagree). The message is still shown, marked as unclear, and
+    /// a keyword in it still raises the keyword alert. Never set together with `rejected`.
     ///
     /// With an empty `text`: the speech detection was confident ([`TranscribeOptions::speech`]), but
     /// the model returned nothing, or only a filler that the filter rejects. The engine passes it on

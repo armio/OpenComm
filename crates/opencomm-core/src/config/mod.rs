@@ -11,7 +11,7 @@ mod check;
 mod document;
 mod store;
 
-pub use check::{from_value, validate, warnings};
+pub use check::{from_value, keyword_problem, validate, warnings};
 pub use document::{parse_toml, render_toml};
 pub use store::{ConfigChange, ConfigStore, ConfigStoreError, ReloadOutcome, atomic_write};
 
@@ -30,6 +30,10 @@ pub const AUTO_OUTPUT: &str = "auto";
 pub const DEFAULT_MCP_PORT: u16 = 47823;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
 pub const MAX_KEYWORDS: usize = 100;
+/// Of one keyword.
+pub const MAX_ALIASES: usize = 20;
+/// Of a keyword or an alias. With the other limits it keeps the search in a message quick.
+pub const MAX_KEYWORD_CHARS: usize = 60;
 pub const MAX_VOCABULARY: usize = 200;
 
 /// OpenComm configuration (config.toml). Every key is optional; missing keys take the default.
@@ -163,6 +167,8 @@ pub struct TranscriptionConfig {
     /// Seconds that speech may wait for its transcription, 3 to 120. Older speech is not transcribed; the log says how much was lost on which channel. A low value keeps the log current when the model is too slow.
     #[schemars(range(min = 3, max = 120))]
     pub max_wait_s: u16,
+    /// Transcribe a message a second time, with slightly different audio, and mark it as unclear when the two texts say different things. It costs up to twice the time, so it is skipped while other speech is waiting. false: never.
+    pub double_check: bool,
 }
 
 impl Default for TranscriptionConfig {
@@ -172,6 +178,7 @@ impl Default for TranscriptionConfig {
             vocabulary: Vec::new(),
             threads: 2,
             max_wait_s: 12,
+            double_check: true,
         }
     }
 }
@@ -275,13 +282,16 @@ impl VadAdvanced {
     }
 }
 
-/// In the file either `"audio"` or `{ word = "FOH", aliases = ["front of house"] }`.
+/// In the file either `"audio"` or `{ word = "FOH", aliases = ["front of house"], exact = true }`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(from = "KeywordRepr", into = "KeywordRepr")]
 #[schemars(with = "KeywordRepr")]
 pub struct Keyword {
     pub word: String,
     pub aliases: Vec<String>,
+    /// Only the word and the aliases as they are written, without the spellings that
+    /// [`KeywordMatcher::find`](crate::text::KeywordMatcher::find) adds by itself.
+    pub exact: bool,
 }
 
 impl Keyword {
@@ -289,6 +299,7 @@ impl Keyword {
         Self {
             word: word.into(),
             aliases: Vec::new(),
+            exact: false,
         }
     }
 }
@@ -296,39 +307,61 @@ impl Keyword {
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(
     untagged,
-    expecting = "a keyword must be a text or a table with `word` and optional `aliases`"
+    expecting = "a keyword must be a text or a table with `word` and optional `aliases` and `exact`"
 )]
 enum KeywordRepr {
-    /// A word or phrase.
-    Word(String),
+    /// A word or phrase, at most 60 characters.
+    Word(#[schemars(length(max = 60))] String),
     WithAliases(KeywordTable),
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct KeywordTable {
-    /// The keyword as shown to the user.
+    /// The keyword as shown to the user, at most 60 characters.
+    #[schemars(length(max = 60))]
     word: String,
-    /// Other spellings that count as this keyword, for example what the speech model writes by mistake.
+    /// Other spellings that count as this keyword, for example what the speech model writes by mistake. At most 20, with at most 60 characters each.
     #[serde(default)]
+    #[schemars(length(max = 20), inner(length(max = 60)))]
     aliases: Vec<String>,
+    /// true: match only the word and its aliases as they are written, still without regard to case, accents and punctuation. Switches off the other spellings that alerts.keywords describes. Use it when a keyword raises false alerts, for example "standby" in "I stand by what I said".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    exact: bool,
 }
 
 impl From<KeywordRepr> for Keyword {
     fn from(repr: KeywordRepr) -> Self {
         match repr {
             KeywordRepr::Word(word) => Self::new(word),
-            KeywordRepr::WithAliases(KeywordTable { word, aliases }) => Self { word, aliases },
+            KeywordRepr::WithAliases(KeywordTable {
+                word,
+                aliases,
+                exact,
+            }) => Self {
+                word,
+                aliases,
+                exact,
+            },
         }
     }
 }
 
 impl From<Keyword> for KeywordRepr {
-    fn from(Keyword { word, aliases }: Keyword) -> Self {
-        if aliases.is_empty() {
+    fn from(keyword: Keyword) -> Self {
+        let Keyword {
+            word,
+            aliases,
+            exact,
+        } = keyword;
+        if aliases.is_empty() && !exact {
             Self::Word(word)
         } else {
-            Self::WithAliases(KeywordTable { word, aliases })
+            Self::WithAliases(KeywordTable {
+                word,
+                aliases,
+                exact,
+            })
         }
     }
 }
@@ -344,7 +377,7 @@ pub struct AlertsConfig {
     pub dock: bool,
     /// Silences sound, notifications and the Dock bounce. The flash and the unread count stay.
     pub muted: bool,
-    /// Words that raise the stronger alert: a text, or a table with word and aliases. Matches whole words, ignores case, accents and punctuation, so FOH also matches F-O-H and F.O.H. Also matches other spellings of the speech model: standby = "stand by", CH12 = "CH 12" = "CH twelve", Q42 = "cue 42" = "pie 42" = "cue cuarenta y dos". standby also matches the Spanish calls "prevenidos" and "atentos".
+    /// Words that raise the stronger alert, also in unclear messages: a text, or a table with word, aliases and exact. At most 100, each with at most 20 aliases. Matches whole words, ignores case, accents and punctuation, so FOH also matches F-O-H and F.O.H. Also matches other spellings of the speech model: standby = "stand by", CH12 = "CH 12" = "CH twelve", Q42 = "cue 42" = "pie 42" = "cue four two" = "cue cuarenta y dos", but not "cue 42.5" or "cue 42 seconds". standby also matches the Spanish calls "prevenidos" and "atentos". A keyword with exact = true has none of these other spellings.
     #[schemars(length(max = 100))]
     pub keywords: Vec<Keyword>,
     pub sound: SoundConfig,
@@ -364,6 +397,7 @@ impl Default for AlertsConfig {
                     word: "FOH".to_owned(),
                     // What the speech model sometimes writes for the spoken letters.
                     aliases: vec!["front of house".to_owned(), "iPhone H".to_owned()],
+                    exact: false,
                 },
             ],
             sound: SoundConfig::default(),

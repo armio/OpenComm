@@ -12,7 +12,7 @@ use crate::{
     api::{ApiError, ModelInfo},
     config::{Config, ConfigEffect, ConfigIssue},
     model::{ChannelIndex, LossCause, Message, MessageId, SessionMeta, UtteranceId},
-    status::{CaptureStatus, McpHttpStatus, ModelState, Problem, QueueStatus},
+    status::{CaptureStatus, DeviceFailure, McpHttpStatus, ModelState, Problem, QueueStatus},
     traits::Transcript,
 };
 use chrono::{DateTime, Utc};
@@ -30,12 +30,19 @@ pub enum CaptureEvent {
     /// Sent on every change of the status, including each new `reason`.
     State(CaptureStatus),
     /// The device is not there although capture is wanted: it disappeared, stopped sending audio,
-    /// its driver does not answer, or it could not be opened within a few seconds after `start`.
-    /// Followed by `State` with `Reconnecting`.
+    /// its driver does not answer, or it could not be opened within 10 s after `start`. A device that
+    /// is slow but has not failed is only `CaptureStatus::slow` before that. Followed by `State` with
+    /// `Reconnecting` and the same `failure`.
     ///
     /// Sent as soon as the loss is known, before the old stream is closed, because closing can block
     /// for ever when the driver hangs. Sent once for each outage.
-    DeviceLost { device_name: String },
+    DeviceLost {
+        device_name: String,
+        /// "Not connected" is said only for [`DeviceFailure::NotConnected`].
+        failure: DeviceFailure,
+        /// The same text as `CaptureStatus::reason`.
+        reason: String,
+    },
     /// The device runs again after `DeviceLost`. `missed_ms` is the time from the last audio before
     /// the outage to the first audio after it, or from the `start` when there was none before. That
     /// time is never reported as `AudioLost` too.

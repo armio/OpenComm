@@ -28,11 +28,17 @@ use std::{
 ///   has not seen yet is kept.
 /// - After each successful load or write, the text is copied to `config.last-good.toml`.
 /// - Every change that is asked for first copies the file as it was, valid or not, to
-///   `config.toml.bak-<UTC time>`, and the last [`BACKUPS`] copies stay. Two things make no copy, so
-///   that they cannot push out the one that somebody may need: what the store writes by itself (the
-///   default file, the name of the device), and a repeated change of the same single values, for
-///   example a slider that moves or mute on and off. For those, the copy from before the first
-///   change stays.
+///   `config.toml.bak-<UTC time>`. An edit by hand first copies the last valid text there, before
+///   `config.last-good.toml` is overwritten, also when it was made while the app was closed.
+/// - The copies are in two groups, told apart by their names and cleaned up separately. Those made
+///   before a change of the channels, the keywords, the vocabulary or the input device, and those of a
+///   broken file: the last [`BACKUPS`] stay. All others end in `-minor`: the last [`MINOR_BACKUPS`]
+///   stay. A file whose name does not have exactly this form is never deleted.
+/// - Two things make no copy: what the store writes by itself (the default file, the name of the
+///   device), and a repeated change of the same single values, for example a slider that moves. For
+///   those, the copy from before the first change stays.
+/// - Muting works also while the file is invalid or cannot be written, see
+///   [`set_muted`](Self::set_muted).
 /// - `input.device_name` belongs to `input.device`. When a change or an edit by hand sets another
 ///   device and leaves the old name, the name is removed, from the file too. Otherwise the old
 ///   device could be opened in place of the new one.
@@ -43,10 +49,18 @@ pub struct ConfigStore {
     issues: Vec<ConfigIssue>,
     /// The newest copy that this store made, and the values that changed after it.
     last_backup: Option<(Vec<String>, PathBuf)>,
+    /// `active.alerts.muted` is not in the file yet. Holds the value of the last valid file.
+    muted_on_disk: Option<bool>,
 }
 
-/// Copies of `config.toml` that are kept.
+/// Copies from before a change of what takes long to type again.
 const BACKUPS: usize = 10;
+/// Copies from before any other change.
+const MINOR_BACKUPS: usize = 5;
+const MINOR: &str = "-minor";
+
+/// Settings with many entries.
+const LISTS: [&str; 3] = ["channels", "alerts.keywords", "transcription.vocabulary"];
 
 /// A validated change, saved or not.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,8 +79,8 @@ pub struct ConfigChange {
     /// false for a dry run, and when nothing changed.
     pub applied: bool,
     /// The copy of the file before this change, or before the first of several changes of the same
-    /// single values. Unset when the file was not written, for a new file
-    /// and for an edit by hand.
+    /// single values. For an edit by hand, the last valid text before it. Unset when nothing was
+    /// written, for a new file and when an edit by hand could not be backed up.
     pub backup: Option<PathBuf>,
 }
 
@@ -195,6 +209,7 @@ impl ConfigStore {
                     read_disk(&paths.last_good_config_file())
                 {
                     drop_stale_name(paths, &before, &mut config, &mut text);
+                    keep_last_good(paths, &config);
                 }
                 write_if_changed(&paths.last_good_config_file(), &text);
                 (config, Vec::new())
@@ -219,6 +234,7 @@ impl ConfigStore {
             active: Arc::new(active),
             issues,
             last_backup: None,
+            muted_on_disk: None,
         }
     }
 
@@ -252,11 +268,14 @@ impl ConfigStore {
             }
         };
         drop_stale_name(&self.paths, &self.active, &mut config, &mut text);
+        self.save_muted(&mut config, &mut text);
+        let backup = keep_last_good(&self.paths, &config);
         write_if_changed(&self.paths.last_good_config_file(), &text);
         let had_issues = !std::mem::take(&mut self.issues).is_empty();
         if config != *self.active {
             let mut change = self.change_to(config);
             change.applied = true;
+            change.backup = backup;
             self.active = change.new.clone();
             // The next copy holds this edit.
             self.last_backup = None;
@@ -281,6 +300,78 @@ impl ConfigStore {
             }
         }
         self.patch(base, update.patch.clone(), update.dry_run)
+    }
+
+    /// Sets `alerts.muted`, also when that cannot be saved because the file is invalid or the disk is
+    /// full: a show must not wait for either. Then the change applies in memory only and has a warning
+    /// that says so. The next valid save writes it, by the app or by hand, unless the edit by hand
+    /// changes the value itself. It is lost when the app closes before that.
+    pub fn set_muted(&mut self, muted: bool) -> Result<ConfigChange, ConfigStoreError> {
+        let update = UpdateConfig {
+            patch: Map::from_iter([("alerts".into(), json!({ "muted": muted }))]),
+            ..UpdateConfig::default()
+        };
+        let error = match self.update(&update) {
+            Err(
+                error @ (ConfigStoreError::Io { .. }
+                | ConfigStoreError::Invalid {
+                    code: ErrorCode::ConfigFileInvalid,
+                    ..
+                }),
+            ) => error,
+            other => return other,
+        };
+        tracing::warn!("alerts.muted is changed in memory only: {error}");
+        let on_disk = self.muted_on_disk.unwrap_or(self.active.alerts.muted);
+        let mut config = Config::clone(&self.active);
+        config.alerts.muted = muted;
+        let mut change = self.change_to(config);
+        change.applied = !change.changed.is_empty();
+        change.warnings.push(format!(
+            "alerts.muted is not saved yet: {error}. It applies now, and the next valid save of config.toml writes it"
+        ));
+        self.muted_on_disk = (on_disk != muted).then_some(on_disk);
+        self.active = change.new.clone();
+        Ok(change)
+    }
+
+    /// Writes the active configuration when the file is invalid or missing, and keeps the broken file
+    /// as a backup, which the change names. The comments of the last valid file come back too. When
+    /// the file is valid, because somebody repaired it in the meantime, it is used as it is.
+    pub fn restore_file(&mut self) -> Result<ConfigChange, ConfigStoreError> {
+        self.update(&UpdateConfig {
+            replace_invalid_file: true,
+            ..UpdateConfig::default()
+        })
+    }
+
+    /// Puts an `alerts.muted` that is only in memory into a valid file that was read. A value that was
+    /// changed in the file itself wins.
+    fn save_muted(&mut self, config: &mut Config, text: &mut String) {
+        let Some(before) = self.muted_on_disk else {
+            return;
+        };
+        let muted = self.active.alerts.muted;
+        if config.alerts.muted == before {
+            config.alerts.muted = muted;
+            *text = with_muted(text, config);
+            if let Err(error) = atomic_write(&self.paths.config_file(), text.as_bytes()) {
+                tracing::error!(%error, "cannot save alerts.muted yet");
+                return;
+            }
+        }
+        self.muted_on_disk = None;
+    }
+
+    /// The text of the active configuration, with the comments of the last valid file when possible.
+    fn active_text(&self) -> String {
+        if let Disk::Valid { text, mut config } = read_disk(&self.paths.last_good_config_file()) {
+            config.alerts.muted = self.active.alerts.muted;
+            if *config == *self.active {
+                return with_muted(&text, &config);
+            }
+        }
+        render_toml(&self.active)
     }
 
     /// Saves the id and the name of the device that was opened for `input.device`. The controller
@@ -402,12 +493,18 @@ impl ConfigStore {
     /// The configuration that an edit starts from.
     fn base(&mut self, replace_invalid: bool) -> Result<Base, ConfigStoreError> {
         match read_disk(&self.paths.config_file()) {
-            Disk::Valid { text, config } => Ok(Base {
-                previous: Some(text.clone().into_bytes()),
-                text,
-                config: *config,
-                must_write: false,
-            }),
+            Disk::Valid {
+                mut text,
+                mut config,
+            } => {
+                self.save_muted(&mut config, &mut text);
+                Ok(Base {
+                    previous: Some(text.clone().into_bytes()),
+                    text,
+                    config: *config,
+                    must_write: false,
+                })
+            }
             Disk::Invalid { issues, .. } if !replace_invalid => {
                 self.issues = issues.clone();
                 Err(ConfigStoreError::Invalid {
@@ -416,7 +513,7 @@ impl ConfigStore {
                 })
             }
             disk => Ok(Base {
-                text: render_toml(&self.active),
+                text: self.active_text(),
                 config: Config::clone(&self.active),
                 must_write: true,
                 previous: match disk {
@@ -455,6 +552,8 @@ impl ConfigStore {
         if !change.applied {
             return Ok(change);
         }
+        // When the file was edited by hand and the watcher has not seen it yet.
+        let edited = keep_last_good(&self.paths, &base.config);
         let mut text = base.text;
         if write {
             if let Value::Object(target) = &target {
@@ -465,6 +564,9 @@ impl ConfigStore {
             }
             let path = self.paths.config_file();
             atomic_write(&path, text.as_bytes()).map_err(io_error("cannot write", &path))?;
+            self.muted_on_disk = None;
+        } else {
+            change.backup = edited;
         }
         write_if_changed(&self.paths.last_good_config_file(), &text);
         self.active = change.new.clone();
@@ -479,7 +581,6 @@ impl ConfigStore {
         changed: &[String],
         always: bool,
     ) -> Result<PathBuf, ConfigStoreError> {
-        const LISTS: [&str; 3] = ["channels", "alerts.keywords", "transcription.vocabulary"];
         let is_list = |path: &String| LISTS.iter().any(|list| path.starts_with(list));
         if !always
             && !changed.iter().any(is_list)
@@ -489,19 +590,8 @@ impl ConfigStore {
         {
             return Ok(backup.clone());
         }
-        let base = self.paths.backup_config_file();
-        let mut time = Utc::now();
-        let backup = loop {
-            let mut name = base.clone().into_os_string();
-            name.push(time.format("-%Y%m%d-%H%M%S-%3f").to_string());
-            let path = PathBuf::from(name);
-            if !path.exists() {
-                break path;
-            }
-            time += TimeDelta::milliseconds(1);
-        };
-        atomic_write(&backup, text).map_err(io_error("cannot write", &backup))?;
-        remove_old_backups(&base, &backup);
+        // Nobody knows what is in a broken file, so it counts as the larger loss.
+        let backup = write_backup(&self.paths, text, !always && is_minor(changed))?;
         self.last_backup = Some((changed.to_vec(), backup.clone()));
         Ok(backup)
     }
@@ -545,12 +635,77 @@ impl ConfigStore {
     }
 }
 
-/// A copy too many does no harm, so a problem is only logged.
-fn remove_old_backups(base: &Path, newest: &Path) {
-    let (Some(folder), Some(name)) = (base.parent(), base.file_name()) else {
+/// Whether a change touches nothing that takes long to enter again.
+fn is_minor(changed: &[String]) -> bool {
+    let is_major = |path: &String| {
+        path.starts_with("input.device") || LISTS.iter().any(|list| path.starts_with(list))
+    };
+    !changed.iter().any(is_major)
+}
+
+/// Before `config.last-good.toml` is overwritten with `new`: copies it when its settings differ. A
+/// problem is only logged, because `new` is in the file already and nothing can stop it.
+fn keep_last_good(paths: &AppPaths, new: &Config) -> Option<PathBuf> {
+    let Disk::Valid { text, config } = read_disk(&paths.last_good_config_file()) else {
+        return None;
+    };
+    let mut changed = Vec::new();
+    difference(&config.to_value(), &new.to_value(), "", &mut changed);
+    if changed.is_empty() {
+        return None;
+    }
+    write_backup(paths, text.as_bytes(), is_minor(&changed))
+        .inspect_err(
+            |error| tracing::error!(%error, "cannot keep the configuration before an edit"),
+        )
+        .ok()
+}
+
+fn write_backup(paths: &AppPaths, text: &[u8], minor: bool) -> Result<PathBuf, ConfigStoreError> {
+    let base = paths.backup_config_file();
+    let mut time = Utc::now();
+    let backup = loop {
+        let mut name = base.clone().into_os_string();
+        name.push(time.format("-%Y%m%d-%H%M%S-%3f").to_string());
+        if minor {
+            name.push(MINOR);
+        }
+        let path = PathBuf::from(name);
+        if !path.exists() {
+            break path;
+        }
+        time += TimeDelta::milliseconds(1);
+    };
+    atomic_write(&backup, text).map_err(io_error("cannot write", &backup))?;
+    remove_old_backups(&base, &backup, minor);
+    Ok(backup)
+}
+
+/// Whether `rest`, the name of a file without `config.toml.bak`, is that of a copy in this group:
+/// `-20261225-093000-123` or `-20261225-093000-123-minor`.
+fn is_backup(rest: &str, minor: bool) -> bool {
+    const FORM: &str = "-00000000-000000-000";
+    let time = match (rest.strip_suffix(MINOR), minor) {
+        (Some(time), true) => time,
+        (None, false) => rest,
+        _ => return false,
+    };
+    time.len() == FORM.len()
+        && time.bytes().zip(FORM.bytes()).all(|(found, form)| {
+            if form == b'0' {
+                found.is_ascii_digit()
+            } else {
+                found == form
+            }
+        })
+}
+
+/// In the group of `newest` only. A copy too many does no harm, so a problem is only logged.
+fn remove_old_backups(base: &Path, newest: &Path, minor: bool) {
+    let (Some(folder), Some(name)) = (base.parent(), base.file_name().and_then(|n| n.to_str()))
+    else {
         return;
     };
-    let prefix = [name.as_encoded_bytes(), b"-"].concat();
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) => {
@@ -558,19 +713,42 @@ fn remove_old_backups(base: &Path, newest: &Path) {
             return;
         }
     };
+    let is_copy = |entry: &fs::DirEntry| {
+        let found = entry.file_name();
+        let rest = found.to_str().and_then(|found| found.strip_prefix(name));
+        rest.is_some_and(|rest| is_backup(rest, minor))
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+    };
     let mut old: Vec<PathBuf> = entries
         .flatten()
-        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(&prefix))
+        .filter(is_copy)
         .map(|entry| entry.path())
         .filter(|path| path != newest)
         .collect();
     // The names sort by time.
     old.sort();
-    let extra = (old.len() + 1).saturating_sub(BACKUPS);
-    for path in &old[..extra] {
+    let keep = if minor { MINOR_BACKUPS } else { BACKUPS };
+    let extra = (old.len() + 1).saturating_sub(keep);
+    for path in old.iter().take(extra) {
         if let Err(error) = fs::remove_file(path) {
             tracing::warn!(%error, path = %path.display(), "cannot remove an old copy of config.toml");
         }
+    }
+}
+
+/// `text` with `alerts.muted` as in `config`, which is what `text` holds otherwise.
+fn with_muted(text: &str, config: &Config) -> String {
+    if parse_toml(text).is_ok_and(|found| found.alerts.muted == config.alerts.muted) {
+        return text.to_owned();
+    }
+    let mut target = document::raw_value(text);
+    merge_patch(
+        &mut target,
+        &json!({ "alerts": { "muted": config.alerts.muted } }),
+    );
+    match &target {
+        Value::Object(target) => document::edit_toml(text, target, config),
+        _ => text.to_owned(),
     }
 }
 
@@ -1138,6 +1316,189 @@ mod tests {
         assert!(text.contains("w11") && !text.contains("w12"), "{text}");
         let mode = fs::metadata(&all[11]).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    fn backups(home: &Home) -> Vec<PathBuf> {
+        let folder = fs::read_dir(&home.paths.config_dir).unwrap();
+        let mut all: Vec<PathBuf> = folder.map(|entry| entry.unwrap().path()).collect();
+        all.retain(|path| path.display().to_string().contains(".bak-"));
+        all.sort();
+        all
+    }
+
+    fn hold(home: &Home, text: &str) -> bool {
+        let read = |path: &PathBuf| fs::read_to_string(path).is_ok_and(|copy| copy == text);
+        backups(home).iter().any(read)
+    }
+
+    const CHANNEL: &str = "[[channels]]\nindex = 1\nname = \"SM\"\n";
+
+    /// Ten different small changes, one after the other, in the app and on the command line.
+    #[test]
+    fn alternating_small_changes_do_not_push_out_the_copy_with_the_channels() {
+        for app_runs in [true, false] {
+            let show = format!("version = 1\n{CHANNEL}");
+            let home = home(Some(&show));
+            let mut store = ConfigStore::open(&home.paths);
+            store.update(&patch(json!({"channels": null}))).unwrap();
+            for i in 0..30 {
+                if !app_runs {
+                    store = ConfigStore::open(&home.paths);
+                }
+                let change = match i % 3 {
+                    0 => json!({"alerts": {"muted": i % 2 == 0}}),
+                    1 => json!({"vad": {"sensitivity": 30 + i}}),
+                    _ => json!({"alerts": {"sound": {"volume": f64::from(i) / 100.0}}}),
+                };
+                store.update(&patch(change)).unwrap();
+            }
+            assert!(hold(&home, &show), "app runs: {app_runs}");
+            assert!(backups(&home).len() <= 15);
+        }
+    }
+
+    #[test]
+    fn only_the_copies_of_the_app_are_ever_deleted() {
+        let home = home(Some(CHANNEL));
+        let mine = [
+            "config.toml.bak-1-mine",
+            "config.toml.bak-20200101-000000-000.txt",
+            "config.toml.bak-2020",
+            "config.toml.bak-20200101-000000-000-mine",
+            "config.toml.bak-20200101-000000-0000",
+        ];
+        for name in mine {
+            fs::write(home.paths.config_dir.join(name), "mine").unwrap();
+        }
+        let old = home
+            .paths
+            .config_dir
+            .join("config.toml.bak-20200101-000000-000");
+        fs::write(&old, "old").unwrap();
+        let mut store = ConfigStore::open(&home.paths);
+        for i in 0..12 {
+            let words = json!({"transcription": {"vocabulary": [format!("w{i}")]}});
+            store.update(&patch(words)).unwrap();
+        }
+        for name in mine {
+            assert!(home.paths.config_dir.join(name).exists(), "{name}");
+        }
+        assert!(!old.exists());
+    }
+
+    /// While the app runs, while it is closed, and when another change comes before the watcher.
+    #[test]
+    fn an_edit_by_hand_keeps_the_configuration_before_it() {
+        for way in ["reload", "open", "update"] {
+            let home = home(Some(CHANNEL));
+            let mut store = ConfigStore::open(&home.paths);
+            home.write("[vad]\nsensitivity = 40\n");
+            match way {
+                "reload" => assert!(matches!(store.reload(), ReloadOutcome::Changed(_))),
+                "open" => store = ConfigStore::open(&home.paths),
+                _ => {
+                    let mute = json!({"alerts": {"muted": true}});
+                    store.update(&patch(mute)).unwrap();
+                }
+            }
+            assert!(store.active().channels.is_empty());
+            assert!(hold(&home, CHANNEL), "{way}: {:?}", backups(&home));
+        }
+    }
+
+    /// The broken file stays while the alerts are muted, and the next valid one gets the value.
+    #[test]
+    fn muting_works_while_the_file_is_broken() {
+        let show = format!("# mine\n{CHANNEL}");
+        let muted = |store: &ConfigStore| store.active().alerts.muted;
+        for way in [
+            "repair",
+            "repair and unmute",
+            "restore",
+            "restart",
+            "update",
+        ] {
+            let home = home(Some(&show));
+            let mut store = ConfigStore::open(&home.paths);
+            home.write("[vad\n");
+            assert!(matches!(store.reload(), ReloadOutcome::Invalid(_)));
+            let change = store.set_muted(true).unwrap();
+            assert_eq!((change.applied, change.backup), (true, None));
+            assert!(change.warnings.iter().any(|w| w.contains("not saved yet")));
+            assert!(muted(&store) && !store.issues().is_empty());
+            assert_eq!(home.text(), "[vad\n");
+            // Off and on again.
+            assert!(store.set_muted(false).unwrap().applied && !muted(&store));
+            assert!(store.set_muted(true).unwrap().applied && muted(&store));
+            assert!(!store.set_muted(true).unwrap().applied);
+            let mut expected = true;
+            match way {
+                "repair" => {
+                    home.write(&show);
+                    assert_eq!(store.reload(), ReloadOutcome::IssuesCleared);
+                }
+                "repair and unmute" => {
+                    // It was false before, so this says nothing new and the button wins.
+                    home.write(&format!("[alerts]\nmuted = false\n{show}"));
+                    assert_eq!(store.reload(), ReloadOutcome::IssuesCleared);
+                }
+                "restore" => {
+                    let change = store.restore_file().unwrap();
+                    assert!(change.applied && change.changed.is_empty());
+                    let copy = change.backup.unwrap();
+                    assert_eq!(fs::read_to_string(copy).unwrap(), "[vad\n");
+                }
+                "update" => {
+                    home.write(&show);
+                    let vad = patch(json!({"vad": {"sensitivity": 41}}));
+                    store.update(&vad).unwrap();
+                }
+                _ => {
+                    store = ConfigStore::open(&home.paths);
+                    expected = false;
+                }
+            }
+            assert_eq!(muted(&store), expected, "{way}");
+            if way != "restart" {
+                assert!(store.issues().is_empty());
+                assert!(home.text().contains("# mine"), "{way}: {}", home.text());
+                assert!(parse_toml(&home.text()).unwrap().alerts.muted, "{way}");
+                assert_eq!(store.reload(), ReloadOutcome::Unchanged);
+                assert_eq!(store.active().channels.len(), 1);
+            }
+        }
+    }
+
+    /// The value was true on disk, muted off in memory, and then the file says something itself.
+    #[test]
+    fn a_value_that_was_edited_by_hand_wins_over_the_one_in_memory() {
+        let home = home(Some("[alerts]\nmuted = true\n"));
+        let mut store = ConfigStore::open(&home.paths);
+        home.write("broken");
+        store.set_muted(false).unwrap();
+        home.write("[alerts]\nmuted = false\n[vad]\nsensitivity = 41\n");
+        assert!(matches!(store.reload(), ReloadOutcome::Changed(_)));
+        assert!(!store.active().alerts.muted);
+        // Nothing is left over from before.
+        home.write("[alerts]\nmuted = true\n");
+        assert!(matches!(store.reload(), ReloadOutcome::Changed(_)));
+        assert!(store.active().alerts.muted);
+    }
+
+    #[test]
+    fn a_valid_file_is_not_replaced_by_the_running_configuration() {
+        let home = home(Some(CHANNEL));
+        let mut store = ConfigStore::open(&home.paths);
+        assert!(!store.restore_file().unwrap().applied);
+        home.write("[vad]\nsensitivity = 41\n");
+        store.restore_file().unwrap();
+        assert_eq!(home.text(), "[vad]\nsensitivity = 41\n");
+        assert!(store.active().channels.is_empty());
+        assert!(hold(&home, CHANNEL));
+        // A missing file comes back.
+        fs::remove_file(home.paths.config_file()).unwrap();
+        assert!(store.restore_file().unwrap().applied);
+        assert_eq!(home.text(), "[vad]\nsensitivity = 41\n");
     }
 
     #[test]

@@ -28,6 +28,8 @@ struct Token {
     suffix: bool,
     /// Only white space between this and the word before.
     spaced: bool,
+    /// The character before it when only one is between this and the word before, as in "42.5".
+    joined_by: Option<char>,
     /// The first word, or a punctuation mark such as `.` or `,` is before it.
     starts_clause: bool,
 }
@@ -61,6 +63,8 @@ fn tokens(text: &str) -> Vec<Token> {
             continue;
         }
         if tokens.is_empty() || !separator.is_empty() {
+            let mut marks = separator.chars();
+            let joined_by = marks.next().filter(|_| marks.next().is_none());
             tokens.push(Token {
                 word: String::new(),
                 start,
@@ -68,6 +72,7 @@ fn tokens(text: &str) -> Vec<Token> {
                 tight: !tokens.is_empty() && separator.chars().all(is_joiner),
                 suffix: separator.ends_with(['\'', '\u{2019}']),
                 spaced: !separator.is_empty() && separator.chars().all(char::is_whitespace),
+                joined_by,
                 starts_clause: tokens.is_empty()
                     || separator.contains(['.', ',', ';', ':', '!', '?', '¡', '¿', '…', '\n']),
             });
@@ -651,6 +656,170 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_keyword_matches_only_as_it_is_written() {
+        let exact = |word: &str, aliases: &[&str]| {
+            KeywordMatcher::new(&[Keyword {
+                aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+                exact: true,
+                ..Keyword::new(word)
+            }])
+        };
+        let standby = exact("standby", &["atención luces"]);
+        for (text, expected) in [
+            ("Standby, please", 1),
+            ("STANDBY. Standby!", 2),
+            ("Atencion, luces", 1),
+            ("I stand by what I said", 0),
+            ("Put the stand by the drum riser", 0),
+            ("Atento, que viene el cliente", 0),
+            ("Ya están prevenidos los de seguridad", 0),
+        ] {
+            assert_eq!(standby.find(text).len(), expected, "{text}");
+        }
+        for (word, text, expected) in [
+            ("Q42", "Q42, go", 1),
+            ("Q42", "cue 42", 0),
+            ("Q42", "Q forty two", 0),
+            ("CH 12", "CH-12", 1),
+            ("CH 12", "CH 12.5", 0),
+            ("CH 12", "CH twelve", 0),
+            ("F", "F.O.H.", 0),
+            ("12", "12,500 people", 0),
+            ("a a", "a a a", 1),
+            ("", "a", 0),
+        ] {
+            assert_eq!(
+                exact(word, &[]).find(text).len(),
+                expected,
+                "{word}: {text}"
+            );
+        }
+        // Beside other keywords.
+        let both = KeywordMatcher::new(&[
+            Keyword {
+                exact: true,
+                ..Keyword::new("audio")
+            },
+            Keyword::new("Q42"),
+        ]);
+        assert_eq!(both.find("Audio, cue 42").len(), 2);
+    }
+
+    /// The controller thread searches every message, also with the longest list that is allowed.
+    /// Prints the time; the limit only finds an accident such as a square of the length.
+    #[test]
+    fn the_search_stays_quick_with_the_longest_list() {
+        use crate::config::{MAX_ALIASES, MAX_KEYWORDS};
+        let keywords: Vec<Keyword> = (0..MAX_KEYWORDS)
+            .map(|i| Keyword {
+                aliases: (0..MAX_ALIASES)
+                    .map(|j| format!("standby cue {i} mic {j} and more of the same"))
+                    .collect(),
+                ..Keyword::new(format!("Q{i}"))
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let matcher = KeywordMatcher::new(&keywords);
+        println!("prepared in {:?}", start.elapsed());
+        // 30 s of quick speech has about 100 words.
+        for (name, text) in [
+            (
+                "one message",
+                "standby cue forty two point five and more ".repeat(12),
+            ),
+            (
+                "100 messages",
+                "standby cue forty two point five and more ".repeat(1200),
+            ),
+            ("only digits", "1 ".repeat(5000)),
+            ("only cues", "cue 1 20 ".repeat(3000)),
+        ] {
+            let start = std::time::Instant::now();
+            let hits = matcher.find(&text).len();
+            let time = start.elapsed();
+            println!("{name}: {hits} hits in {time:?}");
+            assert!(time.as_secs() < 20, "{name}: {time:?}");
+        }
+    }
+
+    /// How people and models say a number, and what it must not be taken for.
+    #[test]
+    fn numbers_are_read_whole() {
+        let keywords = ["Q1", "Q4", "Q42", "Q120", "Q1015", "Q1500", "Q4.5", "CH12"];
+        let matcher = matcher(&keywords);
+        for (text, expected) in [
+            // Digit by digit, and in pairs.
+            ("cue four two", &["Q42"][..]),
+            ("cue cuatro dos, va", &["Q42"]),
+            ("cue one two zero", &["Q120"]),
+            ("cue one two oh", &["Q120"]),
+            ("cue one twenty", &["Q120"]),
+            ("cue uno veinte", &["Q120"]),
+            ("cue 1 20", &["Q120"]),
+            ("cue ciento veinte", &["Q120"]),
+            ("cue ten fifteen", &["Q1015"]),
+            // Hundreds and thousands.
+            ("cue fifteen hundred", &["Q1500"]),
+            ("cue one thousand five hundred", &["Q1500"]),
+            ("cue mil quinientos", &["Q1500"]),
+            ("cue mil quince", &["Q1015"]),
+            ("cue one thousand and fifteen", &["Q1015"]),
+            ("cue 1,500", &["Q1500"]),
+            ("cue fifteen hundred and one", &[]),
+            ("cue quince mil", &[]),
+            ("cue cuarenta y dos mil", &[]),
+            ("cue doscientas cuarenta y dos", &[]),
+            // A decimal part.
+            ("cue four point five", &["Q4.5"]),
+            ("cue cuatro punto cinco", &["Q4.5"]),
+            ("cue cuatro coma cinco", &["Q4.5"]),
+            ("cue cuatro y medio", &["Q4.5"]),
+            ("cue four and a half", &["Q4.5"]),
+            ("Q 4.5, go", &["Q4.5"]),
+            ("cue 4,50", &["Q4.5"]),
+            ("cue 42.5", &[]),
+            ("cue 42,5", &[]),
+            ("cue forty two point five", &[]),
+            ("cue 4.5.1", &[]),
+            ("CH 12.5", &[]),
+            ("CH twelve point five", &[]),
+            ("CH-12", &["CH12"]),
+            // A number that ends here, and another one.
+            ("cue 42. 5 minutos", &["Q42"]),
+            ("cue forty two, five minutes", &["Q42"]),
+            ("cue 42 43", &["Q42"]),
+            ("cue 42 y 43", &["Q42"]),
+            ("cue cuarenta y dos punto", &["Q42"]),
+            ("cue 4 o 5", &["Q4"]),
+            ("cue 4, 2", &["Q4"]),
+            // Other words for a cue.
+            ("queue 42", &["Q42"]),
+            ("queue42", &["Q42"]),
+            ("cue number 42", &["Q42"]),
+            ("cue número cuarenta y dos", &["Q42"]),
+            ("Q #42", &["Q42"]),
+            // A number longer than any cue.
+            ("cue 99999999999999999999 1", &[]),
+            ("cue 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1", &[]),
+            // A count, not a cue.
+            ("Pon el soporte al pie dos segundos", &[]),
+            ("give the cue one more time", &[]),
+            ("dame el pie cuatro minutos antes", &[]),
+            ("repeat the cue four times", &[]),
+            ("cue 42 seconds", &[]),
+            ("repite el pie cuatro veces", &[]),
+            ("cue 1 of 3", &[]),
+            ("pie una vez", &[]),
+            ("Q42. Minutes later", &["Q42"]),
+            ("cue 42, more light", &["Q42"]),
+        ] {
+            let hits = matcher.find(text);
+            let names: Vec<_> = hits.iter().map(|hit| hit.keyword.as_str()).collect();
+            assert_eq!(names, expected, "{text}");
+        }
+    }
+
+    #[test]
     fn hits_are_on_character_boundaries_for_any_text() {
         let keywords = matcher(&["standby", "Q42", "CH-12", "LX", "¿qué?", "cámara dos", "ñ"]);
         let parts = [
@@ -692,8 +861,8 @@ mod tests {
     #[test]
     fn phrases_and_aliases_match() {
         let matcher = KeywordMatcher::new(&[Keyword {
-            word: "FOH".into(),
             aliases: vec!["front of house".into(), "iPhone H".into(), "!".into()],
+            ..Keyword::new("FOH")
         }]);
         for text in [
             "Front of  house, go",

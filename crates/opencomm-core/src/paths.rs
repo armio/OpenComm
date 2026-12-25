@@ -97,9 +97,11 @@ impl AppPaths {
         self.config_dir.join("config.last-good.toml")
     }
 
-    /// Beginning of the names of the copies that are made before a change by the app or the command
-    /// line. The time follows: `config.toml.bak-20261225-093000-123`. `ConfigChange::backup` has the
-    /// name of a copy.
+    /// Beginning of the names of the copies that are made before a change. The UTC time follows:
+    /// `config.toml.bak-20261225-093000-123`. A copy made before a change that touched neither the
+    /// channels, the keywords, the vocabulary nor the input device ends in `-minor`. The two groups are
+    /// cleaned up separately, see [`ConfigStore`](crate::config::ConfigStore). `ConfigChange::backup`
+    /// has the name of a copy.
     pub fn backup_config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml.bak")
     }

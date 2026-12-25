@@ -68,12 +68,18 @@ pub enum Request {
     /// -> [`Response::Message`]
     FlagMessage(FlagMessage),
     /// Writes `alerts.muted`. While muted there is no sound, notification, Dock bounce or raised
-    /// window; the flash in the window and the unread count stay. -> [`Response::Update`]
+    /// window; the flash in the window and the unread count stay. Also works while `config.toml` is
+    /// invalid or cannot be written: then it applies in memory, `warnings` says so, and the next valid
+    /// save writes it. -> [`Response::Update`]
     SetAlertsMuted(SetAlertsMuted),
     /// Sets the unread count and the Dock badge to 0. -> [`Response::Ack`]
     ClearUnread,
     /// Keeps the partial file. Does nothing when no download runs. -> [`Response::Model`]
     CancelDownload(ModelRef),
+    /// Writes the running configuration to `config.toml` when the file is invalid or missing. The
+    /// broken file is kept as a backup first, named in the answer. When the file is valid by now, it
+    /// is used as it is. Never offered to agents over MCP. -> [`Response::Update`]
+    RestoreConfigFile,
     /// Newest first. -> [`Response::Sessions`]
     ListSessions,
     /// Shows a folder in Finder. -> [`Response::Ack`]
@@ -612,7 +618,7 @@ pub struct UpdateReply {
     pub revision: u64,
     #[schemars(schema_with = "object_schema")]
     pub config: Value,
-    /// Copy of config.toml as it was before this change. To undo the change, copy it back. Unset when the file was not written.
+    /// Copy of config.toml as it was before this change. To undo the change, copy it back. Unset when the file was not written. The last ten copies made before a change of channels, keywords, vocabulary or the input device are kept, and the last five made before other changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<PathBuf>,
 }

@@ -468,13 +468,17 @@ fn messages_that_cannot_be_saved_are_shown_and_saved_later() {
     fs::rename(&path, &aside).unwrap();
     fs::create_dir(&path).unwrap();
 
-    for (id, text) in [(2, "two"), (3, "three")] {
-        let appended = log.append(speech(1, "SM", text, id));
-        assert_eq!(appended.message.id, id as u64);
+    let mut lost = Vec::new();
+    for (seconds, text) in [(2, "two"), (3, "three")] {
+        let appended = log.append(speech(1, "SM", text, seconds));
+        lost.push(appended.message.id);
         assert!(matches!(appended.saved, Err(SessionLogError::Io { .. })));
     }
+    // Above everything that the next run counts up to, if they never reach the disk.
+    let two = lost[0];
+    assert!(two > 1_700_000_000 && lost == [two, two + 1]);
     assert_eq!(log.recent().len(), 3);
-    assert!(log.set_flagged(2, true).unwrap().flagged);
+    assert!(log.set_flagged(two, true).unwrap().flagged);
     let session = log.current().id.clone();
     assert!(log.start_session(None, at(4)).is_err());
     assert_eq!(log.current().id, session);
@@ -485,7 +489,7 @@ fn messages_that_cannot_be_saved_are_shown_and_saved_later() {
     let log = home.open(6);
     assert_eq!(
         ids(log.recent().iter().cloned().collect::<Vec<_>>().as_slice()),
-        [1, 2, 3, 4]
+        [1, two, two + 1, two + 2]
     );
     assert!(log.recent()[1].flagged);
 }
@@ -548,10 +552,34 @@ fn a_problem_with_another_format_is_reported_but_the_message_is_safe() {
     let home = home();
     let both = [LogFormat::Jsonl, LogFormat::Txt];
     let mut log = SessionLog::open(&home.paths, options(&both), at(0)).unwrap();
-    fs::create_dir(home.file(&log, "txt")).unwrap();
-    assert!(log.append(speech(1, "SM", "one", 1)).saved.is_err());
+    let txt = home.file(&log, "txt");
+    fs::create_dir(&txt).unwrap();
+    // The message is saved, so this is no trouble with the log, and its id stays small.
+    assert_eq!(add(&mut log, "one", 1).id, 1);
     assert!(log.unsaved.is_empty());
     assert_eq!(home.open(2).recent().len(), 1);
+    let trouble = log.text_trouble().unwrap().clone();
+    assert!(trouble.error.message.contains(".txt"), "{}", trouble.error);
+    // Solved only when the file works, and it is the same trouble all the time.
+    for _ in 0..3 {
+        log.retry().unwrap();
+        assert_eq!(log.text_trouble(), Some(&trouble));
+        assert_eq!(log.trouble(), None);
+    }
+    fs::remove_dir(&txt).unwrap();
+    log.retry().unwrap();
+    assert_eq!(log.text_trouble(), None);
+    assert_eq!(
+        fs::read_to_string(&txt).unwrap(),
+        export(&log, ExportFormat::Txt)
+    );
+    // Without the format there is nothing to repair.
+    fs::remove_file(&txt).unwrap();
+    fs::create_dir(&txt).unwrap();
+    add(&mut log, "two", 3);
+    assert!(log.text_trouble().is_some());
+    log.set_formats(vec![LogFormat::Jsonl]);
+    assert_eq!(log.text_trouble(), None);
 }
 
 fn export(log: &SessionLog, format: ExportFormat) -> String {
@@ -751,9 +779,10 @@ fn a_log_in_memory_keeps_the_ids_going_and_reaches_the_disk_later() {
     let options = options(&[LogFormat::Jsonl]);
     let folder = home.paths.sessions.clone();
     let away = home.paths.config_dir.join("away");
-    // Readable, but the new file cannot be made: the ids are known.
+    // Readable, but the new file cannot be made: the ids are known, and may still never be saved.
     let log = SessionLog::open_in_memory(&home.paths, options.clone(), at(10), &error);
-    assert_eq!((log.last_id(), log.trouble().unwrap().unsaved), (1, 0));
+    assert_eq!(log.last_id(), id_from_time(at(10)));
+    assert_eq!(log.trouble().unwrap().unsaved, 0);
 
     // A file in place of the folder: nothing can be read or written, not even by root.
     fs::rename(&folder, &away).unwrap();
@@ -901,11 +930,12 @@ fn a_file_that_vanished_while_it_was_closed_comes_back_from_memory() {
     fs::remove_dir_all(&home.paths.sessions).unwrap();
     fs::write(&home.paths.sessions, "").unwrap();
     let appended = log.append(speech(1, "SM", "four", 5));
+    let four = appended.message.id;
     assert!(appended.saved.is_err() && !appended.recreated);
     assert_eq!(log.trouble().unwrap().unsaved, 1);
     fs::remove_file(&home.paths.sessions).unwrap();
     log.retry().unwrap();
-    assert_eq!(on_disk(&home, &log), [1, 2, 3, 4]);
+    assert_eq!(on_disk(&home, &log), [1, 2, 3, four]);
     // The end of the trouble tells it already.
     assert!(!log.append(speech(1, "SM", "five", 6)).recreated);
 }
@@ -993,13 +1023,15 @@ fn an_old_file_is_kept_open_until_its_messages_are_safe() {
     log.recent.pop_front(); // older than the memory
     fs::remove_dir_all(&home.paths.sessions).unwrap();
     fs::write(&home.paths.sessions, "").unwrap();
-    assert!(log.append(speech(1, "SM", "x", 4)).saved.is_err());
+    let appended = log.append(speech(1, "SM", "x", 4));
+    let four = appended.message.id;
+    assert!(appended.saved.is_err());
     assert!(log.append(speech(1, "SM", "x", 5)).saved.is_err());
     fs::remove_file(&home.paths.sessions).unwrap();
     let appended = log.append(speech(1, "SM", "x", 6));
     assert!(appended.recreated && appended.saved.is_ok());
     assert_eq!(appended.not_restored, 0);
-    assert_eq!(on_disk(&home, &log), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(on_disk(&home, &log), [1, 2, 3, four, four + 1, four + 2]);
 
     // Without the old file, only the memory is left, and the reply says how much is missing.
     log.recent.pop_front();
@@ -1009,5 +1041,129 @@ fn an_old_file_is_kept_open_until_its_messages_are_safe() {
     let appended = log.append(speech(1, "SM", "x", 7));
     assert!(appended.recreated);
     assert_eq!(appended.not_restored, 3);
-    assert_eq!(on_disk(&home, &log), [4, 5, 6, 7]);
+    assert_eq!(on_disk(&home, &log), [four, four + 1, four + 2, four + 3]);
+}
+
+/// Ids that somebody has seen are never given again, also when they never reached the disk.
+#[test]
+fn ids_of_messages_that_were_lost_are_never_given_again() {
+    let clock = || MessageId::try_from(Utc::now().timestamp()).unwrap();
+    // The folder can be read, but nothing can be written.
+    let home = home();
+    let mut log = home.open(0);
+    add(&mut log, "saved", 1);
+    drop(log);
+    let error = SessionLogError::NoMessage(0);
+    let log = SessionLog::open_in_memory(&home.paths, options(&[]), Utc::now(), &error);
+    assert!(log.last_id() + 5 > clock(), "{}", log.last_id());
+
+    // The disk fills up while the app runs. Nothing is written after that.
+    let mut log = home.open(2);
+    let path = home.file(&log, "jsonl");
+    let aside = home.paths.config_dir.join("aside");
+    fs::rename(&path, &aside).unwrap();
+    fs::create_dir(&path).unwrap();
+    let before = clock();
+    let first = log.append(speech(1, "SM", "lost", 3));
+    assert!(first.saved.is_err() && first.message.id >= before);
+    let second = log.append(speech(1, "SM", "lost too", 4));
+    assert_eq!(second.message.id, first.message.id + 1);
+    assert_eq!(log.last_id(), second.message.id);
+    assert_eq!(ids(&query(&log, Default::default()).messages).len(), 3);
+    drop(log);
+
+    // The next run knows nothing of them, and tells it to a client that does.
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&aside, &path).unwrap();
+    let mut log = home.open(5);
+    assert_eq!(add(&mut log, "next run", 6).id, 2);
+    let since = TranscriptQuery {
+        since_id: Some(second.message.id),
+        ..Default::default()
+    };
+    assert!(query(&log, since).ids_restarted);
+
+    // A session file that cannot be read may hold any id.
+    let circle = home.paths.sessions.join("20270115-090000.jsonl");
+    std::os::unix::fs::symlink(&circle, &circle).unwrap();
+    let log = SessionLog::open(&home.paths, options(&[]), Utc::now()).unwrap();
+    assert!(log.last_id() + 5 > clock(), "{}", log.last_id());
+}
+
+/// Moved to an archive by somebody, for example.
+#[test]
+fn a_folder_that_was_moved_away_does_not_hide_the_session() {
+    let home = home();
+    let mut log = home.open(0);
+    add(&mut log, "one", 1);
+    add(&mut log, "two", 2);
+    let away = home.paths.config_dir.join("away");
+    fs::rename(&home.paths.sessions, &away).unwrap();
+    let sessions = log.sessions().unwrap();
+    assert_eq!(sessions, [log.current().clone()]);
+    assert!(export(&log, ExportFormat::Txt).contains("SM: one\n"));
+
+    // It cannot be made again either.
+    fs::remove_dir_all(&home.paths.sessions).unwrap();
+    fs::write(&home.paths.sessions, "").unwrap();
+    assert_eq!(log.sessions().unwrap(), [log.current().clone()]);
+}
+
+#[test]
+fn a_text_file_with_a_gap_is_written_anew() {
+    let home = home();
+    let all = [LogFormat::Txt, LogFormat::Csv, LogFormat::Srt];
+    let mut log = SessionLog::open(&home.paths, options(&all), at(0)).unwrap();
+    add(&mut log, "one", 1);
+    let (txt, aside) = (home.file(&log, "txt"), home.paths.config_dir.join("aside"));
+    for extension in ["txt", "csv", "srt"] {
+        let path = home.file(&log, extension);
+        fs::rename(&path, aside.with_extension(extension)).unwrap();
+        fs::create_dir(&path).unwrap();
+    }
+    for (text, seconds) in [("two", 2), ("three", 3)] {
+        let _ = log.append(speech(1, "SM", text, seconds));
+    }
+    for extension in ["txt", "csv", "srt"] {
+        let path = home.file(&log, extension);
+        fs::remove_dir(&path).unwrap();
+        fs::rename(aside.with_extension(extension), &path).unwrap();
+    }
+    let _ = log.append(speech(1, "SM", "four", 4));
+    let expected = export(&log, ExportFormat::Txt);
+    for text in ["one", "two", "three", "four"] {
+        assert!(expected.contains(text));
+    }
+    assert_eq!(fs::read_to_string(txt).unwrap(), expected);
+    for (format, extension) in [(ExportFormat::Csv, "csv"), (ExportFormat::Srt, "srt")] {
+        let live = fs::read_to_string(home.file(&log, extension)).unwrap();
+        assert_eq!(live, export(&log, format));
+    }
+}
+
+#[test]
+fn a_session_that_was_not_closed_tells_since_when_the_app_was_not_running() {
+    let home = home();
+    let mut log = home.open(0);
+    assert_eq!(log.interrupted_since(), None);
+    add(&mut log, "one", 60);
+    drop(log);
+    let mut log = home.open(100);
+    assert_eq!(log.interrupted_since(), Some(at(60)));
+    // Nobody spoke for a while, but the app was running.
+    add(&mut log, "two", 101);
+    log.still_running(at(400));
+    drop(log);
+    assert_eq!(home.open(500).interrupted_since(), Some(at(400)));
+    // A clock that was set back must not give a time in the future.
+    let mut log = home.open(300);
+    assert_eq!(log.interrupted_since(), Some(at(101)));
+    log.close(at(301)).unwrap();
+    drop(log);
+    assert_eq!(home.open(302).interrupted_since(), None);
+    // Too old to be continued: a new session, and nothing was interrupted.
+    let mut log = home.open(303);
+    add(&mut log, "three", 304);
+    drop(log);
+    assert_eq!(home.open(304 + 3 * 60 * 60).interrupted_since(), None);
 }

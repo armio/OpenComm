@@ -408,6 +408,7 @@ mod tests {
         config.alerts.keywords = vec![Keyword {
             word: "FOH".into(),
             aliases: vec!["front of house".into()],
+            exact: true,
         }];
         assert_eq!(parse_toml(&render_toml(&config)).unwrap(), config);
         config.alerts.keywords.clear();
