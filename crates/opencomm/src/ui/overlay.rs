@@ -184,6 +184,14 @@ impl Overlay {
     }
 }
 
+/// Something is wrong that does not stop the text.
+fn warning_mark(size: f32) -> impl IntoElement {
+    div()
+        .debug_selector(|| "overlay-mark".into())
+        .flex_shrink_0()
+        .child(icon(IconName::TriangleAlert, size, color(theme::WARNING)))
+}
+
 impl Render for Overlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = t(cx);
@@ -191,16 +199,25 @@ impl Render for Overlay {
         let low = size.height < theme::log_text(230., cx);
         let state = self.state.read(cx);
         let muted = state.config.alerts.muted;
-        let (tint, _, status) = notices::capture_state(state, s);
-        // The user may see nothing but this window, so what is wrong takes the place of the state.
-        let notice = notices::headline(state, cx);
-        let wrong = notice.is_some();
-        let (tint, status) = notice.unwrap_or((tint, status.into()));
         let small = size.width < text(460., cx);
-        let shown = notices::short_headline(state, cx).filter(|_| small);
-        let shown = shown.unwrap_or_else(|| status.clone());
+        // The user may see nothing but this window: the state stays readable, unless nothing is heard
+        // or text is lost.
+        let notices::Headline {
+            tint,
+            text: status,
+            wrong,
+            mark,
+        } = notices::headline(state, small, cx);
+        let solvable = wrong || mark.is_some();
+        // The mark needs room beside a state such as "Escuchando".
+        let tight = small && mark.is_some();
+        // The words are short in a small window, and a mark has none.
+        let spoken = match &mark {
+            Some(mark) => format!("{status}. {mark}. {}", s.show_main),
+            None => format!("{status}. {}", s.show_main),
+        };
         // A long state needs the place of the label.
-        let narrow = small || state.is_behind() || wrong;
+        let narrow = small || state.is_behind() || solvable;
         // The lines of text that fit under one name. A longer message ends with an ellipsis.
         let bars = px(kit::PRIMARY_TARGET + 12. + 8. + 16.);
         let tail_height = if low {
@@ -278,17 +295,18 @@ impl Render for Overlay {
                     .p(px(6.))
                     .bg(color(theme::CARD))
                     .child(
-                        // The window has no title bar: this part of the bar moves it. While it tells
-                        // what is wrong, a tap shows the main window, where the way out is.
+                        // The window has no title bar: this part of the bar moves it. While something
+                        // is wrong, a tap shows the main window, where the way out is.
                         kit::target("overlay-drag", kit::PRIMARY_TARGET)
                             .flex_1()
                             .min_w_0()
                             .h(px(kit::PRIMARY_TARGET))
                             .px_2()
                             .gap_2()
-                            .when(wrong, |el| {
+                            .when(tight, |el| el.px_1().gap_1())
+                            .when(solvable, |el| {
                                 el.role(Role::Button)
-                                    .aria_label(format!("{status}. {}", s.show_main))
+                                    .aria_label(spoken)
                                     .active(|s| s.bg(color(theme::PRESSED)))
                             })
                             .on_mouse_down(
@@ -315,17 +333,22 @@ impl Render for Overlay {
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 // Without it the finger moved the window.
-                                if this.held.take().is_some() && wrong {
+                                if this.held.take().is_some() && solvable {
                                     cx.defer(super::show_main_window);
                                 }
                             }))
-                            .child(
+                            // There the mark takes the place of the dot, because the state must be
+                            // readable whole, also with the largest text.
+                            .child(if tight {
+                                warning_mark(20.).into_any_element()
+                            } else {
                                 div()
                                     .flex_shrink_0()
                                     .size(px(12.))
                                     .rounded_full()
-                                    .bg(color(tint)),
-                            )
+                                    .bg(color(tint))
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .debug_selector(move || {
@@ -335,10 +358,10 @@ impl Render for Overlay {
                                     .flex_1()
                                     .min_w_0()
                                     .map(|el| {
-                                        if wrong {
+                                        if wrong || tight {
                                             el.line_clamp(2)
                                                 .text_ellipsis()
-                                                .text_size(text(15., cx))
+                                                .text_size(text(if tight { 14. } else { 15. }, cx))
                                                 .line_height(relative(1.2))
                                                 .text_color(color(tint))
                                         } else {
@@ -346,8 +369,9 @@ impl Render for Overlay {
                                         }
                                     })
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(shown),
-                            ),
+                                    .child(status),
+                            )
+                            .when(!small && mark.is_some(), |el| el.child(warning_mark(22.))),
                     )
                     .child(
                         Btn::new("overlay-mute")

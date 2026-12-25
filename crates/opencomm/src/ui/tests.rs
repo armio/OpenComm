@@ -5,26 +5,36 @@ use super::{
     kit::{self, audit},
     log::tests::{channel, message, said, started},
     main_view::MainView,
+    notices::Headline,
     overlay::Overlay,
-    state::{AppState, CONFIRM_WINDOW, Confirm, Notice, Sheet, Tab},
+    state::{AppState, CONFIRM_WINDOW, Confirm, Notice, Sheet, Tab, Toast, Weight},
     theme::Look,
 };
 use crate::demo::{DemoBackend, DemoPlatform, Scene};
 use gpui::{
-    AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseMoveEvent, Pixels, Point,
+    AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseMoveEvent, Pixels, Point, Size,
     TestAppContext, VisualTestContext, point, px, size,
 };
 use gpui_component::Root;
 use opencomm_core::{
-    api::{Request, TestAlert, UpdateConfig},
-    backend::AppBackend,
+    api::{ApiError, ErrorCode, Request, TestAlert, UpdateConfig},
+    backend::{AppBackend, PendingReply},
+    config::ConfigIssue,
     events::{AlertLevel, AppEvent},
     model::{LossCause, MessageKind, SystemMarker},
     paths::AppPaths,
-    status::{CaptureState, ProblemKind},
+    status::{CaptureState, DeviceFailure, ProblemKind, QueueStatus},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 struct Ui {
     backend: Arc<DemoBackend>,
@@ -164,6 +174,32 @@ impl Ui {
             state.sheet = sheet;
             cx.notify();
         });
+        self.cx.run_until_parked();
+    }
+
+    fn notices(&mut self) -> Vec<Notice> {
+        self.cx.run_until_parked();
+        self.state.read_with(&self.cx, |state, _| state.notices())
+    }
+
+    fn toasts(&self) -> Vec<Toast> {
+        self.state
+            .read_with(&self.cx, |state, _| state.toasts.clone())
+    }
+
+    /// What the floating window says, in a window with room for a sentence.
+    fn headline(&mut self) -> Headline {
+        self.cx.run_until_parked();
+        self.cx
+            .read(|cx| super::notices::headline(self.state.read(cx), false, cx))
+    }
+
+    fn look(&mut self, language: &str, scale: f64, extent: Size<Pixels>) {
+        configure(
+            &self.backend,
+            json!({ "ui": { "language": language, "font_scale": scale } }),
+        );
+        self.cx.simulate_resize(extent);
         self.cx.run_until_parked();
     }
 
@@ -1036,8 +1072,10 @@ fn what_was_typed_in_the_settings_survives_the_end_of_the_sheet(cx: &mut TestApp
     ui.tap("port-free");
     ui.cx.simulate_click(OUTSIDE, Modifiers::default());
     ui.cx.run_until_parked();
-    assert_ne!(ui.backend.config().mcp.port, port);
-    assert!(toasts(&ui).is_empty());
+    let port = ui.backend.config().mcp.port;
+    assert!(toasts(&ui).iter().all(|toast| !toast.error));
+    let told = toasts(&ui).pop().unwrap();
+    assert!(told.title.contains(&port.to_string()), "{told:?}");
 }
 
 #[gpui::test]
@@ -1052,30 +1090,43 @@ fn what_was_typed_survives_the_end_of_the_window(cx: &mut TestAppContext) {
     assert_eq!(after.len(), before.len() + 1, "{after:?}");
 }
 
-/// The height of the messages on the screen, from the first to the last.
-fn log_height(ui: &mut Ui) -> f32 {
-    let rows = ui.targets().into_iter();
-    let rows: Vec<_> = rows
+/// How many messages are on the screen from their first to their last line, and the height of all
+/// that shows messages.
+fn full_rows(ui: &mut Ui) -> (usize, f32) {
+    let targets = ui.targets();
+    let rows: Vec<_> = targets
+        .iter()
         .filter(|(id, row)| id.starts_with("message-") && !row.visible.is_empty())
-        .map(|(_, row)| row.visible)
+        .map(|(_, row)| row)
         .collect();
-    let top = rows
-        .iter()
-        .map(|row| row.top().as_f32())
-        .fold(f32::MAX, f32::min);
-    let bottom = rows
-        .iter()
-        .map(|row| row.bottom().as_f32())
-        .fold(0., f32::max);
-    (bottom - top).max(0.)
+    let edges = |part: fn(&Bounds<Pixels>) -> Pixels| {
+        rows.iter()
+            .map(|row| part(&row.visible).as_f32())
+            .collect::<Vec<_>>()
+    };
+    let top = edges(Bounds::top).into_iter().fold(f32::MAX, f32::min);
+    let bottom = edges(Bounds::bottom).into_iter().fold(0., f32::max);
+    let whole = rows.iter().filter(|row| row.visible == row.bounds).count();
+    (whole, (bottom - top).max(0.))
 }
 
+const SIZES: [(f32, f32); 4] = [(760., 520.), (1024., 600.), (1024., 768.), (1180., 780.)];
+const LOOKS: [(&str, f64); 5] = [
+    ("en", 0.8),
+    ("es", 1.0),
+    ("es", 1.2),
+    ("en", 1.6),
+    ("es", 1.6),
+];
+
 #[gpui::test]
-fn many_channels_and_problems_leave_room_for_the_log(cx: &mut TestAppContext) {
+fn many_channels_and_problems_leave_two_rows_of_the_log(cx: &mut TestAppContext) {
     use ProblemKind::*;
     let mut ui = open(Scene::Live, cx);
     name_channels(&ui, 64);
-    let kinds = [
+    // The kind of message that a crew sends all the time. It has one line of text.
+    ui.fill_log(200);
+    let every = [
         Download,
         Sound,
         Clips,
@@ -1086,26 +1137,34 @@ fn many_channels_and_problems_leave_room_for_the_log(cx: &mut TestAppContext) {
         Log,
         AudioDriver,
     ];
+    // Two of them with short and with long texts, then none, one and all.
+    let cases: [&[ProblemKind]; 8] = [
+        &[ModelOnProcessor, Log],
+        &[Log, AudioDriver],
+        &[Sound, Clips],
+        &[Socket, TextFiles],
+        &[Download, TranscriptionBehind],
+        &[],
+        &[Log],
+        &every,
+    ];
     let mut problems = String::new();
     let mut cramped = Vec::new();
-    for (width, height) in [(760., 520.), (1024., 600.), (1024., 768.), (1180., 780.)] {
-        for (language, scale) in [("en", 0.8), ("es", 1.0), ("es", 1.6)] {
-            for count in [0, 1, 2, 9] {
+    for (width, height) in SIZES {
+        for (language, scale) in LOOKS {
+            for kinds in cases {
                 let extent = size(px(width), px(height));
-                configure(
-                    &ui.backend,
-                    json!({ "ui": { "language": language, "font_scale": scale } }),
-                );
-                ui.cx.simulate_resize(extent);
-                ui.backend.trouble(&kinds[kinds.len() - count..]);
-                let place = format!("{width}x{height} {language} {scale} with {count} problems");
+                ui.look(language, scale, extent);
+                ui.backend.trouble(kinds);
+                // Without the messages about the same problems, which go away by themselves.
+                ui.wait(Duration::from_secs(20));
+                let place = format!("{width}x{height} {language} {scale} with {kinds:?}");
                 let targets = ui.targets();
                 problems += &check(&targets, extent, &place);
-                let room = log_height(&mut ui);
-                println!("{place}: {room} px");
-                // About two rows of normal text, one of the largest.
-                if room < 100. {
-                    cramped.push(format!("{place}: {room} px"));
+                let (rows, room) = full_rows(&mut ui);
+                println!("{place}: {rows} rows, {room} px");
+                if rows < 2 {
+                    cramped.push(format!("{place}: {rows} rows, {room} px"));
                 }
             }
         }
@@ -1120,6 +1179,36 @@ fn many_channels_and_problems_leave_room_for_the_log(cx: &mut TestAppContext) {
     assert!(!ui.shows("notice-Log"));
     assert!(problems.is_empty(), "{problems}");
     assert!(cramped.is_empty(), "{cramped:#?}");
+}
+
+/// Nobody may have to know that a card scrolls to find the way out of a problem.
+#[gpui::test]
+fn an_opened_notice_shows_its_buttons_without_scrolling(cx: &mut TestAppContext) {
+    let mut hidden = Vec::new();
+    for (name, scene) in Scene::ALL {
+        let mut ui = open(scene, cx);
+        name_channels(&ui, 64);
+        for (width, height) in SIZES {
+            for (language, scale) in LOOKS {
+                ui.look(language, scale, size(px(width), px(height)));
+                let Some(first) = ui.notices().first().copied() else {
+                    continue;
+                };
+                ui.state
+                    .update(&mut ui.cx, |state, cx| state.show_all_notices(true, cx));
+                let id = super::notices::name(first);
+                for (target, at) in ui.targets() {
+                    let own = target == format!("notice-{id}") || target == format!("other-{id}");
+                    if own && at.visible != at.bounds {
+                        hidden.push(format!(
+                            "{name} {width}x{height} {language} {scale}: {at:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(hidden.is_empty(), "{hidden:#?}");
 }
 
 #[gpui::test]
@@ -1159,14 +1248,42 @@ fn the_overlay_tells_what_is_wrong(cx: &mut TestAppContext) {
     let cx = &mut VisualTestContext::from_window(window.into(), cx);
     let headline = |cx: &mut VisualTestContext| {
         cx.run_until_parked();
-        cx.read(|cx| super::notices::headline(state.read(cx), cx))
+        cx.read(|cx| super::notices::headline(state.read(cx), false, cx))
     };
-    assert_eq!(headline(cx), None);
+    let nothing = headline(cx);
+    assert_eq!((nothing.text.as_ref(), nothing.wrong), ("Listening", false));
+    assert_eq!(nothing.mark, None);
+    assert!(cx.debug_bounds("overlay-mark").is_none());
+
+    // The state stays, with a mark, and a tap shows the main window.
+    backend.trouble(&[ProblemKind::Sound]);
+    let minor = headline(cx);
+    assert_eq!((minor.text.as_ref(), minor.wrong), ("Listening", false));
+    assert_eq!(minor.mark.unwrap(), "The alert sound does not play");
+    assert!(cx.debug_bounds("overlay-mark").is_some());
+    assert!(cx.debug_bounds("overlay-state").is_some());
+    // The mark must not cut the state in the smallest window with the largest text.
+    for (language, scale) in [("en", 1.0), ("es", 1.6)] {
+        configure(
+            &backend,
+            json!({ "ui": { "language": language, "font_scale": scale } }),
+        );
+        cx.simulate_resize(size(px(380.), px(180.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("overlay-mark").is_some());
+        let state = cx.debug_bounds("overlay-state").unwrap();
+        assert!(state.size.width >= px(124.), "{language}: {state:?}");
+    }
+    configure(
+        &backend,
+        json!({ "ui": { "language": "en", "font_scale": 1.0 } }),
+    );
 
     backend.trouble(&[ProblemKind::Sound, ProblemKind::Log]);
-    let (tint, title) = headline(cx).unwrap();
-    assert_eq!(tint, super::theme::DANGER);
-    assert_eq!(title, "Messages are not being saved");
+    let lost = headline(cx);
+    assert_eq!(lost.tint, super::theme::DANGER);
+    assert_eq!(lost.text, "Messages are not being saved");
     // The smallest window shows it whole, and the bar stays large enough for a finger.
     for (language, scale) in [("en", 0.8), ("es", 1.0), ("es", 1.6)] {
         configure(
@@ -1223,7 +1340,7 @@ fn the_status_line_leaves_out_the_session_before_it_is_cut(cx: &mut TestAppConte
 
 #[gpui::test]
 fn the_status_line_and_the_band_tell_the_same_delay(cx: &mut TestAppContext) {
-    let ui = open(Scene::Overloaded, cx);
+    let mut ui = open(Scene::Overloaded, cx);
     let (latency, wait) = ui.state.read_with(&ui.cx, |state, _| {
         (state.latency_ms, state.queue.oldest_wait_ms)
     });
@@ -1241,10 +1358,335 @@ fn the_status_line_and_the_band_tell_the_same_delay(cx: &mut TestAppContext) {
         super::main_view::shown_delay(false, Some(1_240), 0).as_deref(),
         Some("1.2")
     );
-    let title = ui
-        .cx
-        .read(|cx| super::notices::headline(ui.state.read(cx), cx).unwrap().1);
-    assert_eq!(title, "The text is 11 s late");
+    // Speech was dropped, so the band and the floating window say that too, with the same delay.
+    let title = "Speech is being lost. The text is 11 s late";
+    assert_eq!(ui.headline().text, title);
+}
+
+/// The user looks away from the main window for a whole show. Whatever else is wrong, the floating
+/// window tells whether it listens.
+#[gpui::test]
+fn only_what_stops_the_text_hides_the_state_in_the_floating_window(cx: &mut TestAppContext) {
+    use ProblemKind::*;
+    let mut ui = open(Scene::Live, cx);
+    let queue = |ui: &Ui, oldest_wait_ms, dropped| {
+        ui.backend.publish(AppEvent::QueueChanged(QueueStatus {
+            depth: 3,
+            oldest_wait_ms,
+            dropped,
+        }));
+    };
+    let told = |ui: &mut Ui| {
+        let headline = ui.headline();
+        (headline.text.to_string(), headline.mark.is_some())
+    };
+    // A problem with the alert sound, and text that is late.
+    ui.backend.trouble(&[Sound, TranscriptionBehind]);
+    queue(&ui, 8_000, 0);
+    assert_eq!(told(&mut ui), ("Text is late: 8 s".into(), true));
+    // The same, and nothing else: the state says it without a mark.
+    ui.backend.trouble(&[TranscriptionBehind]);
+    queue(&ui, 8_000, 0);
+    assert_eq!(told(&mut ui), ("Text is late: 8 s".into(), false));
+    // Now speech is lost, and after it nothing is.
+    queue(&ui, 12_000, 1);
+    let losing = "Speech is being lost. The text is 12 s late";
+    assert_eq!(told(&mut ui), (losing.into(), false));
+    ui.backend.trouble(&[]);
+    queue(&ui, 0, 1);
+    assert_eq!(told(&mut ui), ("Listening".into(), false));
+    ui.backend.trouble(&[TranscriptionBehind]);
+    queue(&ui, 5_000, 1);
+    assert_eq!(told(&mut ui), ("Text is late: 5 s".into(), false));
+
+    // A log that is not saved loses text, but not while nothing is said.
+    ui.backend.trouble(&[Sound, Log]);
+    queue(&ui, 0, 1);
+    let unsaved = "Messages are not being saved";
+    assert_eq!(told(&mut ui), (unsaved.into(), false));
+    ui.backend
+        .capture(|capture| capture.state = CaptureState::Stopped);
+    for kinds in [&[Sound][..], &[Log], &[Socket, Clips], &[ModelOnProcessor]] {
+        ui.backend.trouble(kinds);
+        assert_eq!(told(&mut ui), ("Stopped".into(), true), "{kinds:?}");
+    }
+    ui.backend.trouble(&[]);
+    assert_eq!(told(&mut ui), ("Stopped".into(), false));
+
+    ui.backend.capture(|capture| {
+        capture.state = CaptureState::Reconnecting;
+        capture.failure = Some(DeviceFailure::NotConnected);
+    });
+    ui.backend.trouble(&[InputDevice, Sound]);
+    let gone = "Dante Virtual Soundcard is not connected";
+    assert_eq!(told(&mut ui), (gone.into(), false));
+}
+
+/// An older model goes on working while a new one is downloaded.
+#[gpui::test]
+fn a_new_model_does_not_hide_that_the_old_one_works(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Downloading, cx);
+    let headline = ui.headline();
+    assert!(headline.wrong, "{}", headline.text);
+    ui.state.update(&mut ui.cx, |state, _| {
+        state.model.as_mut().unwrap().loaded_id = Some("cohere-nano".into());
+    });
+    let headline = ui.headline();
+    assert_eq!(
+        (headline.text.as_ref(), headline.wrong),
+        ("Listening", false)
+    );
+    assert_eq!(headline.mark.unwrap(), "Downloading the speech model");
+}
+
+/// The table beside the rule names each kind. A new one must be put in it on purpose.
+#[test]
+fn each_problem_has_its_weight() {
+    use ProblemKind::*;
+    let of = |kind| Notice::Problem(kind).weight();
+    for kind in [
+        Log,
+        Capture,
+        InputDevice,
+        NoInputDevice,
+        NoChannels,
+        AudioDriver,
+    ] {
+        assert_eq!(of(kind), Weight::Replaces, "{kind:?}");
+    }
+    for kind in [Sound, Socket, Clips, TextFiles, ModelOnProcessor, Download] {
+        assert_eq!(of(kind), Weight::Mark, "{kind:?}");
+    }
+    assert_eq!(of(TranscriptionBehind), Weight::WhileDropping);
+    assert_eq!(of(Model), Weight::WithoutModel);
+    for notice in [
+        Notice::ConfigInvalid,
+        Notice::ConfigUnused,
+        Notice::ModelLoading,
+    ] {
+        assert_eq!(notice.weight(), Weight::Mark, "{notice:?}");
+    }
+}
+
+/// Only the system knows whether another program holds the input, and only a device that it does not
+/// list is "not connected".
+#[gpui::test]
+fn each_reason_of_a_lost_input_has_its_own_advice(cx: &mut TestAppContext) {
+    use DeviceFailure::*;
+    let mut ui = open(Scene::DeviceLost, cx);
+    ui.look("en", 1., size(px(1180.), px(780.)));
+    let expected = [
+        (NotConnected, "Dante Virtual Soundcard is not connected"),
+        (Ambiguous, "Two inputs are named Dante Virtual Soundcard"),
+        (
+            InUse,
+            "Another program has taken Dante Virtual Soundcard for itself",
+        ),
+        (CannotOpen, "Dante Virtual Soundcard does not open"),
+        (NoAudio, "Dante Virtual Soundcard sends no audio"),
+    ];
+    for (failure, title) in expected {
+        ui.backend.capture(|capture| {
+            capture.failure = Some(failure);
+            capture.reason = Some("the words of the system".into());
+        });
+        ui.backend.trouble(&[ProblemKind::InputDevice]);
+        for language in ["en", "es"] {
+            ui.look(language, 1., size(px(1180.), px(780.)));
+            let words = ui.cx.read(|cx| {
+                let state = ui.state.read(cx);
+                super::notices::words(Notice::DeviceLost, state, cx).to_lowercase()
+            });
+            let others = [
+                "other app",
+                "another program",
+                "otras apps",
+                "otro programa",
+            ];
+            let blamed = others.iter().any(|other| words.contains(other));
+            assert_eq!(blamed, failure == InUse, "{words}");
+            let gone = words.contains("not connected") || words.contains("no está conectada");
+            assert_eq!(gone, failure == NotConnected, "{words}");
+            if language == "en" {
+                assert_eq!(ui.headline().text, title);
+            }
+        }
+        // The band has the button to the list of inputs.
+        ui.tap("notice-DeviceLost");
+        let sheet = ui.state.read_with(&ui.cx, |state, _| state.sheet);
+        assert_eq!(sheet, Some(Sheet::Settings(Tab::Input)));
+        ui.sheet(None);
+    }
+}
+
+/// The controller stops the capture but goes on naming the device that was taken away.
+#[gpui::test]
+fn an_input_that_is_taken_away_is_asked_for(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    configure(&ui.backend, json!({ "input": { "device": null } }));
+    assert_eq!(ui.notices(), [Notice::NoInput]);
+    let headline = ui.headline();
+    assert!(headline.wrong);
+    assert_eq!(headline.text, "No input is set. Nothing is heard.");
+    assert_eq!(headline.tint, super::theme::WARNING);
+    // Without the wish to hear something it is only the next step.
+    ui.backend.trouble(&[]);
+    assert_eq!(ui.notices(), [Notice::ChooseInput]);
+    ui.tap("capture");
+    let sheet = ui.state.read_with(&ui.cx, |state, _| state.sheet);
+    assert_eq!(sheet, Some(Sheet::Settings(Tab::Input)));
+    ui.sheet(None);
+    configure(&ui.backend, json!({ "input": { "device": "demo:x32" } }));
+    assert_eq!(ui.notices(), []);
+}
+
+/// An audio file from the command line is an input without a configured device.
+#[gpui::test]
+fn an_audio_file_counts_as_an_input(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::FirstRun, cx);
+    ui.backend
+        .capture(|capture| capture.device = Some("show.wav".into()));
+    let notices = ui.notices();
+    assert!(!notices.contains(&Notice::ChooseInput), "{notices:?}");
+    assert!(notices.contains(&Notice::ChooseChannels), "{notices:?}");
+}
+
+#[gpui::test]
+fn a_running_input_without_a_channel_does_not_look_well(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    let switch = |ui: &Ui, on: bool| {
+        let mut channels = json!(ui.backend.config().channels);
+        for channel in channels.as_array_mut().unwrap() {
+            channel["enabled"] = json!(on);
+        }
+        configure(&ui.backend, json!({ "channels": channels }));
+    };
+    let bar = |ui: &Ui| {
+        ui.cx.read(|cx| {
+            let (tint, _, label) =
+                super::notices::capture_state(ui.state.read(cx), super::i18n::t(cx));
+            (tint, label)
+        })
+    };
+    switch(&ui, false);
+    assert_eq!(ui.notices(), [Notice::NoChannelOn]);
+    assert_eq!(bar(&ui), (super::theme::WARNING, "No channel on"));
+    let headline = ui.headline();
+    assert!(headline.wrong);
+    assert_eq!(headline.text, "No channel is on. Nothing is transcribed.");
+    ui.tap("notice-NoChannelOn");
+    let sheet = ui.state.read_with(&ui.cx, |state, _| state.sheet);
+    assert_eq!(sheet, Some(Sheet::Settings(Tab::Input)));
+    ui.sheet(None);
+    switch(&ui, true);
+    assert_eq!(ui.notices(), []);
+    assert_eq!(bar(&ui), (super::theme::ACCENT, "Listening"));
+
+    // While nothing listens it is only a step of the setup.
+    ui.backend
+        .capture(|capture| capture.state = CaptureState::Stopped);
+    switch(&ui, false);
+    assert_eq!(ui.notices(), [Notice::ChooseChannels]);
+}
+
+/// Restoring would put the built-in settings over the file of the user.
+#[gpui::test]
+fn built_in_settings_are_never_offered_as_something_to_restore(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::OnlyDefaults, cx);
+    for language in ["en", "es"] {
+        ui.look(language, 1., size(px(1180.), px(780.)));
+        assert!(ui.notices().contains(&Notice::ConfigInvalid));
+        assert!(ui.shows("notice-ConfigInvalid"), "the folder with the file");
+        assert!(!ui.shows("other-ConfigInvalid"));
+        let words = ui.cx.read(|cx| {
+            super::notices::words(Notice::ConfigInvalid, ui.state.read(cx), cx).to_lowercase()
+        });
+        assert!(words.contains("12"), "{words}");
+        assert!(
+            !words.contains("restor") && !words.contains("restaur"),
+            "{words}"
+        );
+    }
+    // Also not by another way.
+    for _ in 0..2 {
+        ui.state
+            .update(&mut ui.cx, |state, cx| state.restore_config(cx));
+        ui.wait(Duration::from_millis(500));
+    }
+    assert!(ui.notices().contains(&Notice::ConfigInvalid));
+
+    // An error that comes later leaves the last valid settings, which can be restored.
+    let issues = ui.state.read_with(&ui.cx, |state, _| state.issues.clone());
+    ui.backend.publish(AppEvent::ConfigInvalid(issues));
+    ui.backend.publish(AppEvent::ConfigFileState {
+        unused: Vec::new(),
+        only_defaults: false,
+    });
+    assert!(ui.shows("other-ConfigInvalid"));
+}
+
+#[gpui::test]
+fn what_the_file_has_above_a_limit_is_named_without_alarm(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::ConfigUnused, cx);
+    assert_eq!(ui.notices(), [Notice::ConfigUnused]);
+    let words = |ui: &Ui| {
+        ui.cx
+            .read(|cx| super::notices::words(Notice::ConfigUnused, ui.state.read(cx), cx))
+    };
+    let told = words(&ui);
+    assert!(
+        told.contains("Line 31: alerts.keywords[2].aliases"),
+        "{told}"
+    );
+    assert!(told.contains("plei bac"), "{told}");
+    let headline = ui.headline();
+    assert_eq!(
+        (headline.text.as_ref(), headline.wrong),
+        ("Listening", false)
+    );
+    // It can go off the screen, and comes back when something else is left out.
+    ui.tap("other-ConfigUnused");
+    assert_eq!(ui.notices(), []);
+    let other = ConfigIssue::new("alerts.keywords[4]", "not used: too long");
+    ui.backend.publish(AppEvent::ConfigFileState {
+        unused: vec![other],
+        only_defaults: false,
+    });
+    assert_eq!(ui.notices(), [Notice::ConfigUnused]);
+    assert!(words(&ui).contains("alerts.keywords[4]"));
+    ui.backend.publish(AppEvent::ConfigFileState {
+        unused: Vec::new(),
+        only_defaults: false,
+    });
+    assert_eq!(ui.notices(), []);
+}
+
+/// Agents know the address with the old port and only fail, so the user must hear about it here.
+#[gpui::test]
+fn a_new_port_says_that_agents_must_be_set_up_again(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    // While agents are off nobody has the old address.
+    for enabled in [false, true] {
+        let mcp = json!({ "enabled": enabled, "port": 47001 });
+        configure(&ui.backend, json!({ "mcp": mcp }));
+        ui.cx.run_until_parked();
+        assert_eq!(ui.toasts(), []);
+    }
+    configure(&ui.backend, json!({ "mcp": { "port": 47002 } }));
+    ui.cx.run_until_parked();
+    let toasts = ui.toasts();
+    assert_eq!(toasts.len(), 1);
+    assert!(!toasts[0].error);
+    assert_eq!(toasts[0].title, "Agents now connect on port 47002");
+    assert!(toasts[0].detail.clone().unwrap().contains("Set up again"));
+    // There is something to read and to do.
+    ui.wait(Duration::from_secs(8));
+    assert_eq!(ui.toasts().len(), 1);
+    ui.wait(Duration::from_secs(3));
+    // Another setting is not a new port.
+    configure(&ui.backend, json!({ "mcp": { "access": "read_only" } }));
+    ui.cx.run_until_parked();
+    assert_eq!(ui.toasts(), []);
 }
 
 /// A session goes on after its log was damaged, and then its ids jump.
@@ -1302,7 +1744,7 @@ fn a_lost_input_has_one_band_that_tells_the_reason(cx: &mut TestAppContext) {
         assert_eq!(notices, [Notice::DeviceLost]);
         let title = ui
             .cx
-            .read(|cx| super::notices::headline(ui.state.read(cx), cx).unwrap().1);
+            .read(|cx| super::notices::headline(ui.state.read(cx), false, cx).text);
         assert_eq!(
             title.contains("not connected"),
             failure == NotConnected,
@@ -1318,16 +1760,18 @@ fn a_lost_input_has_one_band_that_tells_the_reason(cx: &mut TestAppContext) {
     ui.backend.trouble(&[ProblemKind::NoInputDevice]);
     ui.cx.run_until_parked();
     let notices = ui.state.read_with(&ui.cx, |state, _| state.notices());
-    assert_eq!(notices[0], Notice::ChooseInput);
+    assert_eq!(notices[0], Notice::NoInput);
     assert!(
         notices.iter().all(|n| !matches!(n, Notice::Problem(_))),
         "{notices:?}"
     );
     configure(&ui.backend, json!({ "input": { "device": "demo:x32" } }));
+    ui.backend
+        .capture(|capture| capture.state = CaptureState::Running);
     ui.backend.trouble(&[ProblemKind::NoChannels]);
     ui.cx.run_until_parked();
     let notices = ui.state.read_with(&ui.cx, |state, _| state.notices());
-    assert_eq!(notices[0], Notice::ChooseChannels);
+    assert_eq!(notices[0], Notice::NoChannelOn);
     assert!(
         notices.iter().all(|n| !matches!(n, Notice::Problem(_))),
         "{notices:?}"
@@ -1409,4 +1853,172 @@ fn long_channel_names_come_with_their_number(cx: &mut TestAppContext) {
     let mut short = open(Scene::Live, cx);
     short.cx.run_until_parked();
     assert!(short.cx.debug_bounds("row-channel-1").is_none());
+}
+
+/// The demo, but another request reads the session file at first. It notes how the history is read.
+struct BusyBackend {
+    demo: DemoBackend,
+    busy: AtomicUsize,
+    asked: Mutex<Vec<&'static str>>,
+}
+
+impl AppBackend for BusyBackend {
+    fn request(&self, request: Request) -> PendingReply {
+        let name = match &request {
+            Request::GetTranscript(query) => {
+                assert_eq!((query.since_id, query.since_ms), (None, None));
+                "newest"
+            }
+            Request::GetSessionMessages(_) => "session",
+            _ => return self.demo.request(request),
+        };
+        self.asked.lock().unwrap().push(name);
+        let left = self.busy.load(Ordering::Relaxed);
+        if name == "session" && left > 0 {
+            self.busy.store(left - 1, Ordering::Relaxed);
+            let error = ApiError::new(ErrorCode::Busy, "the session file is being read");
+            return PendingReply::ready(Err(error));
+        }
+        self.demo.request(request)
+    }
+
+    fn subscribe(&self) -> async_channel::Receiver<AppEvent> {
+        self.demo.subscribe()
+    }
+
+    fn meters(&self) -> Arc<opencomm_core::levels::Meters> {
+        self.demo.meters()
+    }
+
+    fn config(&self) -> Arc<opencomm_core::config::Config> {
+        self.demo.config()
+    }
+}
+
+/// A session of a whole day is read once, not in pages that each read the file again, and the newest
+/// messages are on the screen before that.
+#[gpui::test]
+fn a_long_session_shows_its_newest_messages_first_and_is_read_once(cx: &mut TestAppContext) {
+    let demo = DemoBackend::still(Scene::Live);
+    for number in 0..3_000 {
+        demo.say(1, &format!("Mensaje {number}"));
+    }
+    let backend = Arc::new(BusyBackend {
+        demo,
+        busy: AtomicUsize::new(2),
+        asked: Mutex::default(),
+    });
+    let app: Arc<dyn AppBackend> = backend.clone();
+    let state = cx.update(|cx| {
+        gpui_component::init(cx);
+        let paths = AppPaths::under(Path::new("/demo"));
+        cx.new(|cx| AppState::new(app, Arc::new(DemoPlatform), paths, cx))
+    });
+    cx.run_until_parked();
+    let log = |cx: &TestAppContext| {
+        state.read_with(cx, |state, cx| {
+            let log = state.log.read(cx);
+            (log.len(), log.last_id())
+        })
+    };
+    let count = state.read_with(cx, |state, _| {
+        state.session.as_ref().unwrap().message_count as usize
+    });
+    assert_eq!(log(cx), (500, count as u64), "the newest are there");
+
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    assert_eq!(log(cx), (count, count as u64));
+    let asked = || std::mem::take(&mut *backend.asked.lock().unwrap());
+    assert_eq!(asked(), ["newest", "session", "session", "session"]);
+    assert_eq!(state.read_with(cx, |state, _| state.toasts.clone()), []);
+
+    // Lost events: the same again.
+    backend.demo.publish(AppEvent::Lagged { missed: 9 });
+    cx.run_until_parked();
+    assert_eq!(asked(), ["newest", "session"]);
+    assert_eq!(log(cx).0, count);
+}
+
+/// Whoever reads older messages while the rest of the session arrives stays there.
+#[gpui::test]
+fn the_history_does_not_move_the_reader(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.fill_log(500);
+    let scroller = ui.chat.read_with(&ui.cx, |chat, _| chat.scroller.clone());
+    scroller.update(&mut ui.cx, |s, cx| s.scroll_to_item(300, cx));
+    ui.cx.run_until_parked();
+    let log = ui.state.read_with(&ui.cx, |state, _| state.log.clone());
+    let read = |ui: &Ui| {
+        let top = ui.top_row();
+        log.read_with(&ui.cx, |log, _| match log.row(top) {
+            Some(super::log::Row::Message(message)) => message.id,
+            row => panic!("{row:?}"),
+        })
+    };
+    let before = read(&ui);
+    let older = (100..900).map(|id| message(id, Some(1), "Copy")).collect();
+    log.update(&mut ui.cx, |log, cx| {
+        log.edit(cx, |log| log.load(older));
+    });
+    ui.cx.run_until_parked();
+    assert!(ui.scrolled_up());
+    assert_eq!(read(&ui), before);
+}
+
+/// The list may not say "not connected" about an input that is there twice, and has to show which of
+/// the two is which.
+#[gpui::test]
+fn two_inputs_with_one_name_can_be_told_apart(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::SameName, cx);
+    assert_eq!(ui.notices(), [Notice::DeviceLost]);
+    ui.tap("notice-DeviceLost");
+    let texts = ui.cx.read(|cx| {
+        let state = ui.state.read(cx);
+        super::settings::missing_input(state, super::i18n::t(cx))
+    });
+    let (name, why) = texts.unwrap();
+    assert_eq!(name, "Dante Virtual Soundcard");
+    assert_eq!(why, "Several inputs have this name. Choose one.");
+    ui.tap("device-0");
+    ui.wait(Duration::from_millis(500));
+    ui.tap("device-0");
+    assert_eq!(
+        ui.backend.config().input.device.as_deref(),
+        Some("demo:dvs-1")
+    );
+    assert_eq!(ui.notices(), []);
+    configure(
+        &ui.backend,
+        json!({ "input": { "device": "demo:gone", "device_name": "Rio" } }),
+    );
+    ui.cx.run_until_parked();
+    let texts = ui.cx.read(|cx| {
+        let state = ui.state.read(cx);
+        super::settings::missing_input(state, super::i18n::t(cx))
+    });
+    assert_eq!(texts.unwrap().1, "Not connected");
+}
+
+/// The status can tell about a new session before the event does, or the event is lost.
+#[gpui::test]
+fn a_session_known_from_the_status_leaves_no_old_messages(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    let log = ui.state.read_with(&ui.cx, |state, _| state.log.clone());
+    let stored = log.read_with(&ui.cx, |log, _| log.len());
+    assert!(stored > 1);
+    // As if the window had shown another session until now.
+    ui.state.update(&mut ui.cx, |state, _| {
+        state.session.as_mut().unwrap().id = String::from("20200101-000000").try_into().unwrap();
+    });
+    log.update(&mut ui.cx, |log, cx| {
+        log.edit(cx, |log| log.load(vec![message(50_000, Some(1), "Old")]));
+    });
+    ui.wait(Duration::from_secs(3));
+    log.read_with(&ui.cx, |log, _| {
+        assert!(log.message(50_000).is_none());
+        assert_eq!(log.len(), stored);
+    });
 }

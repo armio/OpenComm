@@ -8,8 +8,8 @@ use opencomm_core::{
     APP_VERSION, DEFAULT_MODEL_ID,
     api::{
         Ack, ApiError, ApiResult, ConfigReply, DeviceList, ErrorCode, ExportReply, InputDevice,
-        ModelInfo, ModelList, OutputDevice, PermissionKind, Request, Response, SessionList,
-        SetInput, TranscriptReply, UNTRUSTED_NOTE, UpdateReply, WaitReply,
+        MAX_SESSION_MESSAGES, ModelInfo, ModelList, OutputDevice, PermissionKind, Request,
+        Response, SessionList, SetInput, TranscriptReply, UNTRUSTED_NOTE, UpdateReply, WaitReply,
     },
     backend::{AppBackend, EventBus, PendingReply},
     config::{ChannelConfig, Config, ConfigEffect, ConfigIssue, Keyword},
@@ -64,10 +64,26 @@ pub enum Scene {
     Problems,
     /// A full input list with long names that start alike, and two problems.
     Crowded,
+    /// It listens, but every channel is switched off.
+    NoChannel,
+    /// Two inputs have the configured name.
+    SameName,
+    /// The system says that another program holds the input.
+    InUse,
+    /// The input is there and does not open.
+    CannotOpen,
+    /// The configured input was taken away while it was listening.
+    NoInput,
+    /// The file had an error when the app started, so only built-in settings are in use.
+    OnlyDefaults,
+    /// The file has more spellings of a keyword than are used.
+    ConfigUnused,
+    /// The alert sound does not play, and nothing else is wrong.
+    NoSound,
 }
 
 impl Scene {
-    pub const ALL: [(&'static str, Self); 12] = [
+    pub const ALL: [(&'static str, Self); 20] = [
         ("live", Self::Live),
         ("first-run", Self::FirstRun),
         ("no-model", Self::NoModel),
@@ -80,6 +96,14 @@ impl Scene {
         ("not-understood", Self::NotUnderstood),
         ("problems", Self::Problems),
         ("crowded", Self::Crowded),
+        ("no-channel", Self::NoChannel),
+        ("same-name", Self::SameName),
+        ("in-use", Self::InUse),
+        ("cannot-open", Self::CannotOpen),
+        ("no-input", Self::NoInput),
+        ("only-defaults", Self::OnlyDefaults),
+        ("config-unused", Self::ConfigUnused),
+        ("no-sound", Self::NoSound),
     ];
 
     /// The scene from the environment.
@@ -106,6 +130,8 @@ impl Scene {
                 | Self::NotUnderstood
                 | Self::Problems
                 | Self::Crowded
+                | Self::ConfigUnused
+                | Self::NoSound
         )
     }
 }
@@ -257,6 +283,7 @@ struct State {
     session: SessionMeta,
     messages: Vec<Message>,
     issues: Vec<ConfigIssue>,
+    unused: Vec<ConfigIssue>,
     permissions: Permissions,
     unread: u32,
     next_id: MessageId,
@@ -316,6 +343,7 @@ impl DemoBackend {
             config,
             messages: Vec::new(),
             issues: Vec::new(),
+            unused: Vec::new(),
             permissions: Permissions {
                 microphone: if scene == Scene::MicDenied {
                     PermissionState::Denied
@@ -350,12 +378,38 @@ impl DemoBackend {
                 },
             ];
         }
+        if scene == Scene::OnlyDefaults {
+            state.issues = vec![ConfigIssue {
+                line: Some(12),
+                ..ConfigIssue::new("input.channels", "expected an equals sign")
+            }];
+        }
+        if scene == Scene::ConfigUnused {
+            state.unused = vec![ConfigIssue {
+                line: Some(31),
+                ..ConfigIssue::new(
+                    "alerts.keywords[2].aliases",
+                    "only the first 8 of 9 are used; not used: \"plei bac\"",
+                )
+            }];
+        }
         match scene {
             Scene::Live => state.downloads.push((SECOND_MODEL.into(), 0.31)),
             Scene::Downloading => state.downloads.push((MODEL.into(), 0.42)),
             _ => {}
         }
-        if scene.has_traffic() || matches!(scene, Scene::DeviceLost | Scene::Overloaded) {
+        if scene.has_traffic()
+            || matches!(
+                scene,
+                Scene::DeviceLost
+                    | Scene::Overloaded
+                    | Scene::NoChannel
+                    | Scene::SameName
+                    | Scene::InUse
+                    | Scene::CannotOpen
+                    | Scene::NoInput
+            )
+        {
             state.history(now);
         }
         match scene {
@@ -482,10 +536,11 @@ fn channel(number: u16) -> Option<ChannelIndex> {
 fn demo_config(scene: Scene) -> Config {
     let mut config = Config::default();
     config.transcription.model = MODEL.into();
-    if scene == Scene::FirstRun {
+    if matches!(scene, Scene::FirstRun | Scene::OnlyDefaults) {
         return config;
     }
-    config.input.device = Some(DEVICE_ID.into());
+    config.input.device = (scene != Scene::NoInput).then(|| DEVICE_ID.into());
+    config.input.device_name = (scene != Scene::NoInput).then(|| DEVICE.into());
     let names = ["Dirección", "Stage Manager", "Monitores", "Luces", "RF"];
     config.channels = (1..)
         .zip(names)
@@ -501,6 +556,9 @@ fn demo_config(scene: Scene) -> Config {
             })
             .collect();
     }
+    for channel in &mut config.channels {
+        channel.enabled = scene != Scene::NoChannel;
+    }
     config.alerts.keywords.push(Keyword::new("playback"));
     config.transcription.vocabulary = ["FOH", "wedge", "in-ear", "setlist", "blackout"]
         .map(String::from)
@@ -510,17 +568,25 @@ fn demo_config(scene: Scene) -> Config {
 
 fn capture_status(config: &Config, scene: Scene) -> CaptureStatus {
     let state = match scene {
-        Scene::FirstRun | Scene::MicDenied | Scene::NoModel | Scene::ModelFailed => {
-            CaptureState::Stopped
+        Scene::FirstRun
+        | Scene::MicDenied
+        | Scene::NoModel
+        | Scene::ModelFailed
+        | Scene::NoInput
+        | Scene::OnlyDefaults => CaptureState::Stopped,
+        Scene::DeviceLost | Scene::SameName | Scene::InUse | Scene::CannotOpen => {
+            CaptureState::Reconnecting
         }
-        Scene::DeviceLost => CaptureState::Reconnecting,
         Scene::Live
         | Scene::Downloading
         | Scene::ConfigError
         | Scene::Overloaded
         | Scene::NotUnderstood
         | Scene::Problems
-        | Scene::Crowded => CaptureState::Running,
+        | Scene::Crowded
+        | Scene::NoChannel
+        | Scene::ConfigUnused
+        | Scene::NoSound => CaptureState::Running,
     };
     let mut status = CaptureStatus {
         device: config.input.device.clone(),
@@ -528,6 +594,27 @@ fn capture_status(config: &Config, scene: Scene) -> CaptureStatus {
         ..Default::default()
     };
     set_capture(&mut status, state);
+    let failure = match scene {
+        Scene::SameName => Some((
+            DeviceFailure::Ambiguous,
+            "several audio devices are named \"Dante Virtual Soundcard\", choose one by its id",
+        )),
+        Scene::InUse => Some((DeviceFailure::InUse, "process 412 has exclusive access")),
+        Scene::CannotOpen => Some((
+            DeviceFailure::CannotOpen,
+            "AudioDeviceStart failed: error 1852797029",
+        )),
+        _ => None,
+    };
+    if let Some((failure, reason)) = failure {
+        status.failure = Some(failure);
+        status.reason = Some(reason.into());
+    }
+    if scene == Scene::NoInput {
+        // As in the app: the capture still names the device before.
+        status.device = Some(DEVICE_ID.into());
+        status.device_name = Some(DEVICE.into());
+    }
     status
 }
 
@@ -644,12 +731,15 @@ fn problems(scene: Scene, now: DateTime<Utc>) -> Vec<Problem> {
             ProblemKind::Log,
         ],
         Scene::Crowded => &[ProblemKind::ModelOnProcessor, ProblemKind::Log],
+        Scene::NoChannel => &[ProblemKind::NoChannels],
+        Scene::NoInput => &[ProblemKind::NoInputDevice],
+        Scene::NoSound => &[ProblemKind::Sound],
         _ => &[],
     };
     kinds.iter().map(|kind| problem(*kind, now)).collect()
 }
 
-fn devices() -> DeviceList {
+fn devices(scene: Scene) -> DeviceList {
     let input = |id: &str, name: &str, channels, is_default| InputDevice {
         id: id.into(),
         name: name.into(),
@@ -665,8 +755,17 @@ fn devices() -> DeviceList {
     };
     DeviceList {
         inputs: vec![
-            input(DEVICE_ID, DEVICE, DEVICE_CHANNELS, false),
-            input("demo:x32", "X-USB", 32, false),
+            if scene == Scene::SameName {
+                input("demo:dvs-1", DEVICE, DEVICE_CHANNELS, false)
+            } else {
+                input(DEVICE_ID, DEVICE, DEVICE_CHANNELS, false)
+            },
+            if scene == Scene::SameName {
+                // The saved id belongs to none of them.
+                input("demo:dvs-2", DEVICE, 32, false)
+            } else {
+                input("demo:x32", "X-USB", 32, false)
+            },
             input("demo:mic", "MacBook Pro Microphone", 1, true),
         ],
         outputs: vec![
@@ -710,6 +809,10 @@ impl State {
         if let Some(message) = self.messages.get_mut(8) {
             message.flagged = true;
         }
+    }
+
+    fn only_defaults(&self) -> bool {
+        self.scene == Scene::OnlyDefaults && !self.issues.is_empty()
     }
 
     fn has_problem(&self, kind: ProblemKind) -> bool {
@@ -842,6 +945,8 @@ impl State {
             alerts_muted: self.config.alerts.muted,
             config_revision: self.config.revision(),
             config_issues: self.issues.clone(),
+            config_only_defaults: self.only_defaults(),
+            config_unused: self.unused.clone(),
             mcp_http: self.mcp(),
             permissions: self.permissions,
             problems: self.problems.clone(),
@@ -1120,7 +1225,7 @@ impl Shared {
         let ack = |text: &str| Ok(Response::Ack(Ack::new(text)));
         match request {
             Request::GetStatus => Ok(Response::Status(Box::new(state.status()))),
-            Request::ListAudioDevices => Ok(Response::Devices(devices())),
+            Request::ListAudioDevices => Ok(Response::Devices(devices(state.scene))),
             Request::GetConfig => {
                 self.write_token()
                     .map_err(|error| ApiError::new(ErrorCode::Io, error.to_string()))?;
@@ -1131,6 +1236,8 @@ impl Shared {
                     mcp_token_file: self.directory.join("mcp-token"),
                     warnings: Vec::new(),
                     issues: state.issues.clone(),
+                    unused: state.unused.clone(),
+                    only_defaults: state.only_defaults(),
                 }))
             }
             Request::UpdateConfig(update) => {
@@ -1211,8 +1318,21 @@ impl Shared {
                 ack("capture stopped")
             }
             Request::GetTranscript(query) => {
-                let since = query.since_id.unwrap_or_default();
                 let limit = query.limit.unwrap_or(100) as usize;
+                // Without a start these are the newest ones.
+                let Some(since) = query.since_id else {
+                    let skip = state.messages.len().saturating_sub(limit);
+                    let messages: Vec<_> = state.messages.iter().skip(skip).cloned().collect();
+                    return Ok(Response::Transcript(TranscriptReply {
+                        session_id: state.session.id.clone(),
+                        next_since_id: messages.last().map_or(0, |m| m.id),
+                        messages,
+                        has_more: false,
+                        ids_restarted: false,
+                        warnings: Vec::new(),
+                        note: UNTRUSTED_NOTE.into(),
+                    }));
+                };
                 let mut messages: Vec<_> = state
                     .messages
                     .iter()
@@ -1228,6 +1348,21 @@ impl Shared {
                     messages,
                     has_more,
                     ids_restarted: false,
+                    warnings: Vec::new(),
+                    note: UNTRUSTED_NOTE.into(),
+                }))
+            }
+            Request::GetSessionMessages(query) => {
+                let limit = query.limit.unwrap_or(MAX_SESSION_MESSAGES) as usize;
+                let skip = state.messages.len().saturating_sub(limit);
+                let messages: Vec<_> = state.messages.iter().skip(skip).cloned().collect();
+                Ok(Response::Transcript(TranscriptReply {
+                    session_id: state.session.id.clone(),
+                    next_since_id: messages.last().map_or(0, |m| m.id),
+                    messages,
+                    has_more: false,
+                    ids_restarted: false,
+                    warnings: Vec::new(),
                     note: UNTRUSTED_NOTE.into(),
                 }))
             }
@@ -1338,6 +1473,7 @@ impl Shared {
                 next_since_id: state.next_id - 1,
                 timed_out: true,
                 ids_restarted: false,
+                warnings: Vec::new(),
                 note: UNTRUSTED_NOTE.into(),
             })),
             Request::LaunchApp => {
@@ -1387,14 +1523,16 @@ impl Shared {
                 }
             }
             if !effects.is_empty() {
-                let list = devices();
+                let list = devices(state.scene);
                 let device = config.input.device.as_deref();
                 let known = device.and_then(|id| list.find_input(id).ok());
-                state.capture.device = device.map(Into::into);
-                state.capture.device_name = known.map(|d| d.name.clone());
-                self.bus
-                    .publish(AppEvent::CaptureChanged(state.capture.clone()));
+                // The capture goes on naming a device that was taken away, as in the app.
+                if let Some(id) = device {
+                    state.capture.device = Some(id.into());
+                    state.capture.device_name = known.map(|d| d.name.clone());
+                }
             }
+            self.check_input(state, !effects.is_empty());
             self.bus.publish(AppEvent::ConfigChanged {
                 revision: config.revision(),
                 config: config.clone(),
@@ -1412,6 +1550,48 @@ impl Shared {
             config: config.to_value(),
             backup: None,
         }))
+    }
+
+    /// What the controller does when the input or its channels change while the user wants to hear.
+    fn check_input(&self, state: &mut State, other_device: bool) {
+        let wanted =
+            state.capture.state.is_active() || state.has_problem(ProblemKind::NoInputDevice);
+        let no_device = wanted && state.config.input.device.is_none();
+        let no_channel = wanted && state.config.enabled_channels().next().is_none();
+        if other_device {
+            if no_device {
+                set_capture(&mut state.capture, CaptureState::Stopped);
+            } else if wanted && !state.lost {
+                set_capture(&mut state.capture, CaptureState::Running);
+            }
+            self.bus
+                .publish(AppEvent::CaptureChanged(state.capture.clone()));
+        }
+        let had_channel = !state.has_problem(ProblemKind::NoChannels);
+        let mut changed = false;
+        for (kind, now) in [
+            (ProblemKind::NoInputDevice, no_device),
+            (ProblemKind::NoChannels, no_channel),
+        ] {
+            if state.has_problem(kind) != now {
+                changed = true;
+                state.problems.retain(|p| p.kind != kind);
+                if now {
+                    state.problems.push(problem(kind, Utc::now()));
+                }
+            }
+        }
+        if changed {
+            self.bus
+                .publish(AppEvent::ProblemsChanged(state.problems.clone()));
+        }
+        if no_channel && had_channel && !no_device {
+            let text = "no channel is on";
+            self.mark(state, SystemMarker::NoChannelOn, text, 0);
+        } else if wanted && !no_channel && !had_channel {
+            let text = "a channel is on again";
+            self.mark(state, SystemMarker::ChannelOn, text, 9_000);
+        }
     }
 
     /// Something to copy for the button in the settings. It opens nothing.

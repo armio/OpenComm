@@ -7,6 +7,7 @@
 use super::{
     i18n::{self, fill, t},
     log::ChatLog,
+    strip::Strip,
     theme::{self, Look},
 };
 use chrono::{DateTime, Utc};
@@ -18,8 +19,8 @@ use opencomm_core::{
         ApiError, ApiResult, ChannelPatch, ConfigReply, DeviceList, ErrorCode, ExportFormat,
         ExportReply, ExportSession, FlagMessage, Folder, ModelInfo, ModelList, ModelRef,
         NewSession, OpenFolder, PermissionKind, Request, RequestPermission, Response,
-        SetAlertsMuted, SetInput, TestAlert, TranscriptQuery, TranscriptReply, UpdateConfig,
-        UpdateReply,
+        SessionMessages, SetAlertsMuted, SetInput, TestAlert, TranscriptQuery, TranscriptReply,
+        UpdateConfig, UpdateReply,
     },
     backend::{AppBackend, PendingReply},
     config::{ChannelConfig, Config, ConfigIssue},
@@ -27,8 +28,8 @@ use opencomm_core::{
     model::{ChannelIndex, MessageId, SessionMeta},
     paths::AppPaths,
     status::{
-        BEHIND_AFTER_MS, CaptureState, CaptureStatus, McpHttpStatus, ModelState, ModelStatus,
-        PermissionState, Permissions, Problem, ProblemKind, QueueStatus, Status,
+        BEHIND_AFTER_MS, CaptureState, CaptureStatus, McpHttpState, McpHttpStatus, ModelState,
+        ModelStatus, PermissionState, Permissions, Problem, ProblemKind, QueueStatus, Status,
     },
     traits::Platform,
 };
@@ -43,9 +44,12 @@ pub const CONFIRM_REST: Duration = Duration::from_millis(300);
 pub const MAX_BANDS: usize = 2;
 const POLL: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 256;
-/// Speech can begin a little before the session that it is saved in.
-const BEFORE_SESSION_MS: i64 = 5 * 60 * 1000;
-/// Stored messages are read in pages of the largest size the API allows.
+/// While another request reads the session file, the history waits this long and asks again.
+const HISTORY_RETRY: Duration = Duration::from_secs(1);
+const HISTORY_TRIES: u32 = 60;
+/// For a message that asks for something. "Copied" needs less.
+const LONG_TOAST_S: u64 = 10;
+/// The first look at the log: the newest messages, which the backend has in memory.
 const PAGE: u32 = opencomm_core::api::MAX_TRANSCRIPT_LIMIT;
 
 /// Actions that need two deliberate taps.
@@ -115,9 +119,17 @@ pub enum Notice {
     MicrophoneDenied,
     MicrophoneRestricted,
     ConfigInvalid,
+    /// Something in the file is above a limit and is not used. The rest of the file is active.
+    ConfigUnused,
+    /// Nothing is chosen yet, and nothing listens.
     ChooseInput,
+    /// The user wants to hear something, but no input is set.
+    NoInput,
     DeviceLost,
+    /// There is no channel yet, and nothing listens.
     ChooseChannels,
+    /// The user wants to hear something, but no channel is on.
+    NoChannelOn,
     ModelMissing,
     ModelDownloading,
     ModelLoading,
@@ -133,7 +145,9 @@ impl Notice {
             Self::MicrophoneDenied | Self::MicrophoneRestricted => 0,
             Self::Problem(ProblemKind::AudioDriver) => 1,
             Self::DeviceLost | Self::Problem(ProblemKind::InputDevice) => 2,
-            Self::Problem(
+            Self::NoInput
+            | Self::NoChannelOn
+            | Self::Problem(
                 ProblemKind::Capture | ProblemKind::NoInputDevice | ProblemKind::NoChannels,
             ) => 3,
             Self::Problem(ProblemKind::Log) => 4,
@@ -150,6 +164,70 @@ impl Notice {
             Self::Problem(ProblemKind::Clips | ProblemKind::TextFiles) => 11,
             Self::Problem(ProblemKind::Sound) => 12,
             Self::Problem(ProblemKind::Download) => 13,
+            Self::ConfigUnused => 14,
+        }
+    }
+
+    /// Whether it takes the place of the capture state in the floating window. The user may see
+    /// nothing but that window, so the state stays readable: only a notice that means "speech is not
+    /// heard, or text is lost, right now" replaces it. Every other one adds a small warning mark.
+    /// While capture is stopped the window says so, whatever else is wrong. See
+    /// [`AppState::replaces_state`].
+    ///
+    /// | Notice                                | In the floating window                          |
+    /// |---------------------------------------|-------------------------------------------------|
+    /// | microphone denied or restricted       | replaces the state                              |
+    /// | no input set, while wanted            | replaces the state                              |
+    /// | input lost, silent or does not open   | replaces the state                              |
+    /// | capture does not start                | replaces the state                              |
+    /// | audio driver stuck                    | replaces the state                              |
+    /// | no channel on, while wanted           | replaces the state                              |
+    /// | model missing, downloading or failed  | replaces the state while no model is in memory  |
+    /// | transcription behind                  | replaces the state while speech is dropped;     |
+    /// |                                       | otherwise it is the state "Text is late"        |
+    /// | log not saved                         | replaces the state                              |
+    /// | model loading                         | mark: speech is kept until it is ready          |
+    /// | choose the input, choose the channels | mark: nothing listens yet                       |
+    /// | config file with an error             | mark                                            |
+    /// | config file with unused parts         | mark                                            |
+    /// | slow model (on the processor)         | mark                                            |
+    /// | command line and agents cannot connect| mark                                            |
+    /// | audio clips, text files not written   | mark                                            |
+    /// | alert sound does not play             | mark                                            |
+    /// | download failed                       | mark                                            |
+    pub fn weight(self) -> Weight {
+        match self {
+            Self::MicrophoneDenied
+            | Self::MicrophoneRestricted
+            | Self::NoInput
+            | Self::DeviceLost
+            | Self::NoChannelOn
+            | Self::Problem(
+                ProblemKind::AudioDriver
+                | ProblemKind::InputDevice
+                | ProblemKind::Capture
+                | ProblemKind::NoInputDevice
+                | ProblemKind::NoChannels
+                | ProblemKind::Log,
+            ) => Weight::Replaces,
+            Self::ModelMissing
+            | Self::ModelDownloading
+            | Self::ModelFailed
+            | Self::Problem(ProblemKind::Model) => Weight::WithoutModel,
+            Self::Problem(ProblemKind::TranscriptionBehind) => Weight::WhileDropping,
+            Self::ModelLoading
+            | Self::ChooseInput
+            | Self::ChooseChannels
+            | Self::ConfigInvalid
+            | Self::ConfigUnused
+            | Self::Problem(
+                ProblemKind::ModelOnProcessor
+                | ProblemKind::Socket
+                | ProblemKind::Clips
+                | ProblemKind::TextFiles
+                | ProblemKind::Sound
+                | ProblemKind::Download,
+            ) => Weight::Mark,
         }
     }
 
@@ -157,16 +235,29 @@ impl Notice {
     pub fn can_hide(self) -> bool {
         matches!(
             self,
-            Self::Problem(
-                ProblemKind::ModelOnProcessor
-                    | ProblemKind::Socket
-                    | ProblemKind::Clips
-                    | ProblemKind::TextFiles
-                    | ProblemKind::Sound
-                    | ProblemKind::Download
-            )
+            Self::ConfigUnused
+                | Self::Problem(
+                    ProblemKind::ModelOnProcessor
+                        | ProblemKind::Socket
+                        | ProblemKind::Clips
+                        | ProblemKind::TextFiles
+                        | ProblemKind::Sound
+                        | ProblemKind::Download
+                )
         )
     }
+}
+
+/// What a notice does to the capture state in the floating window: see [`Notice::weight`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weight {
+    Replaces,
+    /// Replaces it while no model is in memory. An older one goes on until the new one is ready.
+    WithoutModel,
+    /// Replaces it while speech is lost because the transcription is behind.
+    WhileDropping,
+    /// The state stays, with a warning mark.
+    Mark,
 }
 
 pub struct AppState {
@@ -186,6 +277,12 @@ pub struct AppState {
     pub session: Option<SessionMeta>,
     pub unread: u32,
     pub issues: Vec<ConfigIssue>,
+    /// What the file has above a limit, so that it is not used.
+    pub unused: Vec<ConfigIssue>,
+    /// The file had an error when the app started, so nothing of it was ever read: the settings in
+    /// use are the built-in ones and must not be offered as something to restore.
+    pub only_defaults: bool,
+    hidden_unused: Vec<ConfigIssue>,
     pub problems: Vec<Problem>,
     /// Problems that the user has taken off the screen, until they begin again.
     hidden: Vec<(ProblemKind, DateTime<Utc>)>,
@@ -196,6 +293,14 @@ pub struct AppState {
     pub mcp: McpHttpStatus,
     pub permissions: Permissions,
     pub latency_ms: Option<u32>,
+    /// `queue.dropped` when the transcription last kept up.
+    dropped_before: u64,
+    /// Inputs that were taken out of the configuration. The capture status still names them.
+    removed_inputs: Vec<String>,
+    /// Agents use this port from now on, and nobody has told the user yet.
+    new_port: Option<u16>,
+    /// Counts the times that the log was read again. An answer to an older request is ignored.
+    history: u64,
     pub sheet: Option<Sheet>,
     /// Typed for the next session, which only its button starts.
     pub session_title: String,
@@ -255,6 +360,9 @@ impl AppState {
             session: None,
             unread: 0,
             issues: Vec::new(),
+            unused: Vec::new(),
+            only_defaults: false,
+            hidden_unused: Vec::new(),
             problems: Vec::new(),
             hidden: Vec::new(),
             all_notices: false,
@@ -262,6 +370,10 @@ impl AppState {
             mcp: McpHttpStatus::default(),
             permissions: Permissions::default(),
             latency_ms: None,
+            dropped_before: 0,
+            removed_inputs: Vec::new(),
+            new_port: None,
+            history: 0,
             sheet: None,
             session_title: String::new(),
             toasts: Vec::new(),
@@ -407,6 +519,8 @@ impl AppState {
             || self.session.as_ref() != Some(&status.session)
             || self.unread != status.unread
             || self.issues != status.config_issues
+            || self.unused != status.config_unused
+            || self.only_defaults != status.config_only_defaults
             || self.problems != status.problems
             || self.mcp != status.mcp_http
             || self.permissions != status.permissions;
@@ -421,26 +535,28 @@ impl AppState {
         self.session = Some(status.session);
         self.unread = status.unread;
         self.issues = status.config_issues;
+        self.unused = status.config_unused;
+        self.only_defaults = status.config_only_defaults;
         self.problems = status.problems;
         self.mcp = status.mcp_http;
         self.permissions = status.permissions;
-        self.forget_solved();
+        self.settle(cx);
         if other_session {
-            // From its start and by time: ids can jump, so an id minus a count means nothing.
-            let start = self.session.as_ref().map(|s| s.started_at);
-            let start = start.map(|start| start.timestamp_millis() - BEFORE_SESSION_MS);
-            self.load_history(0, start, cx);
+            // The event about it can still come, or was lost.
+            self.log.update(cx, |log, cx| log.edit(cx, ChatLog::clear));
+            self.load_history(cx);
         }
         if changed {
             cx.notify();
         }
     }
 
-    /// Reads stored messages of the current session, page by page.
-    fn load_history(&mut self, since: MessageId, since_ms: Option<i64>, cx: &mut Context<Self>) {
+    /// Shows the newest messages of the session from memory at once, then reads the rest of it one time.
+    fn load_history(&mut self, cx: &mut Context<Self>) {
+        self.history += 1;
+        let turn = self.history;
+        self.log.update(cx, |log, _| log.expect_history());
         let query = TranscriptQuery {
-            since_id: Some(since),
-            since_ms,
             limit: Some(PAGE),
             ..Default::default()
         };
@@ -448,19 +564,64 @@ impl AppState {
             Request::GetTranscript(query),
             cx,
             move |this, result: Result<TranscriptReply, _>, cx| {
-                let reply = match result {
-                    Ok(reply) => reply,
-                    Err(error) => return this.show_error(&error, cx),
-                };
-                let mut messages = reply.messages;
-                messages.retain(|m| m.session_id == reply.session_id);
-                this.log
-                    .update(cx, |log, cx| log.edit(cx, |log| log.load(messages)));
-                if reply.has_more && reply.next_since_id > since {
-                    this.load_history(reply.next_since_id, since_ms, cx);
+                if this.history != turn {
+                    return;
                 }
+                match result {
+                    Ok(reply) => this.show_history(reply, cx),
+                    // The next request gives the same messages and more.
+                    Err(error) => tracing::warn!(%error, "newest messages not available"),
+                }
+                this.load_session(turn, HISTORY_TRIES, cx);
             },
         );
+    }
+
+    fn load_session(&mut self, turn: u64, tries: u32, cx: &mut Context<Self>) {
+        self.request(
+            Request::GetSessionMessages(SessionMessages::default()),
+            cx,
+            move |this, result: Result<TranscriptReply, _>, cx| {
+                if this.history != turn {
+                    return;
+                }
+                let error = match result {
+                    Ok(reply) => {
+                        this.show_history(reply, cx);
+                        return this.log.update(cx, |log, _| log.history_is_complete());
+                    }
+                    Err(error) => error,
+                };
+                // Somebody exports or searches a long session.
+                if error.code != ErrorCode::Busy || tries == 0 {
+                    this.log.update(cx, |log, _| log.history_is_complete());
+                    return this.show_error(&error, cx);
+                }
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(HISTORY_RETRY).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.history == turn {
+                            this.load_session(turn, tries - 1, cx);
+                        }
+                    });
+                })
+                .detach();
+            },
+        );
+    }
+
+    fn show_history(&mut self, reply: TranscriptReply, cx: &mut Context<Self>) {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.id != reply.session_id)
+        {
+            return;
+        }
+        let mut messages = reply.messages;
+        messages.retain(|m| m.session_id == reply.session_id);
+        self.log
+            .update(cx, |log, cx| log.edit(cx, |log| log.load(messages)));
     }
 
     // ---- events ----
@@ -475,8 +636,68 @@ impl AppState {
         for event in batch {
             self.apply_one(event, cx);
         }
-        self.forget_solved();
+        self.settle(cx);
         cx.notify();
+    }
+
+    /// After every change that comes from the backend.
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        if !self.is_behind() {
+            self.dropped_before = self.queue.dropped;
+        }
+        self.tell_new_port(cx);
+        self.forget_solved();
+    }
+
+    /// Agents that connect over HTTP have the old address. Told when the new one works.
+    fn tell_new_port(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = self.new_port else {
+            return;
+        };
+        let listening = self.mcp.state == McpHttpState::Listening
+            && self.mcp.url.as_deref().and_then(port_of) == Some(port);
+        if listening {
+            self.new_port = None;
+            let s = t(cx);
+            let title = fill(s.port_changed, &[&port.to_string()]);
+            // Something to do for the user, so it stays longer than "Copied".
+            self.show_toast(
+                false,
+                title,
+                Some(s.port_changed_help.into()),
+                LONG_TOAST_S,
+                cx,
+            );
+        }
+    }
+
+    /// Takes over a configuration and remembers what the user must know about the difference.
+    fn set_config(&mut self, config: Arc<Config>, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.config, config);
+        match (&old.input.device, &self.config.input.device) {
+            (Some(id), None) => {
+                self.removed_inputs = vec![id.clone()];
+                // Its id can be a new one, after it was found again by its name.
+                let open = self.capture.device.iter();
+                let open = open.filter(|id| self.devices.inputs.iter().any(|d| d.id == **id));
+                self.removed_inputs.extend(open.cloned());
+            }
+            (_, Some(_)) => self.removed_inputs.clear(),
+            (None, None) => {}
+        }
+        if !self.config.mcp.enabled {
+            self.new_port = None;
+        } else if old.mcp.enabled && old.mcp.port != self.config.mcp.port {
+            self.new_port = Some(self.config.mcp.port);
+        }
+        let look = Look::from_config(&self.config);
+        if look != Look::get(cx) {
+            theme::install(look, cx);
+            cx.refresh_windows();
+        }
+        // The list knows which model is the active one.
+        self.refresh_models(cx);
+        cx.emit(UiEvent::ConfigChanged);
     }
 
     /// The list of all problems closes when one is solved and few are left, and does not open again
@@ -528,20 +749,19 @@ impl AppState {
                     model.progress = progress;
                 }
             }
-            AppEvent::ConfigChanged { config, .. } => {
-                let look = Look::from_config(&config);
-                self.config = config;
-                if look != Look::get(cx) {
-                    theme::install(look, cx);
-                    cx.refresh_windows();
-                }
-                // The list knows which model is the active one.
-                self.refresh_models(cx);
-                cx.emit(UiEvent::ConfigChanged);
-            }
+            AppEvent::ConfigChanged { config, .. } => self.set_config(config, cx),
             AppEvent::ConfigInvalid(issues) => self.issues = issues,
+            AppEvent::ConfigFileState {
+                unused,
+                only_defaults,
+            } => {
+                self.unused = unused;
+                self.only_defaults = only_defaults;
+            }
             AppEvent::SessionChanged(session) => {
                 if self.session.as_ref().is_some_and(|s| s.id != session.id) {
+                    // An answer about the session before is no longer wanted.
+                    self.history += 1;
                     self.log.update(cx, |log, cx| log.edit(cx, ChatLog::clear));
                 }
                 self.session = Some(session);
@@ -555,16 +775,12 @@ impl AppState {
             AppEvent::Error(error) => self.show_error(&error, cx),
             AppEvent::Lagged { missed } => {
                 tracing::warn!(missed, "the interface was too slow and reads the state again");
-                let last = self.log.update(cx, |log, cx| {
-                    log.edit(cx, ChatLog::drop_pending);
-                    log.last_id()
-                });
-                self.config = self.backend.config();
-                theme::install(Look::from_config(&self.config), cx);
-                self.load_history(last, None, cx);
+                self.log
+                    .update(cx, |log, cx| log.edit(cx, ChatLog::drop_pending));
+                let config = self.backend.config();
+                self.set_config(config, cx);
+                self.load_history(cx);
                 self.refresh_status(cx);
-                self.refresh_models(cx);
-                cx.emit(UiEvent::ConfigChanged);
             }
         }
     }
@@ -664,7 +880,8 @@ impl AppState {
 
     /// Writes the settings in use to `config.toml`. The backend keeps the broken file as a copy.
     pub fn restore_config(&mut self, cx: &mut Context<Self>) {
-        if !self.confirm(Confirm::RestoreConfig, cx) {
+        // It would replace the work of the user with a file of built-in defaults.
+        if self.only_defaults || !self.confirm(Confirm::RestoreConfig, cx) {
             return;
         }
         self.request(
@@ -711,6 +928,14 @@ impl AppState {
         self.sheet.is_some() || (self.all_notices && !self.notices().is_empty())
     }
 
+    /// A problem has a band in a low window, or there are more channels than fit in one row. Then
+    /// everything beside the log takes less room.
+    pub fn needs_room(&self, window: gpui::Size<gpui::Pixels>, cx: &gpui::App) -> bool {
+        theme::is_low(window.height, cx)
+            && (Strip::rows(self.config.channels.len(), window.width) > 1
+                || !self.notices().is_empty())
+    }
+
     pub fn show_all_notices(&mut self, all: bool, cx: &mut Context<Self>) {
         self.all_notices = all;
         cx.notify();
@@ -718,6 +943,12 @@ impl AppState {
 
     pub fn problem(&self, kind: ProblemKind) -> Option<&Problem> {
         self.problems.iter().find(|p| p.kind == kind)
+    }
+
+    /// Takes the notice about unused parts of the file off the screen, until they are other ones.
+    pub fn hide_unused(&mut self, cx: &mut Context<Self>) {
+        self.hidden_unused.clone_from(&self.unused);
+        cx.notify();
     }
 
     /// Takes a problem off the screen until it goes away and comes back.
@@ -733,6 +964,30 @@ impl AppState {
     pub fn is_behind(&self) -> bool {
         self.problem(ProblemKind::TranscriptionBehind).is_some()
             || self.queue.oldest_wait_ms > BEHIND_AFTER_MS
+    }
+
+    /// Speech is being lost because the transcription is behind.
+    pub fn is_dropping(&self) -> bool {
+        self.is_behind() && self.queue.dropped > self.dropped_before
+    }
+
+    /// The user wants to hear something, also when nothing can start.
+    fn wants_capture(&self) -> bool {
+        self.capture.state.is_active()
+            || self.problem(ProblemKind::Capture).is_some()
+            || self.problem(ProblemKind::NoInputDevice).is_some()
+    }
+
+    /// Whether a notice takes the place of the capture state in the floating window. The rule and the
+    /// table are at [`Notice::weight`].
+    pub fn replaces_state(&self, notice: Notice) -> bool {
+        self.wants_capture()
+            && match notice.weight() {
+                Weight::Replaces => true,
+                Weight::WithoutModel => self.model.as_ref().is_none_or(|m| m.loaded_id.is_none()),
+                Weight::WhileDropping => self.is_dropping(),
+                Weight::Mark => false,
+            }
     }
 
     /// Chooses the input. A device that disappeared meanwhile needs another tap, because it would stop
@@ -936,6 +1191,18 @@ impl AppState {
         detail: Option<SharedString>,
         cx: &mut Context<Self>,
     ) {
+        let seconds = if error { LONG_TOAST_S } else { 4 };
+        self.show_toast(error, title, detail, seconds, cx);
+    }
+
+    fn show_toast(
+        &mut self,
+        error: bool,
+        title: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        seconds: u64,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.next_toast;
         self.next_toast += 1;
         let toast = Toast {
@@ -951,7 +1218,6 @@ impl AppState {
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
         }
-        let seconds = if error { 10 } else { 4 };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_secs(seconds))
@@ -971,7 +1237,18 @@ impl AppState {
 
     /// False until the user has chosen a device. An audio file from the command line also counts.
     pub fn has_input(&self) -> bool {
-        self.config.input.device.is_some() || self.capture.device.is_some()
+        if self.config.input.device.is_some() {
+            return true;
+        }
+        // The capture goes on naming a device that was taken out of the configuration.
+        let gone = |id: &String| self.removed_inputs.contains(id);
+        self.problem(ProblemKind::NoInputDevice).is_none()
+            && self.capture.device.as_ref().is_some_and(|id| !gone(id))
+    }
+
+    /// Capture is on, but no channel is: nothing can become text.
+    pub fn is_deaf(&self) -> bool {
+        self.capture.state.is_active() && self.config.enabled_channels().next().is_none()
     }
 
     /// The configured model in the list of models.
@@ -994,15 +1271,29 @@ impl AppState {
         if !self.issues.is_empty() {
             notices.push(Notice::ConfigInvalid);
         }
+        if !self.unused.is_empty() && self.unused != self.hidden_unused {
+            notices.push(Notice::ConfigUnused);
+        }
         let stuck = self.problem(ProblemKind::AudioDriver).is_some();
         let lost = self.capture.state == CaptureState::Reconnecting
             || self.problem(ProblemKind::InputDevice).is_some();
         if !self.has_input() {
-            notices.push(Notice::ChooseInput);
-        } else if lost && !stuck {
-            notices.push(Notice::DeviceLost);
-        } else if self.config.enabled_channels().next().is_none() {
-            notices.push(Notice::ChooseChannels);
+            let wanted = self.capture.state.is_active()
+                || self.problem(ProblemKind::NoInputDevice).is_some();
+            notices.push(if wanted {
+                Notice::NoInput
+            } else {
+                Notice::ChooseInput
+            });
+        } else {
+            if lost && !stuck {
+                notices.push(Notice::DeviceLost);
+            }
+            if self.is_deaf() {
+                notices.push(Notice::NoChannelOn);
+            } else if !lost && !stuck && self.config.enabled_channels().next().is_none() {
+                notices.push(Notice::ChooseChannels);
+            }
         }
         let model = match self.model.as_ref().map(|m| m.state) {
             Some(ModelState::NotDownloaded) => Some(Notice::ModelMissing),
@@ -1031,6 +1322,13 @@ impl AppState {
         notices.sort_by_key(|notice| notice.urgency());
         notices
     }
+}
+
+/// The port in the address of the MCP server, for example `http://127.0.0.1:4100/mcp`.
+fn port_of(url: &str) -> Option<u16> {
+    let (_, rest) = url.split_once("://")?;
+    let host = rest.split('/').next()?;
+    host.rsplit_once(':')?.1.parse().ok()
 }
 
 /// Waits a little longer than the controller waits for the audio system, so that its own explanation

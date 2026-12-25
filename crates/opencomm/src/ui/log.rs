@@ -74,6 +74,8 @@ pub struct ChatLog {
     shown: Vec<Arc<Message>>,
     /// Messages that arrived while the filter hid them.
     hidden: usize,
+    /// Updates that came while the history is read. What is read can be older than they are.
+    updates: Option<Vec<Arc<Message>>>,
 }
 
 impl EventEmitter<Change> for ChatLog {}
@@ -81,6 +83,39 @@ impl EventEmitter<Change> for ChatLog {}
 fn passes(filter: Option<ChannelIndex>, message: &Message) -> bool {
     // Markers about the whole device matter to every channel.
     filter.is_none() || message.channel.is_none() || message.channel == filter
+}
+
+/// The changes that turn one list of messages into another. Both are in the order of the ids. The
+/// last rows come first, so each change leaves the positions of those that follow as they were.
+fn differences(before: &[Arc<Message>], after: &[Arc<Message>]) -> Vec<Change> {
+    let mut changes = Vec::new();
+    let (mut old, mut new) = (before.len(), after.len());
+    while old > 0 || new > 0 {
+        let (last_old, last_new) = (old, new);
+        while let Some((a, b)) = before[..old].last().zip(after[..new].last())
+            && a.id == b.id
+        {
+            (old, new) = (old - 1, new - 1);
+            if a != b {
+                changes.push(Change::Touch(old));
+            }
+        }
+        if (old, new) != (last_old, last_new) {
+            continue;
+        }
+        // Until both have the same message again, or one of them ends.
+        loop {
+            match (before[..old].last(), after[..new].last()) {
+                (Some(a), Some(b)) if a.id == b.id => break,
+                (Some(a), Some(b)) if a.id > b.id => old -= 1,
+                (Some(_), None) => old -= 1,
+                (_, Some(_)) => new -= 1,
+                (None, None) => break,
+            }
+        }
+        changes.push(Change::Splice(old..last_old, last_new - new));
+    }
+    changes
 }
 
 impl ChatLog {
@@ -103,6 +138,7 @@ impl ChatLog {
         self.hidden
     }
 
+    #[cfg(test)]
     pub fn last_id(&self) -> MessageId {
         self.messages.last().map_or(0, |m| m.id)
     }
@@ -173,6 +209,7 @@ impl ChatLog {
         self.messages.clear();
         self.shown.clear();
         self.hidden = 0;
+        self.updates = None;
         vec![Change::Reset]
     }
 
@@ -191,19 +228,45 @@ impl ChatLog {
         vec![Change::Reset]
     }
 
-    /// Adds messages from the stored transcript. They are not new, so nothing announces them.
-    pub fn load(&mut self, messages: Vec<Message>) -> Vec<Change> {
-        let few = messages.len() <= 64;
-        let mut changes = Vec::new();
-        for message in messages {
-            self.insert(Arc::new(message), &mut changes);
+    /// Stored messages will come. An update that arrives before them is newer than they are.
+    pub fn expect_history(&mut self) {
+        self.updates = Some(Vec::new());
+    }
+
+    pub fn history_is_complete(&mut self) {
+        self.updates = None;
+    }
+
+    /// Merges messages from the stored transcript in one step. They are not new, so nothing announces
+    /// them, and whoever reads older messages stays where they are.
+    pub fn load(&mut self, mut messages: Vec<Message>) -> Vec<Change> {
+        messages.sort_by_key(|m| m.id);
+        let mut stored = messages.into_iter().map(Arc::new).peekable();
+        let mut merged = Vec::with_capacity(self.messages.len() + stored.len());
+        for known in std::mem::take(&mut self.messages) {
+            while let Some(older) = stored.next_if(|m| m.id < known.id) {
+                merged.push(older);
+            }
+            // The stored one can have changed while events were lost.
+            merged.push(match stored.next_if(|m| m.id == known.id) {
+                Some(same) if same != known => same,
+                _ => known,
+            });
         }
-        // A reset would scroll away from what the user reads.
-        if few || changes.is_empty() {
-            changes
-        } else {
-            vec![Change::Reset]
+        merged.extend(stored);
+        merged.dedup_by_key(|m| m.id);
+        for update in self.updates.iter().flatten() {
+            if let Ok(ix) = merged.binary_search_by_key(&update.id, |m| m.id)
+                && let Some(message) = merged.get_mut(ix)
+            {
+                message.clone_from(update);
+            }
         }
+        merged.drain(..merged.len().saturating_sub(MAX_MESSAGES));
+        self.messages = merged;
+        let shown = self.messages.iter().filter(|m| passes(self.filter, m));
+        let before = std::mem::replace(&mut self.shown, shown.cloned().collect());
+        differences(&before, &self.shown)
     }
 
     /// Forgets all utterances in progress, after events were lost.
@@ -255,8 +318,13 @@ impl ChatLog {
                     });
                 }
             }
-            AppEvent::MessageUpdated(message) if self.message(message.id).is_some() => {
-                self.insert(message.clone(), &mut changes);
+            AppEvent::MessageUpdated(message) => {
+                if let Some(updates) = &mut self.updates {
+                    updates.push(message.clone());
+                }
+                if self.message(message.id).is_some() {
+                    self.insert(message.clone(), &mut changes);
+                }
             }
             _ => {}
         }
@@ -495,6 +563,42 @@ pub mod tests {
             assert_eq!(count, log.len());
         }
         assert_eq!(count, 66);
+    }
+
+    #[test]
+    fn the_history_joins_what_is_on_screen_without_a_jump() {
+        let texts = |ids: Range<u64>| ids.map(|id| message(id, Some(1), "x")).collect::<Vec<_>>();
+        let mut log = ChatLog::default();
+        let mut count = 0;
+        // The newest at once, then a live message, then all of them.
+        log.expect_history();
+        follow(&mut count, &log.load(texts(501..1001)));
+        follow(&mut count, &log.apply(&said(1001, 1, None)));
+        let mut flagged = message(3, Some(1), "x");
+        flagged.flagged = true;
+        // Its row does not exist yet, and the file was read before the flag.
+        assert_eq!(log.apply(&AppEvent::MessageUpdated(Arc::new(flagged))), []);
+        let changes = log.load(texts(1..1001));
+        assert!(!changes.contains(&Change::Reset));
+        assert!(changes.contains(&Change::Splice(0..0, 500)), "{changes:?}");
+        follow(&mut count, &changes);
+        assert_eq!((count, log.len()), (1001, 1001));
+        assert!(log.message(3).unwrap().flagged);
+        log.history_is_complete();
+        assert_eq!(log.load(Vec::new()), []);
+
+        // Gaps in the middle, an unknown end, and never more than the limit.
+        let mut log = ChatLog::default();
+        let mut count = 0;
+        let ids = |ids: &[u64]| ids.iter().map(|id| message(*id, Some(1), "x")).collect();
+        follow(&mut count, &log.load(ids(&[2, 5, 6, 9])));
+        let changes = log.load(ids(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        follow(&mut count, &changes);
+        assert_eq!((count, log.len()), (10, 10));
+        let all = texts(1..MAX_MESSAGES as u64 + 5_001);
+        follow(&mut count, &log.load(all));
+        assert_eq!((count, log.len()), (MAX_MESSAGES, MAX_MESSAGES));
+        assert!(matches!(log.row(0), Some(Row::Message(m)) if m.id == 5_001));
     }
 
     #[test]

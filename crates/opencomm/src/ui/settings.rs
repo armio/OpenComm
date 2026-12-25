@@ -72,6 +72,26 @@ fn hundredths(value: f64) -> f64 {
     (value * 100.).round() / 100.
 }
 
+/// The configured input when the list has not exactly one like it: its name and what is wrong. "Not
+/// connected" is only for an input that the system does not list.
+pub fn missing_input(state: &AppState, s: &'static Strings) -> Option<(String, &'static str)> {
+    let input = &state.config.input;
+    let wanted = input.device.as_deref()?;
+    let found = state
+        .devices
+        .find_input_device(wanted, input.device_name.as_deref());
+    let why = match found {
+        Ok(_) => return None,
+        Err(error) if error.code == ErrorCode::DeviceAmbiguous => s.device_ambiguous,
+        Err(_) => s.device_missing,
+    };
+    let known = input.device_name.clone();
+    let name = known
+        .or_else(|| state.capture.device_name.clone())
+        .unwrap_or_else(|| wanted.to_owned());
+    Some((name, why))
+}
+
 /// A word that a second tap removes.
 fn chip(id: String, word: &str, armed: bool, s: &'static Strings) -> Btn {
     Btn::new(id)
@@ -654,7 +674,7 @@ impl SettingsView {
             let name = device.name.clone();
             let armed = state.is_armed(&Confirm::SwitchDevice(id.clone()));
             let gone = state.is_armed(&Confirm::ForceDevice(id.clone()));
-            let details = fill(
+            let mut details = fill(
                 if device.channels == 1 {
                     s.device_details_one
                 } else {
@@ -665,6 +685,11 @@ impl SettingsView {
                     &kilohertz(device.sample_rate_hz),
                 ],
             );
+            // Nothing else tells two of the same name apart.
+            let inputs = state.devices.inputs.iter();
+            if inputs.filter(|d| d.name == device.name).count() > 1 {
+                details += &format!(" · {}", device.id);
+            }
             let tapped = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
                 if selected {
                     return;
@@ -691,11 +716,7 @@ impl SettingsView {
             );
         }
         let nothing = devices.is_empty();
-        if let Some(missing) = wanted.filter(|_| chosen.is_none()) {
-            let known = config.input.device_name.clone();
-            let name = known
-                .or_else(|| state.capture.device_name.clone())
-                .unwrap_or(missing);
+        if let Some((name, why)) = missing_input(state, s) {
             devices.insert(
                 0,
                 row()
@@ -707,8 +728,8 @@ impl SettingsView {
                     .border_2()
                     .border_color(color(theme::WARNING))
                     .bg(color(theme::CARD))
-                    .child(icon(IconName::Unplug, 28., color(theme::WARNING)))
-                    .child(label_block(name, Some(s.device_missing.into()), cx))
+                    .child(icon(IconName::TriangleAlert, 28., color(theme::WARNING)))
+                    .child(label_block(name, Some(why.into()), cx))
                     .into_any_element(),
             );
         }

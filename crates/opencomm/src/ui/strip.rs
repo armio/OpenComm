@@ -22,6 +22,9 @@ use std::{sync::Arc, time::Duration};
 
 const TICK: Duration = Duration::from_millis(50);
 const CHIP_HEIGHT: f32 = 76.;
+/// While a problem needs the room in a low window: the name and a thin meter.
+const TIGHT_CHIP_HEIGHT: f32 = 48.;
+const TIGHT_PADDING: f32 = 8.;
 const MIN_CHIP_WIDTH: f32 = 176.;
 const PADDING: f32 = 12.;
 /// The meter covers this many dB below full scale.
@@ -123,18 +126,27 @@ impl Strip {
         }
     }
 
+    pub fn rows(chips: usize, width: Pixels) -> usize {
+        grid(chips, width).1
+    }
+
     /// The strip shows two rows, or one when something else needs the room, and a part of the next,
     /// which tells that it scrolls.
     pub fn height(chips: usize, width: Pixels, tight: bool) -> Pixels {
         let (_, rows) = grid(chips, width);
         let gap = kit::GAP.as_f32();
         let most = if tight { 1 } else { 2 };
+        let (chip, padding) = if tight {
+            (TIGHT_CHIP_HEIGHT, TIGHT_PADDING)
+        } else {
+            (CHIP_HEIGHT, PADDING)
+        };
         let shown = if rows <= most {
             rows as f32
         } else {
             most as f32 + 0.25
         };
-        px(shown * CHIP_HEIGHT + (shown.ceil() - 1.) * gap + 2. * PADDING)
+        px(shown * chip + (shown.ceil() - 1.) * gap + 2. * padding)
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -164,6 +176,7 @@ impl Strip {
         channel: &ChannelConfig,
         reading: Reading,
         width: Pixels,
+        tight: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let s = t(cx);
@@ -187,11 +200,18 @@ impl Strip {
         } else {
             channel.name.clone().into()
         };
-        kit::target(format!("channel-{index}"), CHIP_HEIGHT)
+        let height = if tight {
+            TIGHT_CHIP_HEIGHT
+        } else {
+            CHIP_HEIGHT
+        };
+        // Without a meter there is a word, and the name has one line less.
+        let one_line = tight && note.is_some();
+        kit::target(format!("channel-{index}"), height)
             .role(Role::Button)
             .aria_label(label)
             .w(width)
-            .h(px(CHIP_HEIGHT))
+            .h(px(height))
             .px_3()
             .bg(if speaking {
                 color(theme::CARD).blend(tint.opacity(0.28))
@@ -211,11 +231,11 @@ impl Strip {
             .child(
                 kit::column()
                     .w_full()
-                    .gap_1p5()
+                    .when(!tight, |el| el.gap_1p5())
                     .child(
                         row()
                             .w_full()
-                            .h(px(34.))
+                            .h(px(if one_line { 24. } else { 34. }))
                             .gap_2()
                             .child(if speaking {
                                 icon(IconName::AudioLines, 22., tint).into_any_element()
@@ -232,7 +252,11 @@ impl Strip {
                                     .flex_1()
                                     .min_w_0()
                                     .map(|el| {
-                                        if long {
+                                        if one_line {
+                                            el.truncate()
+                                                .text_size(px(theme::MIN_TEXT_PX))
+                                                .line_height(px(17.))
+                                        } else if long {
                                             el.line_clamp(2)
                                                 .text_ellipsis()
                                                 .text_size(px(theme::MIN_TEXT_PX))
@@ -271,7 +295,7 @@ impl Strip {
                             .line_height(px(16.))
                             .text_color(color(theme::MUTED_TEXT))
                             .child(note),
-                        None => meter(reading, 12.),
+                        None => meter(reading, if tight { 6. } else { 12. }),
                     }),
             )
     }
@@ -307,9 +331,11 @@ impl Render for Strip {
             );
         }
         let width = window.viewport_size().width;
+        let tight = self.state.read(cx).needs_room(window.viewport_size(), cx);
+        let padding = if tight { TIGHT_PADDING } else { PADDING };
         let (columns, rows) = grid(config.channels.len(), width);
         let gap = kit::GAP;
-        let free = width - px(2. * PADDING) - gap * (columns as f32 - 1.);
+        let free = width - px(2. * padding) - gap * (columns as f32 - 1.);
         let chip_width = (free / columns as f32).floor();
         let chips: Vec<_> = config
             .channels
@@ -320,15 +346,15 @@ impl Render for Strip {
                     available: true,
                     ..Default::default()
                 });
-                self.chip(channel, reading, chip_width, cx)
+                self.chip(channel, reading, chip_width, tight, cx)
                     .into_any_element()
             })
             .collect();
         let chips = div()
             .id("strip")
             .size_full()
-            .p(px(PADDING))
-            .pb(px(PADDING) - kit::GAP)
+            .p(px(padding))
+            .pb(px(padding) - kit::GAP)
             .flex()
             .flex_row()
             .flex_wrap()

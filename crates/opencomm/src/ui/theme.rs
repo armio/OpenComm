@@ -94,6 +94,11 @@ pub fn text(base: f32, cx: &App) -> Pixels {
     Look::get(cx).text(base)
 }
 
+/// A window as low as this keeps its room for the log. With large text two messages need more.
+pub fn is_low(height: Pixels, cx: &App) -> bool {
+    height < px(700.) || height < log_text(500., cx)
+}
+
 pub fn color(hex: u32) -> Hsla {
     rgb(hex).into()
 }

@@ -8,12 +8,14 @@ use super::{
     theme::{self, color, text},
 };
 use gpui::{
-    App, Entity, FontWeight, IntoElement, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
+    App, Entity, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledText, div, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_kit_assets::IconName;
 use opencomm_core::{
     api::{Folder, PermissionKind},
+    config::ConfigIssue,
     status::{CaptureState, DeviceFailure, ProblemKind},
 };
 
@@ -81,33 +83,32 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
             other: None,
         },
         Notice::ConfigInvalid => {
-            let mut body = String::new();
-            if let Some(issue) = state.issues.first() {
-                body = match issue.line {
-                    Some(line) => fill(
-                        s.config_invalid_line,
-                        &[&line.to_string(), issue.path.as_str()],
-                    ),
-                    None => fill(s.config_invalid_key, &[issue.path.as_str()]),
-                };
-            }
-            if state.issues.len() > 1 {
-                body.push(' ');
-                body += &fill(
-                    s.config_invalid_more,
-                    &[&(state.issues.len() - 1).to_string()],
-                );
-            }
-            for more in [s.config_invalid_body, s.config_restore_help] {
+            let mut body = issues_in_words(&state.issues, s);
+            // Built-in settings are nothing to restore: that would only replace the user's own file.
+            let restorable = !state.only_defaults;
+            let more: &[&str] = if restorable {
+                &[s.config_invalid_body, s.config_restore_help]
+            } else {
+                &[s.config_defaults_body]
+            };
+            for more in more {
                 body.push(' ');
                 body += more;
             }
+            let now = if restorable {
+                s.config_invalid_now.into()
+            } else {
+                match state.issues.first().and_then(|issue| issue.line) {
+                    Some(line) => fill(s.config_defaults_line, &[&line.to_string()]).into(),
+                    None => s.config_defaults_now.into(),
+                }
+            };
             let armed = state.is_armed(&Confirm::RestoreConfig);
             Content {
                 icon: IconName::TriangleAlert,
                 tint: theme::WARNING,
                 title: s.config_invalid_title.into(),
-                now: Some(s.config_invalid_now.into()),
+                now: Some(now),
                 body: Some(body.into()),
                 detail: state.issues.first().map(|i| i.message.clone().into()),
                 progress: None,
@@ -115,7 +116,9 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
                     state.open_folder(Folder::Config, cx)
                 }),
                 // It replaces a file, so it takes two taps.
-                other: if armed {
+                other: if !restorable {
+                    None
+                } else if armed {
                     action(s.config_restore_confirm, Tone::Danger, |state, cx| {
                         state.restore_config(cx)
                     })
@@ -124,6 +127,24 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
                         state.restore_config(cx)
                     })
                 },
+            }
+        }
+        // The show is not in danger, so it has no color of a warning.
+        Notice::ConfigUnused => {
+            let what = issues_in_words(&state.unused, s);
+            let exact: Vec<_> = state.unused.iter().take(4).map(|i| i.to_string()).collect();
+            Content {
+                icon: IconName::FileText,
+                tint: theme::SOFT_TEXT,
+                title: s.config_unused_title.into(),
+                body: Some(format!("{what} {}", s.config_unused_body).into()),
+                now: Some(what.into()),
+                detail: Some(exact.join("\n").into()),
+                progress: None,
+                action: action(s.open_config_folder, Tone::Neutral, |state, cx| {
+                    state.open_folder(Folder::Config, cx)
+                }),
+                other: action(s.hide, Tone::Neutral, |state, cx| state.hide_unused(cx)),
             }
         }
         Notice::ChooseInput => Content {
@@ -139,6 +160,20 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
             }),
             other: None,
         },
+        Notice::NoInput => Content {
+            icon: IconName::MicOff,
+            tint: theme::WARNING,
+            title: s.no_input_title.into(),
+            now: Some(s.setup_input_now.into()),
+            body: Some(s.setup_input_body.into()),
+            // The title says the same as the reason.
+            detail: None,
+            progress: None,
+            action: action(s.setup_input_action, Tone::Primary, |state, cx| {
+                state.open(Sheet::Settings(Tab::Input), cx)
+            }),
+            other: None,
+        },
         Notice::DeviceLost => {
             let device = state
                 .capture
@@ -147,27 +182,66 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
                 .or_else(|| state.config.input.device_name.clone())
                 .unwrap_or_else(|| s.the_input.into());
             // Only one of them is about a cable, so the others must not send anybody to look for it.
-            let (title, now) = match state.capture.failure {
-                Some(DeviceFailure::NotConnected) => (s.device_gone_title, s.device_gone_now),
-                Some(DeviceFailure::CannotOpen) => (s.device_closed_title, s.device_closed_now),
-                Some(DeviceFailure::NoAudio) => (s.device_silent_title, s.device_silent_now),
-                Some(DeviceFailure::DriverStuck) => (s.problem_driver_title, s.problem_driver_now),
-                None => (s.device_lost_title, s.device_lost_now),
+            // And only one of them is about another program: the system said so.
+            let (title, now, more) = match state.capture.failure {
+                Some(DeviceFailure::NotConnected) => {
+                    (s.device_gone_title, s.device_gone_now, s.device_lost_body)
+                }
+                // It waits for a decision, and nothing else helps.
+                Some(DeviceFailure::Ambiguous) => (
+                    s.device_ambiguous_title,
+                    s.device_ambiguous_now,
+                    s.device_never_other,
+                ),
+                Some(DeviceFailure::InUse) => {
+                    (s.device_in_use_title, s.device_in_use_now, s.device_waits)
+                }
+                Some(DeviceFailure::CannotOpen) => (
+                    s.device_closed_title,
+                    s.device_closed_now,
+                    s.device_never_other,
+                ),
+                Some(DeviceFailure::NoAudio) => (
+                    s.device_silent_title,
+                    s.device_silent_now,
+                    s.device_lost_body,
+                ),
+                Some(DeviceFailure::DriverStuck) => (
+                    s.problem_driver_title,
+                    s.problem_driver_now,
+                    s.device_lost_body,
+                ),
+                None => (s.device_lost_title, s.device_lost_now, s.device_lost_body),
             };
+            let choice = state.capture.failure == Some(DeviceFailure::Ambiguous);
+            let tone = if choice { Tone::Primary } else { Tone::Neutral };
             Content {
                 icon: IconName::Unplug,
                 tint: theme::WARNING,
                 title: fill(title, &[&device]).into(),
                 now: Some(now.into()),
-                body: Some(format!("{now} {}", s.device_lost_body).into()),
+                body: Some(format!("{now} {more}").into()),
                 detail: reason(),
                 progress: None,
-                action: action(s.setup_input_action, Tone::Neutral, |state, cx| {
+                action: action(s.setup_input_action, tone, |state, cx| {
                     state.open(Sheet::Settings(Tab::Input), cx)
                 }),
                 other: None,
             }
         }
+        Notice::NoChannelOn => Content {
+            icon: IconName::TriangleAlert,
+            tint: theme::WARNING,
+            title: s.no_channel_title.into(),
+            now: Some(s.no_channel_now.into()),
+            body: Some(s.no_channel_now.into()),
+            detail: None,
+            progress: None,
+            action: action(s.open_channels, Tone::Primary, |state, cx| {
+                state.open(Sheet::Settings(Tab::Input), cx)
+            }),
+            other: None,
+        },
         Notice::ChooseChannels => Content {
             icon: IconName::ListPlus,
             tint: theme::ACCENT,
@@ -271,6 +345,25 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
     }
 }
 
+/// Where the first of them is in the file, and how many more there are.
+fn issues_in_words(issues: &[ConfigIssue], s: &Strings) -> String {
+    let Some(first) = issues.first() else {
+        return String::new();
+    };
+    let mut words = match first.line {
+        Some(line) => fill(
+            s.config_invalid_line,
+            &[&line.to_string(), first.path.as_str()],
+        ),
+        None => fill(s.config_invalid_key, &[first.path.as_str()]),
+    };
+    if issues.len() > 1 {
+        words.push(' ');
+        words += &fill(s.config_invalid_more, &[&(issues.len() - 1).to_string()]);
+    }
+    words
+}
+
 fn choose_model(label: &'static str) -> Option<(SharedString, Tone, Act)> {
     action(label, Tone::Neutral, |state, cx| {
         state.open(Sheet::Settings(Tab::Transcription), cx)
@@ -327,10 +420,15 @@ fn problem(kind: ProblemKind, state: &AppState, s: &'static Strings) -> Content 
         ),
         ProblemKind::TranscriptionBehind => {
             let wait = state.queue.oldest_wait_ms;
-            let title = if wait >= 1000 {
-                fill(s.problem_behind_title, &[&(wait / 1000).to_string()])
+            let (late, plain) = if state.is_dropping() {
+                (s.problem_behind_losing, s.problem_behind_losing_plain)
             } else {
-                s.problem_behind_plain.into()
+                (s.problem_behind_title, s.problem_behind_plain)
+            };
+            let title = if wait >= 1000 {
+                fill(late, &[&(wait / 1000).to_string()])
+            } else {
+                plain.into()
             };
             let limit = state.config.transcription.max_wait_s.to_string();
             let mut body = fill(s.problem_behind_body, &[&limit]);
@@ -437,48 +535,86 @@ pub fn title(notice: Notice, state: &AppState, cx: &App) -> SharedString {
     content(notice, state, cx).title
 }
 
-/// The most urgent notice in one line, with its color.
-pub fn headline(state: &AppState, cx: &App) -> Option<(u32, SharedString)> {
-    let first = state.notices().into_iter().next()?;
-    let c = content(first, state, cx);
-    Some((c.tint, c.title))
+/// Everything that a notice says.
+#[cfg(test)]
+pub fn words(notice: Notice, state: &AppState, cx: &App) -> String {
+    let c = content(notice, state, cx);
+    let all = [Some(c.title), c.now, c.body, c.detail];
+    let all: Vec<_> = all.into_iter().flatten().map(String::from).collect();
+    all.join(" ")
 }
 
-/// The most urgent notice in two or three words, for the smallest overlay.
-pub fn short_headline(state: &AppState, cx: &App) -> Option<SharedString> {
+/// What the bar of the floating window says.
+#[derive(Debug)]
+pub struct Headline {
+    pub tint: u32,
+    pub text: SharedString,
+    /// A notice took the place of the capture state.
+    pub wrong: bool,
+    /// The title of the most urgent notice that did not. It has only a mark.
+    pub mark: Option<SharedString>,
+}
+
+/// The capture state, or the most urgent notice that takes its place: see [`Notice::weight`]. `short`
+/// is for a window with room for two or three words.
+pub fn headline(state: &AppState, short: bool, cx: &App) -> Headline {
     let s = t(cx);
-    let short = match state.notices().into_iter().next()? {
+    let notices = state.notices();
+    if let Some(first) = notices.iter().find(|n| state.replaces_state(**n)) {
+        let c = content(*first, state, cx);
+        let text = short_title(*first, state, s)
+            .filter(|_| short)
+            .map_or(c.title, Into::into);
+        return Headline {
+            tint: c.tint,
+            text,
+            wrong: true,
+            mark: None,
+        };
+    }
+    let (tint, _, label) = capture_state(state, s);
+    let seconds = state.queue.oldest_wait_ms / 1000;
+    let late = state.capture.state == CaptureState::Running && state.is_behind();
+    let text = match (late && seconds > 0, short) {
+        (true, true) => fill(s.short_behind, &[&seconds.to_string()]).into(),
+        (true, false) => fill(s.state_late_by, &[&seconds.to_string()]).into(),
+        (false, _) => label.into(),
+    };
+    // The state itself says that the text is late.
+    let told = |n: &&Notice| !(late && **n == Notice::Problem(ProblemKind::TranscriptionBehind));
+    let mark = notices.iter().find(told);
+    Headline {
+        tint,
+        text,
+        wrong: false,
+        mark: mark.map(|n| content(*n, state, cx).title),
+    }
+}
+
+/// In two or three words, for the smallest overlay. Only what can take the place of the capture state
+/// has such a text.
+fn short_title(notice: Notice, state: &AppState, s: &'static Strings) -> Option<&'static str> {
+    Some(match notice {
         Notice::MicrophoneDenied | Notice::MicrophoneRestricted => s.short_microphone,
-        Notice::ConfigInvalid => s.short_config,
-        Notice::ChooseInput => s.short_input,
-        Notice::DeviceLost => s.short_input_lost,
-        Notice::ChooseChannels => s.short_channels,
+        Notice::NoInput => s.short_input,
+        Notice::DeviceLost => match state.capture.failure {
+            Some(DeviceFailure::Ambiguous) => s.short_ambiguous,
+            Some(DeviceFailure::InUse) => s.short_in_use,
+            Some(DeviceFailure::CannotOpen) => s.short_capture,
+            Some(DeviceFailure::NoAudio) => s.short_silent,
+            Some(DeviceFailure::DriverStuck) => s.short_driver,
+            Some(DeviceFailure::NotConnected) | None => s.short_input_lost,
+        },
+        Notice::NoChannelOn => s.short_no_channel,
         Notice::ModelMissing => s.short_model,
         Notice::ModelDownloading => s.short_downloading,
-        Notice::ModelLoading => s.short_loading,
-        Notice::ModelFailed => s.short_model_failed,
-        Notice::Problem(kind) => match kind {
-            ProblemKind::AudioDriver => s.short_driver,
-            ProblemKind::InputDevice => s.short_input_lost,
-            ProblemKind::Capture | ProblemKind::NoInputDevice | ProblemKind::NoChannels => {
-                s.short_capture
-            }
-            ProblemKind::Log => s.short_log,
-            ProblemKind::TranscriptionBehind if state.queue.oldest_wait_ms < 1000 => s.state_behind,
-            ProblemKind::TranscriptionBehind => {
-                let seconds = (state.queue.oldest_wait_ms / 1000).to_string();
-                return Some(fill(s.short_behind, &[&seconds]).into());
-            }
-            ProblemKind::Model => s.short_model_failed,
-            ProblemKind::ModelOnProcessor => s.short_slow_model,
-            ProblemKind::Socket => s.short_socket,
-            ProblemKind::Clips => s.short_clips,
-            ProblemKind::TextFiles => s.short_text_files,
-            ProblemKind::Sound => s.short_sound,
-            ProblemKind::Download => s.short_download,
-        },
-    };
-    Some(short.into())
+        Notice::ModelFailed | Notice::Problem(ProblemKind::Model) => s.short_model_failed,
+        Notice::Problem(ProblemKind::AudioDriver) => s.short_driver,
+        Notice::Problem(ProblemKind::Capture) => s.short_capture,
+        Notice::Problem(ProblemKind::Log) => s.short_log,
+        Notice::Problem(ProblemKind::TranscriptionBehind) => s.short_losing,
+        _ => return None,
+    })
 }
 
 /// What the input does now, for the bars of both windows.
@@ -489,6 +625,10 @@ pub fn capture_state(state: &AppState, s: &'static Strings) -> (u32, IconName, &
         // Some devices need long. Nothing is wrong, so nothing looks urgent.
         CaptureState::Starting if capture.slow => (theme::SOFT_TEXT, IconName::Mic, s.state_slow),
         CaptureState::Starting => (theme::WARNING, IconName::Mic, s.state_starting),
+        // It listens to nothing, which must not look like everything is well.
+        CaptureState::Running if state.is_deaf() => {
+            (theme::WARNING, IconName::TriangleAlert, s.state_no_channel)
+        }
         CaptureState::Running if state.is_behind() => {
             (theme::WARNING, IconName::ClockAlert, s.state_behind)
         }
@@ -497,30 +637,40 @@ pub fn capture_state(state: &AppState, s: &'static Strings) -> (u32, IconName, &
     }
 }
 
+/// The end of the ids of its targets.
+pub fn name(notice: Notice) -> String {
+    match notice {
+        Notice::Problem(kind) => format!("{kind:?}"),
+        kind => format!("{kind:?}"),
+    }
+}
+
 /// How much of a notice there is room for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Size {
     /// A card with everything.
     Large,
+    /// The same card in a low window: the buttons come before the words, so that nobody has to
+    /// scroll to find them.
+    LowCard,
     /// A band above the log: the title, one sentence and the buttons.
     Band,
     /// The band without its buttons, which would push the words into so many lines that no room is
-    /// left for the log. A tap opens the card, which has them.
+    /// left for the log. A tap opens the card, which has them. Two lines at most.
     Words,
 }
 
+/// `more` is the number of other notices that only this band tells about.
 pub fn notice(
     kind: Notice,
     size: Size,
+    more: usize,
     state: &Entity<AppState>,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let large = size == Size::Large;
+    let large = matches!(size, Size::Large | Size::LowCard);
     let c = content(kind, state.read(cx), cx);
-    let name = match kind {
-        Notice::Problem(kind) => format!("{kind:?}"),
-        kind => format!("{kind:?}"),
-    };
+    let name = name(kind);
     let button = |id: &str, action: Option<(SharedString, Tone, Act)>| {
         action.map(|(label, tone, act)| {
             let state = state.clone();
@@ -531,16 +681,38 @@ pub fn notice(
                 .on_tap(move |_, _, cx| state.update(cx, |state, cx| act(state, cx)))
         })
     };
-    let buttons: Vec<_> = [button("other", c.other), button("notice", c.action)]
+    let mut buttons: Vec<_> = [button("other", c.other), button("notice", c.action)]
         .into_iter()
         .flatten()
         .collect();
+    let first = if size == Size::LowCard {
+        std::mem::take(&mut buttons)
+    } else {
+        Vec::new()
+    };
     let text_of_card = if large {
         c.body.or(c.now)
     } else {
         c.now.or(c.body)
     };
     let title = c.title.clone();
+    // The title and the sentence share their lines where each line is one less of the log.
+    let packed = (size == Size::Words).then(|| {
+        let all = match &text_of_card {
+            Some(now) => format!("{}. {now}", title.trim_end_matches('.')),
+            None => title.to_string(),
+        };
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        div()
+            .line_clamp(2)
+            .text_ellipsis()
+            .text_size(text(17., cx))
+            .line_height(relative(1.25))
+            .child(StyledText::new(all).with_highlights([(0..title.len(), bold)]))
+    });
     let words = kit::column()
         .flex_1()
         .min_w_0()
@@ -552,6 +724,9 @@ pub fn notice(
                 .font_weight(FontWeight::BOLD)
                 .child(c.title),
         )
+        .when(!first.is_empty(), |el| {
+            el.child(row().py_2().flex_wrap().gap(kit::GAP).children(first))
+        })
         .children(text_of_card.map(|body| {
             div()
                 .text_size(text(if large { 18. } else { 17. }, cx))
@@ -563,11 +738,16 @@ pub fn notice(
             c.detail
                 .filter(|_| large)
                 .map(|detail| kit::muted(detail, cx)),
-        )
-        .children(
-            c.progress
-                .map(|part| div().pt_2().child(kit::progress(part))),
         );
+    let words = match packed {
+        Some(packed) => kit::column().flex_1().min_w_0().child(packed),
+        None => words,
+    }
+    .children(
+        c.progress
+            .map(|part| div().pt_2().child(kit::progress(part))),
+    );
+    let count = (more > 0).then(|| fill(t(cx).more_count, &[&more.to_string()]));
     let tint = color(c.tint);
     if large {
         kit::column()
@@ -583,7 +763,11 @@ pub fn notice(
                 row()
                     .items_start()
                     .gap_4()
-                    .child(icon(c.icon, 40., tint))
+                    .child(icon(
+                        c.icon,
+                        if size == Size::LowCard { 32. } else { 40. },
+                        tint,
+                    ))
                     .child(words),
             )
             .when(!buttons.is_empty(), |el| {
@@ -603,13 +787,27 @@ pub fn notice(
                 // The words open everything that is known about it.
                 kit::target(format!("details-{name}"), kit::TARGET)
                     .role(Role::Button)
-                    .aria_label(format!("{title}. {}", t(cx).details))
+                    .aria_label(match &count {
+                        Some(count) => format!("{title}. {count}. {}", t(cx).details),
+                        None => format!("{title}. {}", t(cx).details),
+                    })
                     .flex_1()
                     .min_w_0()
                     .gap_4()
                     .active(|s| s.bg(color(theme::PRESSED)))
                     .child(icon(c.icon, 28., tint))
                     .child(words)
+                    .children(count.map(|count| {
+                        div()
+                            .debug_selector(|| "more-count".into())
+                            .flex_shrink_0()
+                            .px_2()
+                            .rounded_full()
+                            .bg(color(theme::CARD))
+                            .text_size(text(16., cx))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(count)
+                    }))
                     .child(icon(IconName::ChevronRight, 24., color(theme::SOFT_TEXT)))
                     .on_click({
                         let state = state.clone();

@@ -87,6 +87,8 @@ strings! {
     state_starting: "Opening the input", "Abriendo la entrada";
     state_running: "Listening", "Escuchando";
     state_behind: "Text is late", "Con retraso";
+    state_no_channel: "No channel on", "Sin canales";
+    state_late_by: "Text is late: {} s", "Con retraso: {} s";
     state_slow: "Still opening", "Sigue abriendo";
     slow_help: "Some devices take up to 10 s", "Hay equipos que tardan hasta 10 s";
     state_reconnecting: "Reconnecting", "Reconectando";
@@ -95,6 +97,7 @@ strings! {
 
     // Top bar
     mute_alerts: "Mute alerts", "Silenciar";
+    mute_short: "Mute", "Silenciar";
     alerts_muted: "Muted", "En silencio";
     muted_title: "Muted. The flash stays on.", "En silencio. El destello sigue.";
     muted_no_flash: "Alerts are muted", "Avisos en silencio";
@@ -154,6 +157,8 @@ strings! {
     loss_no_model: "Speech lost: {} s. No speech model was ready.", "Voz perdida: {} s. No había un modelo de voz listo.";
     loss_engine_error: "Speech lost: {} s. The speech engine failed.", "Voz perdida: {} s. Falló el motor de voz.";
     loss_shutdown: "Speech lost: {} s. OpenComm closed before it was transcribed.", "Voz perdida: {} s. OpenComm se cerró antes de transcribirla.";
+    marker_no_channel: "No channel is on. Nothing is transcribed.", "Ningún canal está encendido. No se transcribe nada.";
+    marker_channel_on: "A channel is on again after {}", "Hay un canal encendido de nuevo tras {}";
     marker_log_restored_plain: "The log is saved again", "El registro se guarda de nuevo";
     marker_not_running: "OpenComm was not running for {}", "OpenComm no estuvo en marcha durante {}";
     marker_log_restored: "The log is saved again after {} s", "El registro se guarda de nuevo tras {} s";
@@ -166,6 +171,10 @@ strings! {
     setup_channels_title: "Choose the channels", "Elige los canales";
     setup_channels_body: "Add the inputs to transcribe. Each one is a sender in the log.", "Agrega las entradas que quieres transcribir. Cada una es un remitente en el registro.";
     setup_channels_now: "Add the inputs to transcribe.", "Agrega las entradas que quieres transcribir.";
+    no_input_title: "No input is set. Nothing is heard.", "No hay entrada elegida. No se oye nada.";
+    no_channel_title: "No channel is on. Nothing is transcribed.", "Ningún canal está encendido. No se transcribe nada.";
+    no_channel_now: "Switch on a channel, or add one.", "Enciende un canal o agrega uno.";
+    open_channels: "Open the channels", "Ver los canales";
     model_missing_title: "Download the speech model", "Descarga el modelo de voz";
     model_missing_body: "{}, {}. It runs on this computer; audio never leaves it.", "{}, {}. Funciona en esta computadora; el audio nunca sale de ella.";
     model_missing_now: "Nothing is transcribed without it.", "Sin él no se transcribe nada.";
@@ -186,7 +195,13 @@ strings! {
     device_gone_title: "{} is not connected", "{} no está conectada";
     device_gone_now: "Connect it again. The app finds it by itself.", "Conéctala de nuevo. La app la encuentra sola.";
     device_closed_title: "{} does not open", "{} no abre";
-    device_closed_now: "Close other apps that use it.", "Cierra otras apps que la usen.";
+    device_closed_now: "OpenComm keeps trying. You can choose the input again.", "OpenComm sigue intentando. Puedes elegir la entrada de nuevo.";
+    device_ambiguous_title: "Two inputs are named {}", "Dos entradas se llaman {}";
+    device_ambiguous_now: "Choose the one you want.", "Elige la que quieres.";
+    device_in_use_title: "Another program has taken {} for itself", "Otro programa se quedó con {}";
+    device_in_use_now: "Release it there, or choose another.", "Libérala allí o elige otra.";
+    device_never_other: "OpenComm never switches to another input by itself.", "OpenComm nunca cambia a otra entrada por su cuenta.";
+    device_waits: "OpenComm keeps trying.", "OpenComm sigue intentando.";
     device_silent_title: "{} sends no audio", "{} no envía audio";
     device_silent_now: "Check the interface and its connection.", "Revisa la interfaz y su conexión.";
     device_lost_title: "Connecting to {} again", "Reconectando con {}";
@@ -199,32 +214,34 @@ strings! {
     config_invalid_more: "And {} more.", "Y {} más.";
     config_invalid_body: "The last valid settings stay active.", "Siguen activos los últimos ajustes válidos.";
     config_invalid_now: "Correct the file, or restore the last valid settings.", "Corrige el archivo o restaura los últimos ajustes válidos.";
+    config_defaults_line: "Line {}: correct it, or delete the file.", "Línea {}: corrígela o borra el archivo.";
+    config_defaults_now: "Correct the file, or delete it.", "Corrige el archivo o bórralo.";
+    config_defaults_body: "Nothing in the file is in use: OpenComm runs with its built-in settings. Correct the file by hand, or delete it to begin again.", "Nada del archivo está en uso: OpenComm funciona con sus ajustes de fábrica. Corrige el archivo a mano o bórralo para empezar de nuevo.";
+    config_unused_title: "A part of config.toml is not used", "Una parte de config.toml no se usa";
+    config_unused_body: "It is above a limit. Everything else in the file is active. Correct it when there is time.", "Pasa de un límite. Todo lo demás del archivo está activo. Corrígelo cuando haya tiempo.";
     config_restore: "Restore", "Restaurar";
     config_restore_confirm: "Yes, replace it", "Sí, reemplazar";
     config_restore_help: "Restore writes the active settings to the file. The one with the error is kept as a copy.", "Restaurar escribe los ajustes activos en el archivo. El que tiene el error se guarda como copia.";
     config_restored: "config.toml is valid again", "config.toml vuelve a ser válido";
     config_backup: "The file with the error is now {}", "El archivo con el error ahora es {}";
     open_config_folder: "Open the folder", "Abrir la carpeta";
+    more_count: "{} more", "{} más";
     more_problems: "{} more: {}", "{} más: {}";
     short_microphone: "No microphone", "Sin micrófono";
     short_driver: "Driver hangs", "Driver sin respuesta";
     short_input_lost: "Input lost", "Entrada perdida";
+    short_ambiguous: "Choose the input", "Elige la entrada";
+    short_in_use: "Input taken", "Entrada ocupada";
+    short_silent: "Input silent", "Entrada sin audio";
+    short_no_channel: "No channel on", "Sin canal encendido";
+    short_losing: "Losing speech", "Se pierde voz";
     short_capture: "Input failed", "Falla la entrada";
     short_log: "Not saving", "No se guarda";
-    short_config: "Settings error", "Error en ajustes";
     short_input: "No input", "Sin entrada";
-    short_channels: "No channels", "Sin canales";
     short_model: "No model", "Sin modelo";
     short_downloading: "Model downloading", "Descargando modelo";
-    short_loading: "Model loading", "Cargando modelo";
     short_model_failed: "Model failed", "Falla el modelo";
     short_behind: "{} s late", "{} s de atraso";
-    short_slow_model: "Slow model", "Modelo lento";
-    short_socket: "No local access", "Sin acceso local";
-    short_clips: "Audio not saved", "Audio sin guardar";
-    short_text_files: "Text file late", "Archivo de texto pendiente";
-    short_sound: "No alert sound", "Sin sonido de aviso";
-    short_download: "Download failed", "Falla la descarga";
     fewer_problems: "Back to the log", "Volver al registro";
     details: "Details", "Detalles";
     hide: "Hide", "Ocultar";
@@ -242,6 +259,8 @@ strings! {
     problem_log_now: "Do not close OpenComm. Free some disk space.", "No cierres OpenComm. Libera espacio en el disco.";
     problem_behind_title: "The text is {} s late", "El texto va {} s atrasado";
     problem_behind_plain: "The transcription does not keep up", "La transcripción no da abasto";
+    problem_behind_losing: "Speech is being lost. The text is {} s late", "Se está perdiendo voz. El texto va {} s atrasado";
+    problem_behind_losing_plain: "Speech is being lost. The transcription does not keep up", "Se está perdiendo voz. La transcripción no da abasto";
     problem_behind_body: "This computer is too slow for the speech model. A faster model helps. Speech that waits longer than {} s is dropped, with a mark in the log.", "Esta computadora es lenta para el modelo de voz. Un modelo más rápido ayuda. La voz que espera más de {} s se descarta, con una marca en el registro.";
     problem_behind_now: "Choose a faster model.", "Elige un modelo más rápido.";
     problem_behind_lost: "Lost since OpenComm opened: {}.", "Perdidos desde que abrió OpenComm: {}.";
@@ -309,6 +328,7 @@ strings! {
     refresh: "Refresh", "Actualizar";
     no_devices: "No audio inputs found. Connect the interface or start Dante Virtual Soundcard, then refresh.", "No hay entradas de audio. Conecta la interfaz o inicia Dante Virtual Soundcard y actualiza.";
     device_missing: "Not connected", "No conectado";
+    device_ambiguous: "Several inputs have this name. Choose one.", "Varias entradas tienen este nombre. Elige una.";
     device_details: "{} channels · {}", "{} canales · {}";
     device_details_one: "{} channel · {}", "{} canal · {}";
     switch_device_confirm: "Tap again to switch. About a second is missed.", "Toca otra vez para cambiar. Se pierde un segundo.";
@@ -351,7 +371,7 @@ strings! {
     max_wait: "Longest wait", "Espera máxima";
     max_wait_help: "Speech that waits longer than this for the model is dropped, so the log stays close to now.", "La voz que espera más que esto por el modelo se descarta, para que el registro no se atrase.";
     double_check: "Check doubtful text twice", "Revisar dos veces el texto dudoso";
-    double_check_help: "Writes each message a second time when there is time for it, and marks it as unclear when the two differ. Off needs less of the computer.", "Transcribe cada mensaje otra vez cuando hay tiempo y lo marca como dudoso si los dos difieren. Apagado exige menos a la computadora.";
+    double_check_help: "Writes a message a second time and marks it as unclear when the two differ. The check is left out when the first time took more than about a second or when other speech waits, so on a slow computer mostly short commands are checked.", "Transcribe el mensaje otra vez y lo marca como dudoso si los dos difieren. La revisión se omite si la primera vez tardó más de un segundo, más o menos, o si hay más voz en espera; en una computadora lenta se revisan sobre todo las órdenes cortas.";
     file_only: "A few rare settings are only in the file {}: {}.", "Algunos ajustes poco comunes están solo en el archivo {}: {}.";
     vocabulary: "Vocabulary", "Vocabulario";
     vocabulary_help: "Names, cues and gear that the model should expect. Used by: {}.", "Nombres, pies y equipos que el modelo debe esperar. La usan: {}.";
@@ -421,6 +441,8 @@ strings! {
     port_range: "From {} to {}", "De {} a {}";
     port_invalid: "Port {} is not valid", "El puerto {} no es válido";
     port_kept: "It stays {}. Use a number from {} to {}.", "Sigue siendo {}. Usa un número de {} a {}.";
+    port_changed: "Agents now connect on port {}", "Los agentes ahora se conectan por el puerto {}";
+    port_changed_help: "Set up again each agent that connects over HTTP: the old address no longer works.", "Configura de nuevo cada agente que se conecte por HTTP: la dirección anterior ya no funciona.";
     apply: "Apply", "Aplicar";
     access: "Access", "Acceso";
     access_full: "Full", "Total";
@@ -462,6 +484,7 @@ strings! {
     error_not_found: "It no longer exists", "Ya no existe";
     error_no_input: "Choose an input device first", "Elige primero una entrada";
     error_device: "The audio device is not available", "El dispositivo de audio no está disponible";
+    error_ambiguous: "Several devices have this name", "Varios dispositivos tienen este nombre";
     error_audio: "Audio error", "Error de audio";
     error_permission: "macOS does not allow it", "macOS no lo permite";
     error_model: "The speech model is not ready", "El modelo de voz no está listo";
@@ -490,7 +513,8 @@ pub fn error_title(code: ErrorCode, s: &'static Strings) -> &'static str {
         ErrorCode::Conflict => s.error_conflict,
         ErrorCode::NotFound => s.error_not_found,
         ErrorCode::NoInputDevice => s.error_no_input,
-        ErrorCode::DeviceNotFound | ErrorCode::DeviceAmbiguous => s.error_device,
+        ErrorCode::DeviceNotFound => s.error_device,
+        ErrorCode::DeviceAmbiguous => s.error_ambiguous,
         ErrorCode::Audio => s.error_audio,
         ErrorCode::PermissionDenied => s.error_permission,
         ErrorCode::UnknownModel | ErrorCode::ModelNotDownloaded => s.error_model,
@@ -538,6 +562,8 @@ pub fn marker_text(message: &Message, s: &'static Strings) -> String {
         Some(SystemMarker::AppNotRunning) => {
             fill(s.marker_not_running, &[&length(message.duration_ms)])
         }
+        Some(SystemMarker::NoChannelOn) => s.marker_no_channel.into(),
+        Some(SystemMarker::ChannelOn) => fill(s.marker_channel_on, &[&length(message.duration_ms)]),
         None => message.text.clone(),
     }
 }
@@ -691,6 +717,32 @@ mod tests {
             texts.dedup();
             assert_eq!(texts.len(), 10);
         }
+    }
+
+    #[test]
+    fn the_markers_about_the_channels_are_told_in_both_languages() {
+        let mut message = super::super::log::tests::message(1, None, "English text");
+        message.duration_ms = 150_000;
+        let mut told = |marker, s| {
+            message.marker = Some(marker);
+            marker_text(&message, s)
+        };
+        assert_eq!(
+            told(SystemMarker::NoChannelOn, &EN),
+            "No channel is on. Nothing is transcribed."
+        );
+        assert_eq!(
+            told(SystemMarker::NoChannelOn, &ES),
+            "Ningún canal está encendido. No se transcribe nada."
+        );
+        assert_eq!(
+            told(SystemMarker::ChannelOn, &EN),
+            "A channel is on again after 2 min"
+        );
+        assert_eq!(
+            told(SystemMarker::ChannelOn, &ES),
+            "Hay un canal encendido de nuevo tras 2 min"
+        );
     }
 
     #[test]

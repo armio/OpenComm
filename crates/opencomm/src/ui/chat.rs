@@ -349,7 +349,9 @@ impl Render for ChatView {
 
         let empty = self.log.read(cx).len() == 0;
         let state = self.state.read(cx);
-        let hint = if state.capture.state.is_active() {
+        let hint = if state.is_deaf() {
+            t(cx).no_channel_title
+        } else if state.capture.state.is_active() {
             t(cx).empty_running
         } else {
             t(cx).empty_stopped
@@ -497,12 +499,14 @@ impl Cells {
             kit::column()
                 .w_full()
                 .min_h(px(52.))
-                .py_2()
+                .py(px(6.))
                 .gap_1()
                 .child(
+                    // Two messages must fit beside problems, also with the largest text.
                     row()
                         .w_full()
                         .gap_3()
+                        .line_height(relative(1.25))
                         .child(time)
                         .child(chip.flex_1())
                         .children(self.end),
@@ -557,6 +561,7 @@ pub fn is_problem(message: &Message) -> bool {
                 | SystemMarker::AudioMissed
                 | SystemMarker::TranscriptionFailed
                 | SystemMarker::AppNotRunning
+                | SystemMarker::NoChannelOn
         )
     )
 }

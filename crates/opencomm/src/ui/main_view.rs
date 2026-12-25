@@ -29,8 +29,6 @@ use std::time::Duration;
 const FLASH_FADE: f32 = 300.;
 /// A status line as wide as this, at the normal text size, has room for the session.
 const ROOMY: f32 = 740.;
-/// A window lower than this keeps its room for the log.
-const LOW: f32 = 700.;
 
 /// The colored frame around the window on an alert. Its own entity, so that its animation renders
 /// nothing else.
@@ -380,6 +378,8 @@ impl MainView {
         let (tint, name, label) = notices::capture_state(state, s);
         let capture = &state.capture;
         let device = match (&capture.device_name, &state.config.input.device) {
+            // The capture goes on naming an input that was taken away.
+            _ if !state.has_input() => s.no_input_device.into(),
             (Some(name), _) | (None, Some(name)) => name.clone(),
             (None, None) if capture.device.is_some() => capture.device.clone().unwrap_or_default(),
             (None, None) => s.no_input_device.into(),
@@ -406,6 +406,7 @@ impl MainView {
             .w_full()
             .items_stretch()
             .p_3()
+            .when(state.needs_room(window.viewport_size(), cx), |el| el.py_2())
             .gap(kit::GAP)
             .bg(color(theme::CARD))
             .border_b_1()
@@ -449,7 +450,12 @@ impl MainView {
                     } else {
                         IconName::Bell
                     })
-                    .label(if muted { s.alerts_muted } else { s.mute_alerts })
+                    // One line in every size: a second one makes the whole bar higher.
+                    .label(match (muted, narrow) {
+                        (true, _) => s.alerts_muted,
+                        (false, true) => s.mute_short,
+                        (false, false) => s.mute_alerts,
+                    })
                     .tone(if muted { Tone::Warning } else { Tone::Neutral })
                     .on_tap(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |state, cx| state.toggle_muted(cx));
@@ -548,10 +554,15 @@ impl MainView {
             .into_any_element()
     }
 
-    fn setup(&self, notices: &[Notice], cx: &mut Context<Self>) -> AnyElement {
+    fn setup(&self, notices: &[Notice], low: bool, cx: &mut Context<Self>) -> AnyElement {
+        let card = if low {
+            notices::Size::LowCard
+        } else {
+            notices::Size::Large
+        };
         let cards = notices
             .iter()
-            .map(|kind| notice(*kind, notices::Size::Large, &self.state, cx).into_any_element());
+            .map(|kind| notice(*kind, card, 0, &self.state, cx).into_any_element());
         let list = div().id("setup").size_full().overflow_y_scroll().child(
             kit::column()
                 .w_full()
@@ -559,7 +570,7 @@ impl MainView {
                 .items_center()
                 .justify_center()
                 .gap_4()
-                .p_5()
+                .map(|el| if low { el.p_3() } else { el.p_5() })
                 .children(cards),
         );
         div()
@@ -660,7 +671,7 @@ impl MainView {
             return None;
         }
         // A low window keeps its room for the log.
-        let low = window.viewport_size().height < px(LOW);
+        let low = theme::is_low(window.viewport_size().height, cx);
         let toasts: Vec<_> = state
             .toasts
             .iter()
@@ -730,8 +741,7 @@ impl Render for MainView {
         let chips = state.config.channels.len();
         let fresh = state.log.read(cx).len() == 0;
         // The strip offers channels, which has no use before there is an input.
-        let strip = state.has_input();
-        let low = size.height < px(LOW);
+        let low = theme::is_low(size.height, cx);
         let most = if low { 1 } else { MAX_BANDS };
         let all = state.all_notices && !notices.is_empty();
         let large = all || (fresh && !notices.is_empty());
@@ -747,14 +757,20 @@ impl Render for MainView {
         } else {
             notices::Size::Band
         };
+        // The strip offers channels, which has no use before there is an input.
+        let strip = state.has_input();
+        let tight = state.needs_room(size, cx);
+        let rest = notices.get(shown..).unwrap_or_default();
+        // In a low window the band itself says how many more there are, instead of another row.
+        let folded = if low && !large { rest.len() } else { 0 };
         let bands: Vec<_> = notices
             .iter()
             .take(shown)
-            .map(|kind| notice(*kind, band, &self.state, cx).into_any_element())
+            .map(|kind| notice(*kind, band, folded, &self.state, cx).into_any_element())
             .collect();
-        let rest = notices.get(shown..).unwrap_or_default();
-        let more = (all || (!large && !rest.is_empty())).then(|| self.more(rest, all, cx));
-        let status_height = text(15., cx) * 1.4 + px(18.);
+        let row = all || (!low && !large && !rest.is_empty());
+        let more = row.then(|| self.more(rest, all, cx));
+        let status_height = text(15., cx) * 1.4 + px(if tight { 10. } else { 18. });
         div()
             .id("main")
             .key_context("Main")
@@ -778,7 +794,7 @@ impl Render for MainView {
                         let height = if chips == 0 {
                             px(80.)
                         } else {
-                            Strip::height(chips, size.width, low && !notices.is_empty())
+                            Strip::height(chips, size.width, tight)
                         };
                         el.child(
                             self.strip.clone().cached(
@@ -793,7 +809,7 @@ impl Render for MainView {
                     .children(more)
                     .map(|el| {
                         if large {
-                            el.child(self.setup(&notices, cx))
+                            el.child(self.setup(&notices, low, cx))
                         } else {
                             el.child(
                                 self.chat
