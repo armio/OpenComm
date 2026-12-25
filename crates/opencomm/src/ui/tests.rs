@@ -929,6 +929,35 @@ fn a_device_that_disappeared_is_used_only_after_another_tap(cx: &mut TestAppCont
     assert_eq!(name.as_deref(), Some("X-USB"));
 }
 
+/// The question about a second that is missed is only true while something is heard, and the id stays
+/// beside it, because nothing else tells two inputs with one name apart.
+#[gpui::test]
+fn another_input_asks_for_a_second_tap_only_while_one_is_heard(cx: &mut TestAppContext) {
+    let device = |ui: &Ui| ui.backend.config().input.device.clone().unwrap();
+    for state in [
+        CaptureState::Stopped,
+        CaptureState::Starting,
+        CaptureState::Reconnecting,
+    ] {
+        let mut ui = open(Scene::Live, cx);
+        ui.backend.capture(|capture| capture.state = state);
+        ui.sheet(Some(Sheet::Settings(Tab::Input)));
+        ui.tap("device-1");
+        assert_eq!(device(&ui), "demo:x32", "{state:?}");
+    }
+    let mut ui = open(Scene::Live, cx);
+    assert_eq!(ui.capture(), CaptureState::Running);
+    ui.sheet(Some(Sheet::Settings(Tab::Input)));
+    let before = device(&ui);
+    ui.tap("device-1");
+    assert_eq!(device(&ui), before);
+    ui.wait(Duration::from_millis(500));
+    ui.tap("device-1");
+    assert_eq!(device(&ui), "demo:x32");
+    let ask = super::settings::question("Tap again.", Some("coreaudio:1"));
+    assert_eq!(ask, "Tap again.\ncoreaudio:1");
+}
+
 #[gpui::test]
 fn notifications_are_allowed_from_the_settings(cx: &mut TestAppContext) {
     let mut ui = open(Scene::FirstRun, cx);
@@ -2073,11 +2102,42 @@ fn the_other_input_with_the_name_is_offered_and_not_chosen(cx: &mut TestAppConte
     );
     // The way to the list, where the one that is left can be tapped, which nothing chosen can.
     ui.tap("notice-DeviceLost");
-    ui.tap("device-0");
-    ui.wait(Duration::from_millis(500));
+    // A long id wraps, and the text keeps its space to the border.
+    ui.state.update(&mut ui.cx, |state, cx| {
+        Arc::make_mut(&mut state.config).input.device = Some("demo:gone".repeat(20));
+        cx.notify();
+    });
+    ui.targets();
+    let [row, text] =
+        ["missing-input", "missing-input-text"].map(|name| ui.cx.debug_bounds(name).unwrap());
+    assert!(text.size.height > px(64.), "it does not wrap: {text:?}");
+    assert!(text.top() - row.top() >= px(8.), "{text:?} in {row:?}");
+    assert!(
+        row.bottom() - text.bottom() >= px(8.),
+        "{text:?} in {row:?}"
+    );
+    // Nothing is heard, so one tap is enough.
     ui.tap("device-0");
     let input = ui.backend.config().input.clone();
     assert_eq!(input.device.as_deref(), Some("demo:dvs"));
+    // As the app keeps it: the mark stays with the new choice. The chosen one is there, so nothing is
+    // missing, and the first one is not taken for it when only that one is back.
+    let chosen = |ui: &mut Ui, id: &str| {
+        ui.state.update(&mut ui.cx, |state, _| {
+            let input = &mut Arc::make_mut(&mut state.config).input;
+            (input.device, input.device_name_shared) = (Some(id.into()), true);
+        });
+    };
+    chosen(&mut ui, "demo:dvs");
+    assert_eq!(missing(&ui), None);
+    chosen(&mut ui, "demo:dvs-unplugged");
+    assert_eq!(missing(&ui), Some("Not connected"));
+    // The name alone does not say which one, also while only one is there.
+    chosen(&mut ui, "Dante Virtual Soundcard");
+    assert_eq!(
+        missing(&ui),
+        Some("Several inputs have this name. Choose one.")
+    );
 }
 
 /// The state of the capture is never cut in the floating window, also without a mark beside it.
@@ -2141,6 +2201,52 @@ fn every_state_is_whole_in_the_smallest_floating_window(cx: &mut TestAppContext)
                 });
                 let one_line = em * text.chars().count() as f32 <= shown.width;
                 assert_eq!(lines > 1., !one_line, "{place}: {shown:?}");
+            }
+        }
+    }
+}
+
+/// No word of a notice that takes the place of the state breaks in the floating window.
+#[gpui::test]
+fn no_word_breaks_in_the_smallest_floating_window(cx: &mut TestAppContext) {
+    for scene in [
+        Scene::Downloading,
+        Scene::NoModel,
+        Scene::ModelFailed,
+        Scene::MicDenied,
+        Scene::DeviceLost,
+        Scene::InUse,
+        Scene::CannotOpen,
+        Scene::SameName,
+        Scene::NoInput,
+        Scene::NoChannel,
+    ] {
+        let (backend, state) = start(scene, cx);
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| Overlay::new(state.clone(), cx));
+            Root::new(view, window, cx)
+        });
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(size(px(380.), px(180.)));
+        for language in ["en", "es"] {
+            configure(
+                &backend,
+                json!({ "ui": { "language": language, "font_scale": 1.6 } }),
+            );
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let (headline, text_size) = cx.read(|cx| {
+                let headline = super::notices::headline(state.read(cx), true, cx);
+                (headline, super::theme::text(15., cx))
+            });
+            if !headline.wrong {
+                continue;
+            }
+            let shown = cx.debug_bounds("overlay-notice").unwrap().size;
+            for word in headline.text.split(' ') {
+                // Bold letters are up to 0.66 of their size wide on average.
+                let width = text_size * (word.chars().count() as f32 * 0.66);
+                assert!(width <= shown.width, "{word:?}: {width:?} in {shown:?}");
             }
         }
     }

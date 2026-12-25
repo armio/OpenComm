@@ -242,7 +242,7 @@ strings! {
     short_log: "Not saving", "No se guarda";
     short_input: "No input", "Sin entrada";
     short_model: "No model", "Sin modelo";
-    short_downloading: "Model downloading", "Descargando modelo";
+    short_downloading: "Getting model", "Bajando modelo";
     short_model_failed: "Model failed", "Falla el modelo";
     short_behind: "{} s late", "{} s de atraso";
     fewer_problems: "Back to the log", "Volver al registro";

@@ -28,7 +28,7 @@ use opencomm_core::{
     },
     levels::Meters,
     model::ChannelIndex,
-    status::{McpHttpState, ModelBackend, ModelState, PermissionState, ProblemKind},
+    status::{CaptureState, McpHttpState, ModelBackend, ModelState, PermissionState, ProblemKind},
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
@@ -92,6 +92,11 @@ pub fn missing_input(state: &AppState, s: &'static Strings) -> Option<(String, &
         .or_else(|| state.capture.device_name.clone())
         .unwrap_or_else(|| wanted.to_owned());
     Some((name, why))
+}
+
+/// What the second tap on an input does. The id is all that tells two of the same name apart, so it stays.
+pub fn question(ask: &str, id: Option<&str>) -> String {
+    id.map_or_else(|| ask.into(), |id| format!("{ask}\n{id}"))
 }
 
 /// A word that a second tap removes.
@@ -669,13 +674,14 @@ impl SettingsView {
                 state.devices.find_input_device(wanted, name, shared).ok()
             })
             .map(|d| d.id.clone());
-        let running = state.capture.state.is_active();
+        // While nothing is heard, a change interrupts nothing.
+        let heard = state.capture.state == CaptureState::Running;
         let mut devices: Vec<AnyElement> = Vec::new();
         for (ix, device) in state.devices.inputs.iter().enumerate() {
             let selected = chosen.as_ref() == Some(&device.id);
             let id = device.id.clone();
             let name = device.name.clone();
-            let armed = state.is_armed(&Confirm::SwitchDevice(id.clone()));
+            let armed = heard && state.is_armed(&Confirm::SwitchDevice(id.clone()));
             let gone = state.is_armed(&Confirm::ForceDevice(id.clone()));
             let mut details = fill(
                 if device.channels == 1 {
@@ -693,8 +699,10 @@ impl SettingsView {
             // One of two may be the only one left, under the name of the one that is gone.
             let twin = config.input.device_name_shared
                 && config.input.device_name.as_ref() == Some(&device.name);
-            if twin || inputs.filter(|d| d.name == device.name).count() > 1 {
-                details += &format!(" · {}", device.id);
+            let shown_id = (twin || inputs.filter(|d| d.name == device.name).count() > 1)
+                .then_some(device.id.as_str());
+            if let Some(id) = shown_id {
+                details += &format!(" · {id}");
             }
             let tapped = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
                 if selected {
@@ -702,22 +710,22 @@ impl SettingsView {
                 }
                 this.act(cx, |state, cx| {
                     // Changing the input of a running show interrupts it.
-                    if !running || gone || state.confirm(Confirm::SwitchDevice(id.clone()), cx) {
+                    if !heard || gone || state.confirm(Confirm::SwitchDevice(id.clone()), cx) {
                         state.choose_input(id.clone(), name.clone(), cx);
                     }
                 });
             });
             let help = if gone {
-                s.device_force_confirm.into()
+                question(s.device_force_confirm, shown_id)
             } else if armed {
-                s.switch_device_confirm.into()
+                question(s.switch_device_confirm, shown_id)
             } else {
-                details.into()
+                details
             };
             devices.push(
                 choice(format!("device-{ix}"), selected, Some(Rc::new(tapped)))
                     .when(armed || gone, |el| el.border_color(color(theme::WARNING)))
-                    .child(label_block(device.name.clone(), Some(help), cx))
+                    .child(label_block(device.name.clone(), Some(help.into()), cx))
                     .into_any_element(),
             );
         }
@@ -736,13 +744,18 @@ impl SettingsView {
                     .w_full()
                     .min_h(px(64.))
                     .px_4()
+                    .py_2()
                     .gap_4()
                     .rounded(kit::RADIUS)
                     .border_2()
                     .border_color(color(theme::WARNING))
                     .bg(color(theme::CARD))
+                    .debug_selector(|| "missing-input".into())
                     .child(icon(IconName::TriangleAlert, 28., color(theme::WARNING)))
-                    .child(label_block(name, Some(why.into()), cx))
+                    .child(
+                        label_block(name, Some(why.into()), cx)
+                            .debug_selector(|| "missing-input-text".into()),
+                    )
                     .into_any_element(),
             );
         }
