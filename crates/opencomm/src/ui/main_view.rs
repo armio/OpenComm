@@ -27,6 +27,10 @@ use opencomm_core::{
 use std::time::Duration;
 
 const FLASH_FADE: f32 = 300.;
+/// A status line as wide as this, at the normal text size, has room for the session.
+const ROOMY: f32 = 740.;
+/// A window lower than this keeps its room for the log.
+const LOW: f32 = 700.;
 
 /// The colored frame around the window on an alert. Its own entity, so that its animation renders
 /// nothing else.
@@ -98,6 +102,16 @@ impl Render for Flash {
     }
 }
 
+/// Seconds of delay for the status line. While text waits, the last message tells nothing: then it is
+/// the number of the band.
+pub fn shown_delay(behind: bool, latency_ms: Option<u32>, oldest_wait_ms: u32) -> Option<String> {
+    if behind {
+        (oldest_wait_ms >= 1000).then(|| (oldest_wait_ms / 1000).to_string())
+    } else {
+        latency_ms.map(|ms| format!("{:.1}", f64::from(ms) / 1000.))
+    }
+}
+
 /// Model, queue, session and agents. Its own entity because of the running clock.
 struct StatusLine {
     state: Entity<AppState>,
@@ -161,17 +175,13 @@ impl Render for StatusLine {
                 format!("{}: {}", m.name, fill(s.model_downloading, &[&percent]))
             });
         let mut work = fill(s.status_queue, &[&state.queue.depth.to_string()]);
-        // What waits now can be later than the last message was.
-        let wait = behind.then_some(state.queue.oldest_wait_ms);
-        if let Some(ms) = state.latency_ms.max(wait) {
+        let wait = state.queue.oldest_wait_ms;
+        if let Some(seconds) = shown_delay(behind, state.latency_ms, wait) {
             work += "  ·  ";
-            work += &fill(
-                s.status_latency,
-                &[&format!("{:.1}", f64::from(ms) / 1000.)],
-            );
+            work += &fill(s.status_latency, &[&seconds]);
         }
         // A narrow window has no room for all of it. The session is in the settings too.
-        let roomy = window.viewport_size().width > theme::text(740., cx);
+        let roomy = window.viewport_size().width > theme::text(ROOMY, cx);
         let session = state.session.as_ref().filter(|_| roomy).map(|session| {
             let elapsed = i18n::elapsed(session.started_at);
             let title = (!session.title.is_empty()).then(|| format!("{}  ·", session.title));
@@ -219,12 +229,13 @@ impl Render for StatusLine {
             .children(session.map(|(title, elapsed)| {
                 // The time stays whole when the title has to give way.
                 row()
+                    .debug_selector(|| "status-session".into())
                     .min_w_0()
                     .gap_2()
                     .children(title.map(|title| div().min_w_0().truncate().child(title)))
                     .child(div().flex_shrink_0().child(elapsed))
             }))
-            .child(part(tint, agents.into()))
+            .child(part(tint, agents.into()).debug_selector(|| "status-agents".into()))
     }
 }
 
@@ -238,6 +249,8 @@ pub struct MainView {
     sheet: Option<(Sheet, AnyView)>,
     /// The channel inside the open sheet, which can hold a name that is not saved yet.
     channel: Option<Entity<ChannelView>>,
+    /// The same for the settings.
+    settings: Option<Entity<SettingsView>>,
     setup_pan: PanState,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -247,6 +260,11 @@ impl MainView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = this.update(cx, |this, cx| this.settle(cx));
+            true
+        });
         let subscriptions = vec![
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.follow_sheet(window, cx);
@@ -270,12 +288,23 @@ impl MainView {
             state,
             sheet: None,
             channel: None,
+            settings: None,
             setup_pan: PanState::default(),
             focus,
             _subscriptions: subscriptions,
         };
         this.follow_sheet(window, cx);
         this
+    }
+
+    /// Saves what is typed and not saved, before the window goes away.
+    pub fn settle(&mut self, cx: &mut Context<Self>) {
+        if let Some(channel) = self.channel.take() {
+            channel.update(cx, |channel, cx| channel.save_name(cx));
+        }
+        if let Some(settings) = self.settings.take() {
+            settings.update(cx, |settings, cx| settings.settle(cx));
+        }
     }
 
     /// Creates the view of a sheet when it opens and drops it when it closes.
@@ -285,9 +314,12 @@ impl MainView {
         if wanted == current {
             return;
         }
-        // However the sheet was closed: a typed name is meant.
-        if let Some(channel) = self.channel.take() {
-            channel.update(cx, |channel, cx| channel.save_name(cx));
+        // However the sheet was closed: what was typed is meant. Another tab keeps it.
+        if !matches!(
+            (wanted, current),
+            (Some(Sheet::Settings(_)), Some(Sheet::Settings(_)))
+        ) {
+            self.settle(cx);
         }
         let state = self.state.clone();
         self.sheet = match (wanted, self.sheet.take()) {
@@ -302,6 +334,7 @@ impl MainView {
             }
             (Some(sheet @ Sheet::Settings(_)), _) => {
                 let view = cx.new(|cx| SettingsView::new(state, window, cx));
+                self.settings = Some(view.clone());
                 Some((sheet, view.into()))
             }
             (Some(sheet @ Sheet::Channel(channel, _)), _) => {
@@ -344,27 +377,21 @@ impl MainView {
     fn bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = t(cx);
         let state = self.state.read(cx);
-        let (tint, name, label) = match state.capture.state {
-            CaptureState::Stopped => (theme::MUTED_TEXT, IconName::MicOff, s.state_stopped),
-            CaptureState::Starting => (theme::WARNING, IconName::Mic, s.state_starting),
-            CaptureState::Running if state.is_behind() => {
-                (theme::WARNING, IconName::ClockAlert, s.state_behind)
-            }
-            CaptureState::Running => (theme::ACCENT, IconName::Mic, s.state_running),
-            CaptureState::Reconnecting => (theme::WARNING, IconName::Unplug, s.state_reconnecting),
-        };
+        let (tint, name, label) = notices::capture_state(state, s);
         let capture = &state.capture;
-        let mut device = match (&capture.device_name, &state.config.input.device) {
+        let device = match (&capture.device_name, &state.config.input.device) {
             (Some(name), _) | (None, Some(name)) => name.clone(),
             (None, None) if capture.device.is_some() => capture.device.clone().unwrap_or_default(),
             (None, None) => s.no_input_device.into(),
         };
+        let mut format = None;
         if let (Some(rate), Some(channels)) = (capture.sample_rate_hz, capture.device_channels) {
-            device += " · ";
-            device += &fill(
+            format = Some(fill(
                 s.device_format,
                 &[&i18n::kilohertz(rate), &channels.to_string()],
-            );
+            ));
+        } else if capture.state == CaptureState::Starting && capture.slow {
+            format = Some(s.slow_help.into());
         }
         let muted = state.config.alerts.muted;
         let overlay = state.config.ui.compact_overlay;
@@ -399,19 +426,20 @@ impl MainView {
                                 div()
                                     .truncate()
                                     .text_size(text(if narrow { 16. } else { 18. }, cx))
-                                    .line_height(relative(1.3))
+                                    .line_height(relative(1.2))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(color(tint))
                                     .child(label),
                             )
-                            .child(
+                            // The name and the format each have their line: together they are cut.
+                            .children([Some(device), format].into_iter().flatten().map(|line| {
                                 div()
                                     .truncate()
                                     .text_size(text(15., cx))
-                                    .line_height(relative(1.3))
+                                    .line_height(relative(1.2))
                                     .text_color(color(theme::SOFT_TEXT))
-                                    .child(device),
-                            ),
+                                    .child(line)
+                            })),
                     ),
             )
             .child(
@@ -489,7 +517,9 @@ impl MainView {
         div()
             .flex_shrink_0()
             .w_full()
-            .p(px(10.))
+            .p(kit::GAP)
+            // The band above has its own distance, and the row belongs to it.
+            .when(!all, |el| el.pt_0().bg(color(theme::SURFACE)))
             .child(
                 kit::target("more-problems", kit::TARGET)
                     .role(Role::Button)
@@ -497,7 +527,7 @@ impl MainView {
                     .w_full()
                     .px_3()
                     .gap_3()
-                    .bg(color(theme::SURFACE))
+                    .bg(color(theme::CARD))
                     .active(|s| s.bg(color(theme::PRESSED)))
                     .text_size(text(15., cx))
                     .child(icon(
@@ -521,7 +551,7 @@ impl MainView {
     fn setup(&self, notices: &[Notice], cx: &mut Context<Self>) -> AnyElement {
         let cards = notices
             .iter()
-            .map(|kind| notice(*kind, true, &self.state, cx).into_any_element());
+            .map(|kind| notice(*kind, notices::Size::Large, &self.state, cx).into_any_element());
         let list = div().id("setup").size_full().overflow_y_scroll().child(
             kit::column()
                 .w_full()
@@ -630,7 +660,7 @@ impl MainView {
             return None;
         }
         // A low window keeps its room for the log.
-        let low = window.viewport_size().height < px(700.);
+        let low = window.viewport_size().height < px(LOW);
         let toasts: Vec<_> = state
             .toasts
             .iter()
@@ -701,19 +731,26 @@ impl Render for MainView {
         let fresh = state.log.read(cx).len() == 0;
         // The strip offers channels, which has no use before there is an input.
         let strip = state.has_input();
-        let all = state.all_notices && notices.len() > MAX_BANDS;
+        let low = size.height < px(LOW);
+        let most = if low { 1 } else { MAX_BANDS };
+        let all = state.all_notices && !notices.is_empty();
         let large = all || (fresh && !notices.is_empty());
         let shown = if large {
             0
-        } else if notices.len() > MAX_BANDS {
+        } else if notices.len() > most {
             1
         } else {
             notices.len()
         };
+        let band = if low && size.width < theme::text(900., cx) {
+            notices::Size::Words
+        } else {
+            notices::Size::Band
+        };
         let bands: Vec<_> = notices
             .iter()
             .take(shown)
-            .map(|kind| notice(*kind, false, &self.state, cx).into_any_element())
+            .map(|kind| notice(*kind, band, &self.state, cx).into_any_element())
             .collect();
         let rest = notices.get(shown..).unwrap_or_default();
         let more = (all || (!large && !rest.is_empty())).then(|| self.more(rest, all, cx));
@@ -741,7 +778,7 @@ impl Render for MainView {
                         let height = if chips == 0 {
                             px(80.)
                         } else {
-                            Strip::height(chips, size.width)
+                            Strip::height(chips, size.width, low && !notices.is_empty())
                         };
                         el.child(
                             self.strip.clone().cached(

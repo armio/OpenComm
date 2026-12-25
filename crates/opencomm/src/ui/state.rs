@@ -43,8 +43,9 @@ pub const CONFIRM_REST: Duration = Duration::from_millis(300);
 pub const MAX_BANDS: usize = 2;
 const POLL: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 256;
-/// Messages read back when the window opens, in pages of the largest size the API allows.
-const HISTORY: u64 = 5_000;
+/// Speech can begin a little before the session that it is saved in.
+const BEFORE_SESSION_MS: i64 = 5 * 60 * 1000;
+/// Stored messages are read in pages of the largest size the API allows.
 const PAGE: u32 = opencomm_core::api::MAX_TRANSCRIPT_LIMIT;
 
 /// Actions that need two deliberate taps.
@@ -61,6 +62,7 @@ pub enum Confirm {
     RemoveAlias(String, String),
     RemoveWord(String),
     NewSession,
+    RestoreConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +133,9 @@ impl Notice {
             Self::MicrophoneDenied | Self::MicrophoneRestricted => 0,
             Self::Problem(ProblemKind::AudioDriver) => 1,
             Self::DeviceLost | Self::Problem(ProblemKind::InputDevice) => 2,
-            Self::Problem(ProblemKind::Capture) => 3,
+            Self::Problem(
+                ProblemKind::Capture | ProblemKind::NoInputDevice | ProblemKind::NoChannels,
+            ) => 3,
             Self::Problem(ProblemKind::Log) => 4,
             Self::ConfigInvalid => 5,
             Self::ChooseInput | Self::ChooseChannels => 6,
@@ -143,7 +147,7 @@ impl Notice {
             Self::Problem(ProblemKind::TranscriptionBehind) => 8,
             Self::Problem(ProblemKind::ModelOnProcessor) => 9,
             Self::Problem(ProblemKind::Socket) => 10,
-            Self::Problem(ProblemKind::Clips) => 11,
+            Self::Problem(ProblemKind::Clips | ProblemKind::TextFiles) => 11,
             Self::Problem(ProblemKind::Sound) => 12,
             Self::Problem(ProblemKind::Download) => 13,
         }
@@ -157,6 +161,7 @@ impl Notice {
                 ProblemKind::ModelOnProcessor
                     | ProblemKind::Socket
                     | ProblemKind::Clips
+                    | ProblemKind::TextFiles
                     | ProblemKind::Sound
                     | ProblemKind::Download
             )
@@ -184,12 +189,16 @@ pub struct AppState {
     pub problems: Vec<Problem>,
     /// Problems that the user has taken off the screen, until they begin again.
     hidden: Vec<(ProblemKind, DateTime<Utc>)>,
-    /// The user looks at all problems instead of the log.
+    /// The user looks at the problems in full instead of the log.
     pub all_notices: bool,
+    /// How many there were at the last change.
+    known_notices: usize,
     pub mcp: McpHttpStatus,
     pub permissions: Permissions,
     pub latency_ms: Option<u32>,
     pub sheet: Option<Sheet>,
+    /// Typed for the next session, which only its button starts.
+    pub session_title: String,
     pub toasts: Vec<Toast>,
     next_toast: u64,
     armed: Option<(Confirm, std::time::Instant, Task<()>)>,
@@ -249,10 +258,12 @@ impl AppState {
             problems: Vec::new(),
             hidden: Vec::new(),
             all_notices: false,
+            known_notices: 0,
             mcp: McpHttpStatus::default(),
             permissions: Permissions::default(),
             latency_ms: None,
             sheet: None,
+            session_title: String::new(),
             toasts: Vec::new(),
             next_toast: 0,
             armed: None,
@@ -302,7 +313,7 @@ impl AppState {
 
     /// Replaces a whole list. Refused when somebody else changed the configuration meanwhile, so an
     /// edit by an agent is never undone by accident.
-    fn patch_list(&mut self, patch: Value, cx: &mut Context<Self>) {
+    pub fn patch_list(&mut self, patch: Value, cx: &mut Context<Self>) {
         self.update_config(patch, Some(self.config.revision()), cx);
     }
 
@@ -415,7 +426,10 @@ impl AppState {
         self.permissions = status.permissions;
         self.forget_solved();
         if other_session {
-            self.load_history(status.last_message_id.saturating_sub(HISTORY), cx);
+            // From its start and by time: ids can jump, so an id minus a count means nothing.
+            let start = self.session.as_ref().map(|s| s.started_at);
+            let start = start.map(|start| start.timestamp_millis() - BEFORE_SESSION_MS);
+            self.load_history(0, start, cx);
         }
         if changed {
             cx.notify();
@@ -423,9 +437,10 @@ impl AppState {
     }
 
     /// Reads stored messages of the current session, page by page.
-    fn load_history(&mut self, since: MessageId, cx: &mut Context<Self>) {
+    fn load_history(&mut self, since: MessageId, since_ms: Option<i64>, cx: &mut Context<Self>) {
         let query = TranscriptQuery {
             since_id: Some(since),
+            since_ms,
             limit: Some(PAGE),
             ..Default::default()
         };
@@ -442,7 +457,7 @@ impl AppState {
                 this.log
                     .update(cx, |log, cx| log.edit(cx, |log| log.load(messages)));
                 if reply.has_more && reply.next_since_id > since {
-                    this.load_history(reply.next_since_id, cx);
+                    this.load_history(reply.next_since_id, since_ms, cx);
                 }
             },
         );
@@ -464,11 +479,14 @@ impl AppState {
         cx.notify();
     }
 
-    /// The list of all problems closes when few are left, and does not open again by itself.
+    /// The list of all problems closes when one is solved and few are left, and does not open again
+    /// by itself.
     fn forget_solved(&mut self) {
-        if self.all_notices && self.notices().len() <= MAX_BANDS {
+        let count = self.notices().len();
+        if count == 0 || (count < self.known_notices && count <= MAX_BANDS) {
             self.all_notices = false;
         }
+        self.known_notices = count;
     }
 
     fn apply_one(&mut self, event: AppEvent, cx: &mut Context<Self>) {
@@ -543,7 +561,7 @@ impl AppState {
                 });
                 self.config = self.backend.config();
                 theme::install(Look::from_config(&self.config), cx);
-                self.load_history(last, cx);
+                self.load_history(last, None, cx);
                 self.refresh_status(cx);
                 self.refresh_models(cx);
                 cx.emit(UiEvent::ConfigChanged);
@@ -609,7 +627,61 @@ impl AppState {
 
     pub fn toggle_muted(&mut self, cx: &mut Context<Self>) {
         let muted = !self.config.alerts.muted;
-        self.send(Request::SetAlertsMuted(SetAlertsMuted { muted }), cx);
+        self.request(
+            Request::SetAlertsMuted(SetAlertsMuted { muted }),
+            cx,
+            move |this, result: Result<UpdateReply, _>, cx| match result {
+                Ok(reply) => this.tell_muted(muted, &reply, cx),
+                Err(error) => this.show_error(&error, cx),
+            },
+        );
+    }
+
+    /// What stays on while the alerts are muted, and whether the file knows about it.
+    fn tell_muted(&mut self, muted: bool, reply: &UpdateReply, cx: &mut Context<Self>) {
+        let s = t(cx);
+        let not_saved = if self.issues.is_empty() {
+            let mut warnings = reply.warnings.iter();
+            let warning = warnings.find(|w| w.starts_with("alerts.muted"));
+            warning.map(|w| SharedString::from(w.clone()))
+        } else {
+            Some(s.muted_not_saved.into())
+        };
+        if !muted {
+            if let Some(detail) = not_saved {
+                self.toast(s.unmuted, Some(detail), cx);
+            }
+            return;
+        }
+        let title = if self.config.alerts.visual {
+            s.muted_title
+        } else {
+            s.muted_no_flash
+        };
+        let detail = not_saved.unwrap_or_else(|| s.muted_body.into());
+        self.toast(title, Some(detail), cx);
+    }
+
+    /// Writes the settings in use to `config.toml`. The backend keeps the broken file as a copy.
+    pub fn restore_config(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm(Confirm::RestoreConfig, cx) {
+            return;
+        }
+        self.request(
+            Request::RestoreConfigFile,
+            cx,
+            |this, result: Result<UpdateReply, _>, cx| match result {
+                Ok(reply) => {
+                    let s = t(cx);
+                    let copy = reply.backup.as_deref().map(|path| {
+                        let name = path.file_name().unwrap_or(path.as_os_str());
+                        fill(s.config_backup, &[&name.to_string_lossy()]).into()
+                    });
+                    this.toast(s.config_restored, copy, cx);
+                }
+                Err(error) => this.show_error(&error, cx),
+            },
+        );
     }
 
     /// `steps` of 10 percent.
@@ -636,7 +708,7 @@ impl AppState {
 
     /// Something else is drawn where the log would be.
     pub fn log_is_covered(&self) -> bool {
-        self.sheet.is_some() || (self.all_notices && self.notices().len() > MAX_BANDS)
+        self.sheet.is_some() || (self.all_notices && !self.notices().is_empty())
     }
 
     pub fn show_all_notices(&mut self, all: bool, cx: &mut Context<Self>) {
@@ -857,7 +929,7 @@ impl AppState {
         self.push_toast(true, title, Some(detail.into()), cx);
     }
 
-    fn push_toast(
+    pub fn push_toast(
         &mut self,
         error: bool,
         title: impl Into<SharedString>,
@@ -943,7 +1015,10 @@ impl AppState {
         for problem in &self.problems {
             // The same thing is never shown twice.
             let told = match problem.kind {
-                ProblemKind::InputDevice => true,
+                // The capture state has a notice, and so has everything that is not chosen yet.
+                ProblemKind::InputDevice | ProblemKind::NoInputDevice | ProblemKind::NoChannels => {
+                    true
+                }
                 ProblemKind::Capture => !microphone || lost || stuck || !self.has_input(),
                 ProblemKind::Model => model.is_some(),
                 ProblemKind::Download => model == Some(Notice::ModelFailed),

@@ -582,23 +582,21 @@ fn each_problem_offers_its_way_out(cx: &mut TestAppContext) {
     assert!(lost.targets().keys().any(|id| id.starts_with("message-")));
 }
 
+/// Missing a keyword costs more than one mark too many, and the tag tells that the text is a guess.
 #[gpui::test]
-fn an_unclear_message_never_looks_like_a_keyword(cx: &mut TestAppContext) {
+fn an_unclear_message_shows_its_keyword_and_its_tag(cx: &mut TestAppContext) {
     let ui = open(Scene::Live, cx);
     ui.state.read_with(&ui.cx, |state, cx| {
         let log = state.log.read(cx);
         let mut messages = (1..=log.last_id()).filter_map(|id| log.message(id));
         let unclear = messages.find(|m| m.unclear).unwrap();
-        let mut unclear = (**unclear).clone();
-        // Even when a backend sends the positions anyway.
-        unclear.keywords = vec![opencomm_core::model::KeywordHit {
-            keyword: "playback".into(),
-            start: 17,
-            end: 25,
-        }];
-        assert!(!super::chat::has_keyword(&unclear));
-        unclear.unclear = false;
-        assert!(super::chat::has_keyword(&unclear));
+        assert_eq!(unclear.keywords[0].keyword, "playback");
+        assert!(super::chat::has_keyword(unclear));
+        // Without a text there is nothing to mark, whatever a backend sends.
+        let mut nothing = (**unclear).clone();
+        nothing.text = String::new();
+        assert!(nothing.not_understood());
+        assert!(!super::chat::has_keyword(&nothing));
     });
 }
 
@@ -955,4 +953,460 @@ fn the_smallest_overlay_still_shows_the_newest_message(cx: &mut TestAppContext) 
         "{shown:?}"
     );
     assert!(shown.left() < px(20.), "in the visible column: {shown:?}");
+}
+
+fn name_channels(ui: &Ui, count: u16) {
+    let channels: Vec<_> = (1..=count)
+        .map(|n| json!({ "index": n, "name": format!("Canal de producción {n}") }))
+        .collect();
+    configure(&ui.backend, json!({ "channels": channels }));
+}
+
+const OUTSIDE: Point<Pixels> = point(px(30.), px(400.));
+
+/// Nobody typed anything, so closing the sheet may not write an old name over a new one.
+#[gpui::test]
+fn a_rename_by_an_agent_survives_an_open_sheet(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    let rename = |ui: &Ui, name: &str| {
+        let mut channels = json!(ui.backend.config().channels);
+        channels[1]["name"] = json!(name);
+        configure(&ui.backend, json!({ "channels": channels }));
+    };
+    ui.sheet(Some(Sheet::Channel(channel(2), None)));
+    rename(&ui, "Agente SM");
+    ui.tap("sheet-close");
+    assert_eq!(channel_name(&ui, 2).unwrap(), "Agente SM");
+
+    // The field that nobody touched shows the new name.
+    ui.sheet(Some(Sheet::Channel(channel(2), None)));
+    rename(&ui, "SM");
+    ui.cx.run_until_parked();
+    type_into(&mut ui, "channel-name", "x");
+    ui.tap("sheet-close");
+    assert_eq!(channel_name(&ui, 2).unwrap().len(), 3);
+}
+
+#[gpui::test]
+fn what_was_typed_in_the_settings_survives_the_end_of_the_sheet(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.cx.simulate_resize(size(px(1180.), px(2600.)));
+    let closed = |ui: &mut Ui, tab, field: &str, text: &str| {
+        ui.sheet(Some(Sheet::Settings(tab)));
+        if field == "alias-field" {
+            ui.tap("aliases-0");
+        }
+        type_into(ui, field, text);
+        ui.cx.simulate_click(OUTSIDE, Modifiers::default());
+        ui.cx.run_until_parked();
+        assert_eq!(ui.state.read_with(&ui.cx, |state, _| state.sheet), None);
+    };
+    closed(&mut ui, Tab::Alerts, "keyword-field", "wedge");
+    let config = ui.backend.config();
+    assert_eq!(config.alerts.keywords.last().unwrap().word, "wedge");
+    closed(&mut ui, Tab::Alerts, "alias-field", "foj");
+    let config = ui.backend.config();
+    assert_eq!(config.alerts.keywords[0].aliases.last().unwrap(), "foj");
+    closed(&mut ui, Tab::Transcription, "vocabulary-field", "wedgito");
+    let config = ui.backend.config();
+    assert_eq!(config.transcription.vocabulary.last().unwrap(), "wedgito");
+    // The title starts nothing by itself, and is there again.
+    let session = |ui: &Ui| {
+        let session = ui.state.read_with(&ui.cx, |state, _| state.session.clone());
+        session.unwrap()
+    };
+    let before = session(&ui);
+    closed(&mut ui, Tab::Session, "session-title", "Gala");
+    assert_eq!(session(&ui).id, before.id);
+    ui.sheet(Some(Sheet::Settings(Tab::Session)));
+    ui.tap("session-new");
+    ui.wait(Duration::from_millis(500));
+    ui.tap("session-new");
+    assert_eq!(session(&ui).title, "Gala");
+
+    let toasts = |ui: &Ui| ui.state.read_with(&ui.cx, |state, _| state.toasts.clone());
+    ui.wait(Duration::from_secs(20));
+    let port = ui.backend.config().mcp.port;
+    // The new text goes behind the old one.
+    closed(&mut ui, Tab::Agents, "port-field", "9");
+    assert_eq!(ui.backend.config().mcp.port, port);
+    assert!(toasts(&ui).iter().any(|toast| toast.error));
+    ui.wait(Duration::from_secs(20));
+    ui.sheet(Some(Sheet::Settings(Tab::Agents)));
+    ui.tap("port-free");
+    ui.cx.simulate_click(OUTSIDE, Modifiers::default());
+    ui.cx.run_until_parked();
+    assert_ne!(ui.backend.config().mcp.port, port);
+    assert!(toasts(&ui).is_empty());
+}
+
+#[gpui::test]
+fn what_was_typed_survives_the_end_of_the_window(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.sheet(Some(Sheet::Channel(channel(2), None)));
+    type_into(&mut ui, "channel-name", "x");
+    let before = channel_name(&ui, 2).unwrap();
+    ui.cx.simulate_close();
+    ui.cx.run_until_parked();
+    let after = channel_name(&ui, 2).unwrap();
+    assert_eq!(after.len(), before.len() + 1, "{after:?}");
+}
+
+/// The height of the messages on the screen, from the first to the last.
+fn log_height(ui: &mut Ui) -> f32 {
+    let rows = ui.targets().into_iter();
+    let rows: Vec<_> = rows
+        .filter(|(id, row)| id.starts_with("message-") && !row.visible.is_empty())
+        .map(|(_, row)| row.visible)
+        .collect();
+    let top = rows
+        .iter()
+        .map(|row| row.top().as_f32())
+        .fold(f32::MAX, f32::min);
+    let bottom = rows
+        .iter()
+        .map(|row| row.bottom().as_f32())
+        .fold(0., f32::max);
+    (bottom - top).max(0.)
+}
+
+#[gpui::test]
+fn many_channels_and_problems_leave_room_for_the_log(cx: &mut TestAppContext) {
+    use ProblemKind::*;
+    let mut ui = open(Scene::Live, cx);
+    name_channels(&ui, 64);
+    let kinds = [
+        Download,
+        Sound,
+        Clips,
+        Socket,
+        ModelOnProcessor,
+        TextFiles,
+        Model,
+        Log,
+        AudioDriver,
+    ];
+    let mut problems = String::new();
+    let mut cramped = Vec::new();
+    for (width, height) in [(760., 520.), (1024., 600.), (1024., 768.), (1180., 780.)] {
+        for (language, scale) in [("en", 0.8), ("es", 1.0), ("es", 1.6)] {
+            for count in [0, 1, 2, 9] {
+                let extent = size(px(width), px(height));
+                configure(
+                    &ui.backend,
+                    json!({ "ui": { "language": language, "font_scale": scale } }),
+                );
+                ui.cx.simulate_resize(extent);
+                ui.backend.trouble(&kinds[kinds.len() - count..]);
+                let place = format!("{width}x{height} {language} {scale} with {count} problems");
+                let targets = ui.targets();
+                problems += &check(&targets, extent, &place);
+                let room = log_height(&mut ui);
+                println!("{place}: {room} px");
+                // About two rows of normal text, one of the largest.
+                if room < 100. {
+                    cramped.push(format!("{place}: {room} px"));
+                }
+            }
+        }
+    }
+    // A small window has no room for the buttons beside the words. One tap shows them.
+    ui.cx.simulate_resize(size(px(760.), px(520.)));
+    assert!(!ui.shows("notice-Log"));
+    ui.backend.trouble(&[Log]);
+    ui.tap("details-Log");
+    assert!(ui.shows("notice-Log"));
+    ui.tap("more-problems");
+    assert!(!ui.shows("notice-Log"));
+    assert!(problems.is_empty(), "{problems}");
+    assert!(cramped.is_empty(), "{cramped:#?}");
+}
+
+#[gpui::test]
+fn muting_says_that_the_flash_stays(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.tap("mute");
+    let toasts = ui.state.read_with(&ui.cx, |state, _| state.toasts.clone());
+    assert_eq!(toasts.len(), 1);
+    assert!(toasts[0].title.contains("flash"), "{toasts:?}");
+}
+
+#[gpui::test]
+fn another_spelling_keeps_an_exact_keyword_exact(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.cx.simulate_resize(size(px(1180.), px(2600.)));
+    configure(
+        &ui.backend,
+        json!({ "alerts": { "keywords": [{ "word": "go", "aliases": [], "exact": true }] } }),
+    );
+    ui.sheet(Some(Sheet::Settings(Tab::Alerts)));
+    ui.tap("aliases-0");
+    type_into(&mut ui, "alias-field", "gou");
+    ui.tap("alias-add");
+    let keyword = ui.backend.config().alerts.keywords[0].clone();
+    assert_eq!(keyword.aliases, ["gou"]);
+    assert!(keyword.exact);
+}
+
+/// The user may see nothing but the overlay, and "Listening" is no answer while messages are lost.
+#[gpui::test]
+fn the_overlay_tells_what_is_wrong(cx: &mut TestAppContext) {
+    let (backend, state) = start(Scene::Live, cx);
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Overlay::new(state.clone(), cx));
+        Root::new(view, window, cx)
+    });
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let headline = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.read(|cx| super::notices::headline(state.read(cx), cx))
+    };
+    assert_eq!(headline(cx), None);
+
+    backend.trouble(&[ProblemKind::Sound, ProblemKind::Log]);
+    let (tint, title) = headline(cx).unwrap();
+    assert_eq!(tint, super::theme::DANGER);
+    assert_eq!(title, "Messages are not being saved");
+    // The smallest window shows it whole, and the bar stays large enough for a finger.
+    for (language, scale) in [("en", 0.8), ("es", 1.0), ("es", 1.6)] {
+        configure(
+            &backend,
+            json!({ "ui": { "language": language, "font_scale": scale } }),
+        );
+        for extent in [size(px(380.), px(180.)), size(px(520.), px(260.))] {
+            cx.simulate_resize(extent);
+            audit::clear();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let targets = audit::targets();
+            let place = format!("{extent:?} {language} {scale}");
+            let problems = check(&targets, extent, &place);
+            assert!(problems.is_empty(), "{problems}");
+            assert!(cx.debug_bounds("overlay-notice").is_some(), "{place}");
+            assert!(
+                targets["overlay-drag"].bounds.size.width > px(100.),
+                "{place}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn the_status_line_leaves_out_the_session_before_it_is_cut(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    for (language, scale) in [("en", 0.8), ("es", 1.0), ("es", 1.6)] {
+        configure(
+            &ui.backend,
+            json!({ "ui": { "language": language, "font_scale": scale } }),
+        );
+        for width in [760., 1024., 1180., 1920.] {
+            ui.cx.simulate_resize(size(px(width), px(780.)));
+            ui.cx.update(|window, _| window.refresh());
+            ui.cx.run_until_parked();
+            let place = format!("{width} {language} {scale}");
+            let agents = ui.cx.debug_bounds("status-agents").unwrap();
+            assert!(agents.right() <= px(width), "{place}: {agents:?}");
+            if let Some(session) = ui.cx.debug_bounds("status-session") {
+                assert!(session.size.width >= px(60.), "{place}: {session:?}");
+                assert!(session.right() <= agents.left(), "{place}");
+            }
+        }
+    }
+    let session = |ui: &mut Ui, width: f32| {
+        ui.cx.simulate_resize(size(px(width), px(780.)));
+        ui.cx.run_until_parked();
+        ui.cx.debug_bounds("status-session").is_some()
+    };
+    assert!(session(&mut ui, 1920.));
+    assert!(!session(&mut ui, 760.));
+}
+
+#[gpui::test]
+fn the_status_line_and_the_band_tell_the_same_delay(cx: &mut TestAppContext) {
+    let ui = open(Scene::Overloaded, cx);
+    let (latency, wait) = ui.state.read_with(&ui.cx, |state, _| {
+        (state.latency_ms, state.queue.oldest_wait_ms)
+    });
+    // The last message was later than what waits now, and only one of them is a number to show.
+    assert_eq!(
+        super::main_view::shown_delay(true, latency, wait).as_deref(),
+        Some("11")
+    );
+    assert_eq!(
+        super::main_view::shown_delay(true, Some(29_000), 10_400).as_deref(),
+        Some("10")
+    );
+    assert_eq!(super::main_view::shown_delay(true, Some(29_000), 0), None);
+    assert_eq!(
+        super::main_view::shown_delay(false, Some(1_240), 0).as_deref(),
+        Some("1.2")
+    );
+    let title = ui
+        .cx
+        .read(|cx| super::notices::headline(ui.state.read(cx), cx).unwrap().1);
+    assert_eq!(title, "The text is 11 s late");
+}
+
+/// A session goes on after its log was damaged, and then its ids jump.
+#[gpui::test]
+fn the_history_has_all_messages_also_when_the_ids_jump(cx: &mut TestAppContext) {
+    let backend = Arc::new(DemoBackend::still(Scene::Live));
+    backend.jump_ids(3);
+    let app: Arc<dyn AppBackend> = backend;
+    let state = cx.update(|cx| {
+        gpui_component::init(cx);
+        let paths = AppPaths::under(Path::new("/demo"));
+        cx.new(|cx| AppState::new(app, Arc::new(DemoPlatform), paths, cx))
+    });
+    cx.run_until_parked();
+    state.read_with(cx, |state, cx| {
+        let count = state.session.as_ref().unwrap().message_count;
+        assert_eq!(state.log.read(cx).len() as u64, count);
+    });
+}
+
+#[gpui::test]
+fn a_broken_file_is_replaced_only_after_two_taps(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::ConfigError, cx);
+    let issues = |ui: &Ui| ui.state.read_with(&ui.cx, |state, _| state.issues.len());
+    let toasts = |ui: &Ui| ui.state.read_with(&ui.cx, |state, _| state.toasts.clone());
+    // Muting works, and says that the file does not know it.
+    ui.tap("mute");
+    assert!(ui.backend.config().alerts.muted);
+    let detail = toasts(&ui).last().unwrap().detail.clone().unwrap();
+    assert!(detail.contains("config.toml"), "{detail}");
+
+    let before = issues(&ui);
+    assert!(before > 0);
+    ui.tap("other-ConfigInvalid");
+    assert_eq!(issues(&ui), before);
+    ui.wait(Duration::from_millis(500));
+    ui.tap("other-ConfigInvalid");
+    assert_eq!(issues(&ui), 0);
+    assert!(!ui.shows("other-ConfigInvalid"));
+    let detail = toasts(&ui).last().unwrap().detail.clone().unwrap();
+    assert!(detail.contains(".toml"), "the copy has a name: {detail}");
+}
+
+#[gpui::test]
+fn a_lost_input_has_one_band_that_tells_the_reason(cx: &mut TestAppContext) {
+    use opencomm_core::status::DeviceFailure::*;
+    let ui = open(Scene::DeviceLost, cx);
+    let mut titles = Vec::new();
+    for failure in [NotConnected, CannotOpen, NoAudio] {
+        ui.backend
+            .capture(|capture| capture.failure = Some(failure));
+        ui.backend.trouble(&[ProblemKind::InputDevice]);
+        ui.cx.run_until_parked();
+        let notices = ui.state.read_with(&ui.cx, |state, _| state.notices());
+        assert_eq!(notices, [Notice::DeviceLost]);
+        let title = ui
+            .cx
+            .read(|cx| super::notices::headline(ui.state.read(cx), cx).unwrap().1);
+        assert_eq!(
+            title.contains("not connected"),
+            failure == NotConnected,
+            "{title}"
+        );
+        titles.push(title);
+    }
+    titles.dedup();
+    assert_eq!(titles.len(), 3);
+
+    // What is not chosen yet has its own notice already.
+    let ui = open(Scene::FirstRun, cx);
+    ui.backend.trouble(&[ProblemKind::NoInputDevice]);
+    ui.cx.run_until_parked();
+    let notices = ui.state.read_with(&ui.cx, |state, _| state.notices());
+    assert_eq!(notices[0], Notice::ChooseInput);
+    assert!(
+        notices.iter().all(|n| !matches!(n, Notice::Problem(_))),
+        "{notices:?}"
+    );
+    configure(&ui.backend, json!({ "input": { "device": "demo:x32" } }));
+    ui.backend.trouble(&[ProblemKind::NoChannels]);
+    ui.cx.run_until_parked();
+    let notices = ui.state.read_with(&ui.cx, |state, _| state.notices());
+    assert_eq!(notices[0], Notice::ChooseChannels);
+    assert!(
+        notices.iter().all(|n| !matches!(n, Notice::Problem(_))),
+        "{notices:?}"
+    );
+}
+
+/// Some devices take several seconds. That is no reason to look urgent.
+#[gpui::test]
+fn a_slow_start_of_the_input_looks_calm(cx: &mut TestAppContext) {
+    let ui = open(Scene::Live, cx);
+    let look = |ui: &Ui| {
+        ui.cx.read(|cx| {
+            let state = ui.state.read(cx);
+            let (tint, _, label) = super::notices::capture_state(state, super::i18n::t(cx));
+            (tint, label, state.notices().len())
+        })
+    };
+    ui.backend.capture(|capture| {
+        capture.state = CaptureState::Starting;
+        capture.slow = true;
+    });
+    ui.cx.run_until_parked();
+    let (tint, label, notices) = look(&ui);
+    assert_ne!(tint, super::theme::WARNING);
+    assert_ne!(tint, super::theme::DANGER);
+    assert_eq!((label, notices), ("Still opening", 0));
+}
+
+#[gpui::test]
+fn the_new_switches_change_the_configuration(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.cx.simulate_resize(size(px(1180.), px(2600.)));
+    let checked = ui.backend.config().transcription.double_check;
+    ui.sheet(Some(Sheet::Settings(Tab::Transcription)));
+    ui.tap("double-check");
+    assert_eq!(ui.backend.config().transcription.double_check, !checked);
+    ui.sheet(Some(Sheet::Settings(Tab::Alerts)));
+    ui.tap("aliases-0");
+    ui.tap("exact-0");
+    assert!(ui.backend.config().alerts.keywords[0].exact);
+    ui.tap("exact-0");
+    assert!(!ui.backend.config().alerts.keywords[0].exact);
+}
+
+/// A refused word stays in its field and says why, and never disappears without a word.
+#[gpui::test]
+fn a_word_that_cannot_be_a_keyword_is_refused_with_the_reason(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.cx.simulate_resize(size(px(1180.), px(2600.)));
+    let toasts = |ui: &Ui| ui.state.read_with(&ui.cx, |state, _| state.toasts.clone());
+    let before = ui.backend.config().alerts.keywords.clone();
+    ui.sheet(Some(Sheet::Settings(Tab::Alerts)));
+    type_into(&mut ui, "keyword-field", "...");
+    ui.tap("keyword-add");
+    assert!(toasts(&ui).last().unwrap().error);
+    type_into(&mut ui, "keyword-field", "wedge");
+    ui.tap("keyword-add");
+    let words = ui.backend.config().alerts.keywords.clone();
+    assert_eq!(
+        words.last().unwrap().word,
+        "...wedge",
+        "the text stayed in the field"
+    );
+
+    ui.wait(Duration::from_secs(20));
+    type_into(&mut ui, "keyword-field", &"x".repeat(61));
+    ui.cx.simulate_click(OUTSIDE, Modifiers::default());
+    ui.cx.run_until_parked();
+    assert!(toasts(&ui).last().unwrap().error);
+    assert_eq!(ui.backend.config().alerts.keywords.len(), before.len() + 1);
+}
+
+#[gpui::test]
+fn long_channel_names_come_with_their_number(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Crowded, cx);
+    ui.cx.simulate_resize(size(px(1024.), px(768.)));
+    ui.cx.run_until_parked();
+    assert!(ui.cx.debug_bounds("row-channel-1").is_some());
+    let mut short = open(Scene::Live, cx);
+    short.cx.run_until_parked();
+    assert!(short.cx.debug_bounds("row-channel-1").is_none());
 }

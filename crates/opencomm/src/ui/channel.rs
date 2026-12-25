@@ -95,6 +95,8 @@ pub struct ChannelView {
     state: Entity<AppState>,
     channel: ChannelIndex,
     name: Entity<InputState>,
+    /// What the app wrote into the field. Only another text is what the user typed.
+    filled: String,
     level: Entity<LevelView>,
     gate: SliderDrag,
     pan: PanState,
@@ -117,11 +119,15 @@ impl ChannelView {
             .map(|c| c.name.clone())
             .unwrap_or_default();
         let meters = app.backend.meters();
+        let filled = name.clone();
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
         Self {
             level: cx.new(|cx| LevelView::new(meters, channel, cx)),
             _subscriptions: vec![
-                cx.observe(&state, |_, _, cx| cx.notify()),
+                cx.observe_in(&state, window, |this, _, window, cx| {
+                    this.follow_name(window, cx);
+                    cx.notify();
+                }),
                 cx.subscribe(&name, |this, _, event, cx| match event {
                     InputEvent::PressEnter { .. } | InputEvent::Blur => this.save_name(cx),
                     InputEvent::Change => cx.notify(),
@@ -131,15 +137,38 @@ impl ChannelView {
             state,
             channel,
             name,
+            filled,
             gate: SliderDrag::default(),
             pan: PanState::default(),
             removed: false,
         }
     }
 
+    /// Shows a name that an agent or the file changed, unless the user typed another one.
+    fn follow_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = &self.state.read(cx).config;
+        let Some(saved) = config.channel(self.channel).map(|c| c.name.clone()) else {
+            return;
+        };
+        if saved == self.filled {
+            return;
+        }
+        let shown = self.name.read(cx).value();
+        if shown.trim() == saved {
+            self.filled = saved;
+        } else if shown == self.filled {
+            self.filled = saved.clone();
+            self.name
+                .update(cx, |name, cx| name.set_value(saved, window, cx));
+        }
+    }
+
     /// The typed name when it is valid and differs from the saved one.
     fn typed_name(&self, cx: &Context<Self>) -> Option<String> {
         let typed = self.name.read(cx).value();
+        if typed == self.filled {
+            return None;
+        }
         let name: String = typed.trim().chars().take(MAX_CHANNEL_NAME_CHARS).collect();
         let saved = self.state.read(cx).config.channel(self.channel)?;
         (!name.is_empty() && name != saved.name).then_some(name)

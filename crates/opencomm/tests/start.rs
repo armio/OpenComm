@@ -13,10 +13,14 @@ struct App(Option<Child>);
 
 impl App {
     fn start(home: &Path) -> Self {
+        Self::run(home, &["run", "--headless"], "warn,opencomm=info")
+    }
+
+    fn run(home: &Path, args: &[&str], log: &str) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_opencomm"))
-            .args(["run", "--headless"])
+            .args(args)
             .env("OPENCOMM_HOME", home)
-            .env_remove("RUST_LOG")
+            .env("RUST_LOG", log)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -128,4 +132,43 @@ fn a_closed_terminal_ends_the_app_in_order() {
     assert!(sent.success());
     let output = app.end();
     assert!(output.status.success(), "{output:?}");
+}
+
+/// The running app hangs. macOS would wait for a tap on the window, so it is not tested there. A user without a terminal must not see an app that does nothing.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_second_start_that_reaches_nobody_tries_to_show_a_window() {
+    let home = tempfile::tempdir().unwrap();
+    let first = App::start(home.path());
+    let socket = AppPaths::under(home.path()).socket_file().unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !socket.exists() {
+        assert!(Instant::now() < end, "it did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let signal = |name: &str| {
+        let id = first.0.as_ref().unwrap().id().to_string();
+        assert!(
+            Command::new("kill")
+                .args([name, &id])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    signal("-STOP");
+    let second = App::run(
+        home.path(),
+        &["run"],
+        "opencomm=debug,opencomm_platform=debug",
+    )
+    .end();
+    signal("-CONT");
+    assert!(!second.status.success());
+    // Linux has no such window; the log tells that it was asked for.
+    let log = fs::read_to_string(home.path().join("logs/opencomm.log")).unwrap();
+    assert!(
+        log.contains("no window shows why the app cannot start"),
+        "{log}"
+    );
 }

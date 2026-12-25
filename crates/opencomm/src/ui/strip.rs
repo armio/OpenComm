@@ -123,11 +123,17 @@ impl Strip {
         }
     }
 
-    /// The strip shows two rows and a part of the third, which tells that it scrolls.
-    pub fn height(chips: usize, width: Pixels) -> Pixels {
+    /// The strip shows two rows, or one when something else needs the room, and a part of the next,
+    /// which tells that it scrolls.
+    pub fn height(chips: usize, width: Pixels, tight: bool) -> Pixels {
         let (_, rows) = grid(chips, width);
         let gap = kit::GAP.as_f32();
-        let shown = if rows <= 2 { rows as f32 } else { 2.25 };
+        let most = if tight { 1 } else { 2 };
+        let shown = if rows <= most {
+            rows as f32
+        } else {
+            most as f32 + 0.25
+        };
         px(shown * CHIP_HEIGHT + (shown.ceil() - 1.) * gap + 2. * PADDING)
     }
 
@@ -322,13 +328,17 @@ impl Render for Strip {
             .id("strip")
             .size_full()
             .p(px(PADDING))
+            .pb(px(PADDING) - kit::GAP)
             .flex()
             .flex_row()
             .flex_wrap()
             .gap(gap)
             .content_start()
             .children(chips);
-        if rows > 2 {
+        // Outside of what scrolls, so that a chip cut in half keeps its distance from the log.
+        let base = base.pb(kit::GAP);
+        // Two rows can be higher than the place they get.
+        if rows > 1 {
             base.child(pannable(&self.pan, chips.overflow_y_scroll()))
         } else {
             base.child(chips)
@@ -357,7 +367,7 @@ mod tests {
         assert_eq!(grid(5, px(760.)), (4, 2));
         assert_eq!(grid(0, px(760.)), (1, 1));
         assert_eq!(grid(3, px(100.)), (1, 3));
-        assert_eq!(Strip::height(5, px(1280.)), px(100.));
-        assert!(Strip::height(64, px(760.)) < px(232.));
+        assert_eq!(Strip::height(5, px(1280.), false), px(100.));
+        assert!(Strip::height(64, px(760.), false) < px(232.));
     }
 }

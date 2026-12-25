@@ -86,7 +86,9 @@ strings! {
     state_stopped: "Stopped", "Detenido";
     state_starting: "Opening the input", "Abriendo la entrada";
     state_running: "Listening", "Escuchando";
-    state_behind: "Listening, text is late", "Escuchando, con retraso";
+    state_behind: "Text is late", "Con retraso";
+    state_slow: "Still opening", "Sigue abriendo";
+    slow_help: "Some devices take up to 10 s", "Hay equipos que tardan hasta 10 s";
     state_reconnecting: "Reconnecting", "Reconectando";
     no_input_device: "No input chosen", "Sin entrada elegida";
     device_format: "{} · {} ch", "{} · {} can.";
@@ -94,6 +96,11 @@ strings! {
     // Top bar
     mute_alerts: "Mute alerts", "Silenciar";
     alerts_muted: "Muted", "En silencio";
+    muted_title: "Muted. The flash stays on.", "En silencio. El destello sigue.";
+    muted_no_flash: "Alerts are muted", "Avisos en silencio";
+    muted_body: "No sound and no notifications.", "Sin sonido ni notificaciones.";
+    unmuted: "Alerts are on again", "Avisos activos de nuevo";
+    muted_not_saved: "This is not in config.toml, because the file has an error.", "Esto no queda en config.toml, porque el archivo tiene un error.";
     text_smaller: "Smaller text", "Texto más pequeño";
     text_bigger: "Bigger text", "Texto más grande";
     overlay: "Overlay", "Flotante";
@@ -148,27 +155,42 @@ strings! {
     loss_engine_error: "Speech lost: {} s. The speech engine failed.", "Voz perdida: {} s. Falló el motor de voz.";
     loss_shutdown: "Speech lost: {} s. OpenComm closed before it was transcribed.", "Voz perdida: {} s. OpenComm se cerró antes de transcribirla.";
     marker_log_restored_plain: "The log is saved again", "El registro se guarda de nuevo";
+    marker_not_running: "OpenComm was not running for {}", "OpenComm no estuvo en marcha durante {}";
     marker_log_restored: "The log is saved again after {} s", "El registro se guarda de nuevo tras {} s";
 
     // Problem states
     setup_input_title: "Choose the input", "Elige la entrada";
     setup_input_body: "Pick the audio interface or Dante Virtual Soundcard that carries your comms.", "Elige la interfaz de audio o la Dante Virtual Soundcard por donde llega el intercom.";
+    setup_input_now: "Pick the interface that carries your comms.", "Elige la interfaz por donde llega el intercom.";
     setup_input_action: "Choose input", "Elegir entrada";
     setup_channels_title: "Choose the channels", "Elige los canales";
     setup_channels_body: "Add the inputs to transcribe. Each one is a sender in the log.", "Agrega las entradas que quieres transcribir. Cada una es un remitente en el registro.";
+    setup_channels_now: "Add the inputs to transcribe.", "Agrega las entradas que quieres transcribir.";
     model_missing_title: "Download the speech model", "Descarga el modelo de voz";
     model_missing_body: "{}, {}. It runs on this computer; audio never leaves it.", "{}, {}. Funciona en esta computadora; el audio nunca sale de ella.";
+    model_missing_now: "Nothing is transcribed without it.", "Sin él no se transcribe nada.";
     model_downloading_title: "Downloading the speech model", "Descargando el modelo de voz";
     model_loading_title: "Loading the speech model", "Cargando el modelo de voz";
     model_loading_body: "Speech heard now is transcribed when the model is ready.", "Lo que se diga ahora se transcribirá cuando el modelo esté listo.";
+    model_loading_now: "The text comes in a moment.", "El texto llega en un momento.";
     model_failed_title: "The speech model does not work", "El modelo de voz no funciona";
+    model_failed_now: "Try again, or choose another model.", "Reintenta o elige otro modelo.";
     try_again: "Try again", "Reintentar";
     choose_model: "Choose a model", "Elegir modelo";
     mic_denied_title: "macOS blocks the audio input", "macOS bloquea la entrada de audio";
     mic_denied_body: "Open System Settings, Privacy & Security, Microphone, and switch OpenComm on. Dante inputs need this too.", "Abre Ajustes del Sistema, Privacidad y seguridad, Micrófono, y activa OpenComm. Las entradas Dante también lo necesitan.";
+    mic_denied_now: "Allow the microphone for OpenComm.", "Permite el micrófono a OpenComm.";
     mic_restricted_body: "A policy on this Mac blocks the microphone. Ask its administrator.", "Una política de este Mac bloquea el micrófono. Consulta a su administrador.";
+    mic_restricted_now: "Ask the administrator of this Mac.", "Consulta al administrador de este Mac.";
     open_system_settings: "Open System Settings", "Abrir Ajustes del Sistema";
-    device_lost_title: "{} is not available", "{} no está disponible";
+    device_gone_title: "{} is not connected", "{} no está conectada";
+    device_gone_now: "Connect it again. The app finds it by itself.", "Conéctala de nuevo. La app la encuentra sola.";
+    device_closed_title: "{} does not open", "{} no abre";
+    device_closed_now: "Close other apps that use it.", "Cierra otras apps que la usen.";
+    device_silent_title: "{} sends no audio", "{} no envía audio";
+    device_silent_now: "Check the interface and its connection.", "Revisa la interfaz y su conexión.";
+    device_lost_title: "Connecting to {} again", "Reconectando con {}";
+    device_lost_now: "Nothing is heard until it is back.", "No se oye nada hasta que vuelva.";
     device_lost_body: "Reconnecting by itself. OpenComm never switches to another input.", "Se reconecta sola. OpenComm nunca cambia a otra entrada.";
     the_input: "The input", "La entrada";
     config_invalid_title: "config.toml has an error", "config.toml tiene un error";
@@ -176,30 +198,68 @@ strings! {
     config_invalid_key: "Setting {}.", "Ajuste {}.";
     config_invalid_more: "And {} more.", "Y {} más.";
     config_invalid_body: "The last valid settings stay active.", "Siguen activos los últimos ajustes válidos.";
+    config_invalid_now: "Correct the file, or restore the last valid settings.", "Corrige el archivo o restaura los últimos ajustes válidos.";
+    config_restore: "Restore", "Restaurar";
+    config_restore_confirm: "Yes, replace it", "Sí, reemplazar";
+    config_restore_help: "Restore writes the active settings to the file. The one with the error is kept as a copy.", "Restaurar escribe los ajustes activos en el archivo. El que tiene el error se guarda como copia.";
+    config_restored: "config.toml is valid again", "config.toml vuelve a ser válido";
+    config_backup: "The file with the error is now {}", "El archivo con el error ahora es {}";
     open_config_folder: "Open the folder", "Abrir la carpeta";
     more_problems: "{} more: {}", "{} más: {}";
-    fewer_problems: "Show less", "Mostrar menos";
+    short_microphone: "No microphone", "Sin micrófono";
+    short_driver: "Driver hangs", "Driver sin respuesta";
+    short_input_lost: "Input lost", "Entrada perdida";
+    short_capture: "Input failed", "Falla la entrada";
+    short_log: "Not saving", "No se guarda";
+    short_config: "Settings error", "Error en ajustes";
+    short_input: "No input", "Sin entrada";
+    short_channels: "No channels", "Sin canales";
+    short_model: "No model", "Sin modelo";
+    short_downloading: "Model downloading", "Descargando modelo";
+    short_loading: "Model loading", "Cargando modelo";
+    short_model_failed: "Model failed", "Falla el modelo";
+    short_behind: "{} s late", "{} s de atraso";
+    short_slow_model: "Slow model", "Modelo lento";
+    short_socket: "No local access", "Sin acceso local";
+    short_clips: "Audio not saved", "Audio sin guardar";
+    short_text_files: "Text file late", "Archivo de texto pendiente";
+    short_sound: "No alert sound", "Sin sonido de aviso";
+    short_download: "Download failed", "Falla la descarga";
+    fewer_problems: "Back to the log", "Volver al registro";
+    details: "Details", "Detalles";
     hide: "Hide", "Ocultar";
     problem_driver_title: "The audio driver does not answer", "El driver de audio no responde";
     problem_driver_body: "Unplug the interface and connect it again. If that does not help, restart the computer.", "Desconecta la interfaz y conéctala de nuevo. Si no ayuda, reinicia la computadora.";
+    problem_driver_now: "Unplug the interface and connect it again.", "Desconecta la interfaz y conéctala de nuevo.";
     problem_capture_title: "The input does not open", "La entrada no abre";
     problem_capture_body: "Nothing is being transcribed. Check the input and start again.", "No se está transcribiendo nada. Revisa la entrada e inicia de nuevo.";
+    problem_capture_now: "Check the input and start again.", "Revisa la entrada e inicia de nuevo.";
+    problem_text_files_title: "A text file is not being written", "No se está escribiendo un archivo de texto";
+    problem_text_files_body: "The session is saved. The text file is written again, complete, as soon as that works.", "La sesión está guardada. El archivo de texto se escribirá de nuevo, completo, en cuanto se pueda.";
+    problem_text_files_now: "Nothing is lost: the session is saved.", "No se pierde nada: la sesión está guardada.";
     problem_log_title: "Messages are not being saved", "Los mensajes no se están guardando";
     problem_log_body: "They are only in memory and are lost if OpenComm closes. It keeps trying to save them in {}.", "Están solo en memoria y se pierden si OpenComm se cierra. Sigue intentando guardarlos en {}.";
+    problem_log_now: "Do not close OpenComm. Free some disk space.", "No cierres OpenComm. Libera espacio en el disco.";
     problem_behind_title: "The text is {} s late", "El texto va {} s atrasado";
     problem_behind_plain: "The transcription does not keep up", "La transcripción no da abasto";
     problem_behind_body: "This computer is too slow for the speech model. A faster model helps. Speech that waits longer than {} s is dropped, with a mark in the log.", "Esta computadora es lenta para el modelo de voz. Un modelo más rápido ayuda. La voz que espera más de {} s se descarta, con una marca en el registro.";
+    problem_behind_now: "Choose a faster model.", "Elige un modelo más rápido.";
     problem_behind_lost: "Lost since OpenComm opened: {}.", "Perdidos desde que abrió OpenComm: {}.";
     problem_processor_title: "The speech model runs slowly", "El modelo de voz va lento";
     problem_processor_body: "It uses the processor instead of the graphics processor, so the text can come late. Restart OpenComm when there is a pause, or choose a faster model.", "Usa el procesador en vez del procesador gráfico, así que el texto puede llegar tarde. Reinicia OpenComm cuando haya una pausa, o elige un modelo más rápido.";
+    problem_processor_now: "Restart OpenComm when there is a pause.", "Reinicia OpenComm cuando haya una pausa.";
     problem_socket_title: "Agents and the command line cannot connect", "Los agentes y la línea de comandos no pueden conectarse";
     problem_socket_body: "The transcription is not affected. MCP over HTTP still works when it is switched on.", "La transcripción no se afecta. MCP por HTTP sigue funcionando si está activado.";
+    problem_socket_now: "The transcription is not affected.", "La transcripción no se afecta.";
     problem_clips_title: "The audio of the messages is not being saved", "El audio de los mensajes no se está guardando";
     problem_clips_body: "The text of the messages is not affected.", "El texto de los mensajes no se afecta.";
+    problem_clips_now: "The text is not affected.", "El texto no se afecta.";
     problem_sound_title: "The alert sound does not play", "El sonido de aviso no suena";
     problem_sound_body: "The other alerts still work. Check the sound output.", "Los demás avisos funcionan. Revisa la salida del sonido.";
+    problem_sound_now: "Check the sound output.", "Revisa la salida del sonido.";
     problem_download_title: "The model was not downloaded", "El modelo no se descargó";
     problem_download_body: "Try again under Speech in the settings.", "Inténtalo de nuevo en Voz, en los ajustes.";
+    problem_download_now: "Try again in the settings.", "Inténtalo de nuevo en los ajustes.";
 
     // Causes that can be told from an English error text
     cause_disk_full: "The disk is full. Free some space.", "El disco está lleno. Libera espacio.";
@@ -290,6 +350,8 @@ strings! {
     sensitivity_help: "Higher catches quiet speech, and more noise with it.", "Más alta capta voces bajas, y también más ruido.";
     max_wait: "Longest wait", "Espera máxima";
     max_wait_help: "Speech that waits longer than this for the model is dropped, so the log stays close to now.", "La voz que espera más que esto por el modelo se descarta, para que el registro no se atrase.";
+    double_check: "Check doubtful text twice", "Revisar dos veces el texto dudoso";
+    double_check_help: "Writes each message a second time when there is time for it, and marks it as unclear when the two differ. Off needs less of the computer.", "Transcribe cada mensaje otra vez cuando hay tiempo y lo marca como dudoso si los dos difieren. Apagado exige menos a la computadora.";
     file_only: "A few rare settings are only in the file {}: {}.", "Algunos ajustes poco comunes están solo en el archivo {}: {}.";
     vocabulary: "Vocabulary", "Vocabulario";
     vocabulary_help: "Names, cues and gear that the model should expect. Used by: {}.", "Nombres, pies y equipos que el modelo debe esperar. La usan: {}.";
@@ -327,6 +389,13 @@ strings! {
     aliases_list: "Also: {}", "También: {}";
     aliases_help: "Ways the model may write it. Each one raises the same alert.", "Maneras en que el modelo puede escribirla. Cada una da el mismo aviso.";
     alias_placeholder: "New spelling", "Otra forma";
+    keyword_exact: "Only as written", "Solo tal como está escrita";
+    keyword_exact_help: "Without the spellings that OpenComm adds by itself, for example F-O-H or cue forty-two", "Sin las formas que OpenComm agrega por su cuenta, por ejemplo F-O-H o cue cuarenta y dos";
+    keyword_is_exact: "Only as written.", "Solo tal como está escrita.";
+    word_too_long: "At most {} characters", "Como máximo {} caracteres";
+    word_empty: "It needs a letter or a digit", "Necesita una letra o un número";
+    word_too_many: "There is only room for {}", "Solo caben {}";
+    word_not_added: "“{}” was not added", "“{}” no se agregó";
 
     // Display tab
     text_size: "Text size", "Tamaño del texto";
@@ -349,6 +418,9 @@ strings! {
     agents_state: "Connection", "Conexión";
     agents_disabled: "Switched off", "Desactivada";
     port: "Port", "Puerto";
+    port_range: "From {} to {}", "De {} a {}";
+    port_invalid: "Port {} is not valid", "El puerto {} no es válido";
+    port_kept: "It stays {}. Use a number from {} to {}.", "Sigue siendo {}. Usa un número de {} a {}.";
     apply: "Apply", "Aplicar";
     access: "Access", "Acceso";
     access_full: "Full", "Total";
@@ -463,8 +535,30 @@ pub fn marker_text(message: &Message, s: &'static Strings) -> String {
             s.marker_log_restored_plain.into()
         }
         Some(SystemMarker::LogRestored) => fill(s.marker_log_restored, &[&seconds()]),
+        Some(SystemMarker::AppNotRunning) => {
+            fill(s.marker_not_running, &[&length(message.duration_ms)])
+        }
         None => message.text.clone(),
     }
+}
+
+/// A long time in words that are read at once: seconds, or minutes from two minutes on.
+fn length(ms: u32) -> String {
+    let seconds = ms / 1000;
+    match seconds {
+        0..120 => format!("{seconds} s"),
+        120..3600 => format!("{} min", seconds / 60),
+        _ => format!("{} h {} min", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
+/// What kind of work an error text is about. The same words can mean something else elsewhere: a
+/// folder can be called "Network", and an audio device has a connection too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    /// Only a download uses the network.
+    Download,
+    Other,
 }
 
 /// Why a request failed: the common causes in the language of the interface, then the exact text of
@@ -474,7 +568,11 @@ pub fn explain(error: &ApiError, s: &'static Strings) -> String {
         Some(issue) => issue.to_string(),
         None => error.message.clone(),
     };
-    match cause(&exact, s) {
+    let work = match error.code {
+        ErrorCode::DownloadFailed | ErrorCode::RateLimited => Work::Download,
+        _ => Work::Other,
+    };
+    match cause(&exact, work, s) {
         Some(cause) => format!("{cause}\n{exact}"),
         None => exact,
     }
@@ -482,7 +580,7 @@ pub fn explain(error: &ApiError, s: &'static Strings) -> String {
 
 /// The common causes in an English error text, in the language of the interface. The text itself is
 /// shown below it.
-pub fn cause(error: &str, s: &'static Strings) -> Option<&'static str> {
+pub fn cause(error: &str, work: Work, s: &'static Strings) -> Option<&'static str> {
     let error = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| error.contains(word));
     if has(&["no space left", "disk full", "disk is full", "os error 28"]) {
@@ -491,15 +589,20 @@ pub fn cause(error: &str, s: &'static Strings) -> Option<&'static str> {
         Some(s.cause_no_access)
     } else if has(&["out of memory", "not enough memory", "free memory"]) {
         Some(s.cause_memory)
-    } else if has(&[
-        "connection",
-        "connect to",
-        "dns",
-        "network",
-        "timed out",
-        "unreachable",
-        "resolve",
-    ]) {
+    } else if work == Work::Download
+        && has(&[
+            "connection",
+            "connect to",
+            "dns error",
+            "network is",
+            "network error",
+            "timed out",
+            "timeout",
+            "unreachable",
+            "resolve host",
+            "lookup address",
+        ])
+    {
         Some(s.cause_network)
     } else {
         None
@@ -592,7 +695,7 @@ mod tests {
 
     #[test]
     fn common_causes_are_told_in_the_language_of_the_user() {
-        let told = |error| cause(error, &ES);
+        let told = |error| cause(error, Work::Download, &ES);
         assert_eq!(
             told("write: No space left on device (os error 28)"),
             Some(ES.cause_disk_full)
@@ -602,6 +705,30 @@ mod tests {
             Some(ES.cause_network)
         );
         assert_eq!(told("the checksum differs"), None);
+    }
+
+    #[test]
+    fn the_network_is_blamed_only_for_a_download() {
+        for error in [
+            "cannot resolve OPENCOMM_HOME: current directory gone",
+            "cannot open /Volumes/Network Shows/a.jsonl: Input/output error (os error 5)",
+            "the connection to the audio server was lost",
+        ] {
+            assert_eq!(cause(error, Work::Other, &EN), None, "{error}");
+            let error = ApiError::new(ErrorCode::Audio, error);
+            assert_eq!(explain(&error, &EN), error.message);
+        }
+        // A model can be in such a folder too.
+        let error = "cannot open /Volumes/Network Shows/model.gguf: Input/output error";
+        assert_eq!(cause(error, Work::Download, &EN), None);
+        let error = ApiError::new(ErrorCode::DownloadFailed, "dns error: no such name");
+        assert!(explain(&error, &EN).starts_with(EN.cause_network));
+    }
+
+    #[test]
+    fn a_long_gap_is_told_in_minutes() {
+        let told = [4_900, 119_000, 120_000, 1_000_000, 5_400_000].map(length);
+        assert_eq!(told, ["4 s", "119 s", "2 min", "16 min", "1 h 30 min"]);
     }
 
     #[test]

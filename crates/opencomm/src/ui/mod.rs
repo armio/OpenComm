@@ -23,7 +23,8 @@ use self::{
 };
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, Global, KeyBinding, Menu,
-    MenuItem, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
+    MenuItem, QuitMode, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, actions, px,
+    size,
 };
 use gpui_component::Root;
 use opencomm_core::{
@@ -68,6 +69,8 @@ macro_rules! cmd {
 struct Windows {
     state: Entity<AppState>,
     main: Option<AnyWindowHandle>,
+    /// Inside the main window, with fields that can hold a text that is not saved.
+    view: Option<WeakEntity<MainView>>,
     overlay: Option<AnyWindowHandle>,
     /// A window opens asynchronously; meanwhile no second one may start to open.
     opening_main: bool,
@@ -101,7 +104,9 @@ pub fn run(
         cx.set_app_identity(BUNDLE_ID, APP_NAME);
         start(backend, platform, paths, cx);
         let mut on_quit = Some(on_quit);
-        cx.on_app_quit(move |_| {
+        cx.on_app_quit(move |cx| {
+            // A menu or Cmd-Q ends the app without closing the window first.
+            settle(cx);
             if let Some(on_quit) = on_quit.take() {
                 on_quit();
             }
@@ -116,6 +121,15 @@ pub fn run(
     });
 }
 
+/// Sends what is typed and not saved to the backend, which takes requests in order.
+fn settle(cx: &mut App) {
+    let windows = cx.try_global::<Windows>();
+    if let Some(view) = windows.and_then(|windows| windows.view.clone()) {
+        // It fails when the window was closed, which saved the texts.
+        let _ = view.update(cx, |view, cx| view.settle(cx));
+    }
+}
+
 fn is_bundled() -> bool {
     #[cfg(target_os = "macos")]
     return opencomm_platform::is_bundled();
@@ -128,7 +142,7 @@ fn is_bundled() -> bool {
 pub fn start_failure(folder: &Path, error: &str) -> (String, String) {
     let s = i18n::Lang::resolve(opencomm_core::config::UiLanguage::Auto).strings();
     let mut text = String::new();
-    if let Some(cause) = i18n::cause(error, s) {
+    if let Some(cause) = i18n::cause(error, i18n::Work::Other, s) {
         text = format!("{cause}\n\n");
     }
     text += &i18n::fill(s.start_failed_body, &[&folder.display().to_string(), error]);
@@ -149,6 +163,7 @@ fn start(backend: Arc<dyn AppBackend>, platform: Arc<dyn Platform>, paths: AppPa
     cx.set_global(Windows {
         state,
         main: None,
+        view: None,
         overlay: None,
         opening_main: false,
         opening_overlay: false,
@@ -272,6 +287,7 @@ fn show_main_window(cx: &mut App) {
             let state = state.clone();
             move |window, cx| {
                 let view = cx.new(|cx| MainView::new(state, window, cx));
+                cx.global_mut::<Windows>().view = Some(view.downgrade());
                 cx.new(|cx| Root::new(view, window, cx))
             }
         },

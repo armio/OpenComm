@@ -20,8 +20,9 @@ use opencomm_core::{
         SessionId, SessionMeta, SystemMarker, UtteranceId,
     },
     status::{
-        CaptureState, CaptureStatus, McpHttpState, McpHttpStatus, ModelBackend, ModelState,
-        ModelStatus, PermissionState, Permissions, Problem, ProblemKind, QueueStatus, Status,
+        CaptureState, CaptureStatus, DeviceFailure, McpHttpState, McpHttpStatus, ModelBackend,
+        ModelState, ModelStatus, PermissionState, Permissions, Problem, ProblemKind, QueueStatus,
+        Status,
     },
     traits::{AppWindow, KeepAwake, Notification, Platform, SettingsPane},
 };
@@ -37,6 +38,7 @@ const DEVICE: &str = "Dante Virtual Soundcard";
 const DEVICE_ID: &str = "demo:dvs";
 const MODEL: &str = "cohere-transcribe-2";
 const SECOND_MODEL: &str = "parakeet-ultra";
+const DEVICE_CHANNELS: u16 = 64;
 const SMALL_MODEL: &str = "cohere-nano";
 const TICK: Duration = Duration::from_millis(33);
 
@@ -60,10 +62,12 @@ pub enum Scene {
     NotUnderstood,
     /// Several lasting problems at once, among them a full disk.
     Problems,
+    /// A full input list with long names that start alike, and two problems.
+    Crowded,
 }
 
 impl Scene {
-    pub const ALL: [(&'static str, Self); 11] = [
+    pub const ALL: [(&'static str, Self); 12] = [
         ("live", Self::Live),
         ("first-run", Self::FirstRun),
         ("no-model", Self::NoModel),
@@ -75,6 +79,7 @@ impl Scene {
         ("overloaded", Self::Overloaded),
         ("not-understood", Self::NotUnderstood),
         ("problems", Self::Problems),
+        ("crowded", Self::Crowded),
     ];
 
     /// The scene from the environment.
@@ -100,6 +105,7 @@ impl Scene {
                 | Self::ConfigError
                 | Self::NotUnderstood
                 | Self::Problems
+                | Self::Crowded
         )
     }
 }
@@ -188,7 +194,7 @@ const SCRIPT: &[Line] = &[
         Es,
         "Standby cue uno, luces y pista. Cuando baje la sala esperamos el aplauso y entramos.",
     ),
-    // The keyword in it raises nothing, because nobody knows whether it was said.
+    // Its keyword raises an alert, and the tag says that nobody knows whether it was said.
     line(
         32600,
         1900,
@@ -236,6 +242,12 @@ const TRANSCRIBE_AFTER: u64 = 350;
 const MESSAGE_AFTER: u64 = 1_150;
 /// Utterances in the queue of the overloaded scene.
 const WAITING: usize = 14;
+/// The oldest of them ended this long ago. It is below `transcription.max_wait_s`, 12 s: older
+/// speech is given up.
+const OLDEST_WAIT_MS: u32 = 11_600;
+/// From one of them to the next, and how long each was spoken.
+const APART_MS: u32 = 800;
+const SPOKEN_MS: u32 = 1200;
 
 struct State {
     scene: Scene,
@@ -394,6 +406,25 @@ impl DemoBackend {
         }
     }
 
+    /// The newest `count` messages get ids far above the others, as after a damaged log.
+    #[cfg(test)]
+    pub fn jump_ids(&self, count: usize) {
+        let mut state = self.0.lock();
+        for message in state.messages.iter_mut().rev().take(count) {
+            message.id += 1_700_000_000;
+        }
+        state.next_id += 1_700_000_000;
+    }
+
+    /// Changes the state of the input and tells it.
+    #[cfg(test)]
+    pub fn capture(&self, change: impl FnOnce(&mut CaptureStatus)) {
+        let mut state = self.0.lock();
+        change(&mut state.capture);
+        let capture = state.capture.clone();
+        self.0.bus.publish(AppEvent::CaptureChanged(capture));
+    }
+
     /// Publishes an event, as if the controller did.
     #[cfg(test)]
     pub fn publish(&self, event: AppEvent) {
@@ -460,6 +491,16 @@ fn demo_config(scene: Scene) -> Config {
         .zip(names)
         .filter_map(|(number, name)| Some(ChannelConfig::new(channel(number)?, name)))
         .collect();
+    if scene == Scene::Crowded {
+        config.channels = (1..=DEVICE_CHANNELS)
+            .filter_map(|n| {
+                Some(ChannelConfig::new(
+                    channel(n)?,
+                    format!("Canal de producción {n}"),
+                ))
+            })
+            .collect();
+    }
     config.alerts.keywords.push(Keyword::new("playback"));
     config.transcription.vocabulary = ["FOH", "wedge", "in-ear", "setlist", "blackout"]
         .map(String::from)
@@ -478,7 +519,8 @@ fn capture_status(config: &Config, scene: Scene) -> CaptureStatus {
         | Scene::ConfigError
         | Scene::Overloaded
         | Scene::NotUnderstood
-        | Scene::Problems => CaptureState::Running,
+        | Scene::Problems
+        | Scene::Crowded => CaptureState::Running,
     };
     let mut status = CaptureStatus {
         device: config.input.device.clone(),
@@ -493,10 +535,11 @@ fn set_capture(status: &mut CaptureStatus, state: CaptureState) {
     let running = state == CaptureState::Running;
     status.state = state;
     status.sample_rate_hz = running.then_some(48_000);
-    status.device_channels = running.then_some(64);
+    status.device_channels = running.then_some(DEVICE_CHANNELS);
     status.since = state.is_active().then(Utc::now);
-    status.reason =
-        (state == CaptureState::Reconnecting).then(|| "the device is not connected".into());
+    let lost = state == CaptureState::Reconnecting;
+    status.reason = lost.then(|| "the device is not connected".into());
+    status.failure = lost.then_some(DeviceFailure::NotConnected);
 }
 
 fn demo_models(scene: Scene) -> Vec<ModelInfo> {
@@ -600,6 +643,7 @@ fn problems(scene: Scene, now: DateTime<Utc>) -> Vec<Problem> {
             ProblemKind::ModelOnProcessor,
             ProblemKind::Log,
         ],
+        Scene::Crowded => &[ProblemKind::ModelOnProcessor, ProblemKind::Log],
         _ => &[],
     };
     kinds.iter().map(|kind| problem(*kind, now)).collect()
@@ -621,7 +665,7 @@ fn devices() -> DeviceList {
     };
     DeviceList {
         inputs: vec![
-            input(DEVICE_ID, DEVICE, 64, false),
+            input(DEVICE_ID, DEVICE, DEVICE_CHANNELS, false),
             input("demo:x32", "X-USB", 32, false),
             input("demo:mic", "MacBook Pro Microphone", 1, true),
         ],
@@ -675,9 +719,9 @@ impl State {
     /// Text that came late, speech that was given up, and the queue that caused both.
     fn overload(&mut self, now: DateTime<Utc>) {
         if let Some(message) = self.messages.last_mut() {
-            message.latency_ms = Some(38_400);
+            message.latency_ms = Some(OLDEST_WAIT_MS + 2_600);
         }
-        for (number, back) in [(1, 62), (4, 55)] {
+        for (number, back) in [(1, 27), (4, 22)] {
             let time = now - TimeDelta::seconds(back);
             let mut lost =
                 NewMessage::system(SystemMarker::TranscriptionFailed, time, "Speech lost");
@@ -688,7 +732,7 @@ impl State {
         }
         self.queue = QueueStatus {
             depth: WAITING as u32,
-            oldest_wait_ms: 11_600,
+            oldest_wait_ms: OLDEST_WAIT_MS,
             dropped: 2,
         };
     }
@@ -730,11 +774,7 @@ impl State {
             language: line.language,
             duration_ms: line.ms,
             latency_ms: Some(700 + line.ms / 12),
-            keywords: if line.unclear {
-                Vec::new()
-            } else {
-                find_keywords(line.text, &self.config.alerts.keywords)
-            },
+            keywords: find_keywords(line.text, &self.config.alerts.keywords),
             continued: false,
             unclear: line.unclear,
         })
@@ -879,10 +919,11 @@ impl Shared {
                 continue;
             };
             let utterance = UtteranceId(number as u64);
+            let back = i64::from(OLDEST_WAIT_MS + SPOKEN_MS) - number as i64 * i64::from(APART_MS);
             self.bus.publish(AppEvent::SpeechStarted {
                 utterance,
                 channel,
-                started_at: Utc::now() - TimeDelta::seconds((WAITING - number) as i64 * 3),
+                started_at: Utc::now() - TimeDelta::milliseconds(back),
             });
             if number < WAITING {
                 self.bus
@@ -1261,11 +1302,29 @@ impl Shared {
                     .publish(AppEvent::MessageUpdated(Arc::new(message.clone())));
                 Ok(Response::Message(Box::new(message.clone())))
             }
-            Request::SetAlertsMuted(muted) => self.change_config(
-                &mut state,
-                &json!({ "alerts": { "muted": muted.muted } }),
-                false,
-            ),
+            // It works while the file has errors, and says that the file does not know it.
+            Request::SetAlertsMuted(muted) => {
+                let patch = json!({ "alerts": { "muted": muted.muted } });
+                let mut reply = self.change_config(&mut state, &patch, false)?;
+                if let Response::Update(reply) = &mut reply
+                    && !state.issues.is_empty()
+                {
+                    let warning = "alerts.muted is not saved yet: config.toml has errors";
+                    reply.warnings.push(warning.into());
+                }
+                Ok(reply)
+            }
+            Request::RestoreConfigFile => {
+                let broken = !state.issues.is_empty();
+                state.issues.clear();
+                self.bus.publish(AppEvent::ConfigInvalid(Vec::new()));
+                let mut reply = self.change_config(&mut state, &json!({}), false)?;
+                if let Response::Update(reply) = &mut reply {
+                    let copy = self.directory.join("config.invalid.toml");
+                    reply.backup = broken.then_some(copy);
+                }
+                Ok(reply)
+            }
             Request::ClearUnread => {
                 state.unread = 0;
                 self.bus.publish(AppEvent::UnreadChanged(0));
@@ -1524,6 +1583,40 @@ mod tests {
         }
         for number in 1..=5 {
             assert!(messages.iter().any(|m| m.channel == channel(number)));
+        }
+    }
+
+    /// The numbers on the pictures and in the tests have to be possible in the real app.
+    #[test]
+    fn every_scene_obeys_the_rules_of_the_app() {
+        for (name, scene) in Scene::ALL {
+            let backend = DemoBackend::still(scene);
+            let events = backend.subscribe();
+            backend.0.pile_up(&backend.0.lock());
+            let state = backend.0.lock();
+            let longest = u32::from(state.config.transcription.max_wait_s) * 1000;
+            assert!(state.queue.oldest_wait_ms <= longest, "{name}");
+            for (older, newer) in state.messages.iter().zip(state.messages.iter().skip(1)) {
+                assert!(older.id < newer.id && older.time <= newer.time, "{name}");
+            }
+            for message in &state.messages {
+                // The wait, and then one transcription.
+                assert!(message.latency_ms.unwrap_or(0) < longest + 4_000, "{name}");
+            }
+            let now = Utc::now();
+            let mut waiting = Vec::new();
+            for event in drain(&events) {
+                if let AppEvent::SpeechStarted { started_at, .. } = event {
+                    assert!(started_at <= now, "{name}: it starts in the future");
+                    let ended = (now - started_at).num_milliseconds() - i64::from(SPOKEN_MS);
+                    waiting.push(ended);
+                }
+            }
+            assert_eq!(waiting.len(), WAITING + 1);
+            assert!(
+                waiting.iter().all(|ms| *ms <= i64::from(longest)),
+                "{waiting:?}"
+            );
         }
     }
 

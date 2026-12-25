@@ -2,7 +2,7 @@
 //! configuration of the backend.
 
 use super::{
-    i18n::{self, Strings, fill, kilohertz, megabytes, model_note, t},
+    i18n::{self, Strings, Work, fill, kilohertz, megabytes, model_note, t},
     kit::{
         self, Btn, GAP, SliderDrag, Stepper, SwitchRow, Tone, choice, heading, icon, label_block,
         muted, row,
@@ -22,7 +22,10 @@ use gpui_kit_assets::IconName;
 use opencomm_core::{
     APP_VERSION, MAX_CHANNELS,
     api::{ApiError, ChannelPatch, ErrorCode, ExportFormat, Folder, ModelInfo, PermissionKind},
-    config::{AUTO_OUTPUT, Keyword, McpAccess, TimeFormat, UiLanguage},
+    config::{
+        AUTO_OUTPUT, Keyword, MAX_ALIASES, MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_VOCABULARY,
+        McpAccess, TimeFormat, UiLanguage, keyword_problem,
+    },
     levels::Meters,
     model::ChannelIndex,
     status::{McpHttpState, ModelBackend, ModelState, PermissionState, ProblemKind},
@@ -82,6 +85,37 @@ fn chip(id: String, word: &str, armed: bool, s: &'static Strings) -> Btn {
         .tone(if armed { Tone::Danger } else { Tone::Neutral })
 }
 
+/// A typed word that the configuration would not accept.
+struct Refused {
+    word: String,
+    reason: String,
+}
+
+impl Refused {
+    fn full(word: String, most: usize, s: &'static Strings) -> Self {
+        let reason = fill(s.word_too_many, &[&most.to_string()]);
+        Self { word, reason }
+    }
+
+    /// Gives a keyword or another spelling back when it can be added to `count` others.
+    fn check(word: String, count: usize, most: usize, s: &'static Strings) -> Result<String, Self> {
+        if count >= most {
+            return Err(Self::full(word, most, s));
+        }
+        if keyword_problem(&word).is_none() {
+            return Ok(word);
+        }
+        let reason = if word.chars().count() > MAX_KEYWORD_CHARS {
+            fill(s.word_too_long, &[&MAX_KEYWORD_CHARS.to_string()])
+        } else {
+            s.word_empty.into()
+        };
+        // The title of the message has one line for it.
+        let word = word.chars().take(MAX_KEYWORD_CHARS).collect();
+        Err(Self { word, reason })
+    }
+}
+
 /// Small steps where a second matters.
 fn next_wait(wait: u16, up: bool) -> u16 {
     let step = if wait < 15 || (wait == 15 && !up) {
@@ -108,6 +142,8 @@ impl SettingsView {
         let title = field(s.session_title_placeholder);
         let alias = field(s.alias_placeholder);
         let port = field(s.port);
+        let draft = state.read(cx).session_title.clone();
+        title.update(cx, |title, cx| title.set_value(draft, window, cx));
         let saved_port = state.read(cx).config.mcp.port;
         port.update(cx, |port, cx| {
             port.set_value(saved_port.to_string(), window, cx)
@@ -130,7 +166,7 @@ impl SettingsView {
             }),
             cx.subscribe_in(&alias, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.add_alias(window, cx);
+                    let _ = this.add_alias(window, cx);
                 }
             }),
             cx.subscribe_in(&vocabulary, window, |this, _, event, window, cx| {
@@ -172,52 +208,156 @@ impl SettingsView {
         self.act(cx, |state, cx| state.patch(patch, cx));
     }
 
-    /// Reads and empties a field.
-    fn take(
-        field: &Entity<InputState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
+    /// The text of a field, or nothing.
+    fn typed(field: &Entity<InputState>, cx: &App) -> Option<String> {
         let typed = field.read(cx).value().trim().to_owned();
-        if typed.is_empty() {
-            return None;
+        (!typed.is_empty()).then_some(typed)
+    }
+
+    /// Says why a word was not added.
+    fn refuse(&self, refused: Refused, cx: &mut Context<Self>) {
+        self.act(cx, |state, cx| {
+            let title = fill(t(cx).word_not_added, &[&refused.word]);
+            state.push_toast(true, title, Some(refused.reason.into()), cx);
+        });
+    }
+
+    fn typed_word(&self, words: &mut Vec<String>, cx: &App) -> Result<bool, Refused> {
+        let Some(word) = Self::typed(&self.vocabulary, cx) else {
+            return Ok(false);
+        };
+        if words.contains(&word) {
+            return Ok(false);
         }
-        field.update(cx, |field, cx| field.set_value("", window, cx));
-        Some(typed)
+        if words.len() >= MAX_VOCABULARY {
+            return Err(Refused::full(word, MAX_VOCABULARY, t(cx)));
+        }
+        words.push(word);
+        Ok(true)
+    }
+
+    fn typed_keyword(&self, keywords: &mut Vec<Keyword>, cx: &App) -> Result<bool, Refused> {
+        let Some(word) = Self::typed(&self.keyword, cx) else {
+            return Ok(false);
+        };
+        if keywords.iter().any(|k| k.word == word) {
+            return Ok(false);
+        }
+        let word = Refused::check(word, keywords.len(), MAX_KEYWORDS, t(cx))?;
+        keywords.push(Keyword::new(word));
+        Ok(true)
+    }
+
+    fn typed_alias(&self, keywords: &mut [Keyword], cx: &App) -> Result<bool, Refused> {
+        let Some(alias) = Self::typed(&self.alias, cx) else {
+            return Ok(false);
+        };
+        let word = self.editing.as_ref();
+        let Some(keyword) = keywords.iter_mut().find(|k| Some(&k.word) == word) else {
+            return Ok(false);
+        };
+        if keyword.aliases.contains(&alias) {
+            return Ok(false);
+        }
+        let alias = Refused::check(alias, keyword.aliases.len(), MAX_ALIASES, t(cx))?;
+        keyword.aliases.push(alias);
+        Ok(true)
     }
 
     fn add_word(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(word) = Self::take(&self.vocabulary, window, cx) {
-            let mut words = self.state.read(cx).config.transcription.vocabulary.clone();
-            if !words.contains(&word) {
-                words.push(word);
-                self.act(cx, |state, cx| state.set_vocabulary(words, cx));
-            }
+        let mut words = self.state.read(cx).config.transcription.vocabulary.clone();
+        match self.typed_word(&mut words, cx) {
+            // The text stays in the field, so that the user can correct it.
+            Err(refused) => return self.refuse(refused, cx),
+            Ok(true) => self.act(cx, |state, cx| state.set_vocabulary(words, cx)),
+            Ok(false) => {}
         }
+        self.vocabulary
+            .update(cx, |field, cx| field.set_value("", window, cx));
     }
 
     fn add_keyword(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(word) = Self::take(&self.keyword, window, cx) {
-            let mut keywords = self.state.read(cx).config.alerts.keywords.clone();
-            if keywords.iter().all(|k| k.word != word) {
-                keywords.push(Keyword::new(word));
-                self.act(cx, |state, cx| state.set_keywords(json!(keywords), cx));
-            }
+        let mut keywords = self.state.read(cx).config.alerts.keywords.clone();
+        match self.typed_keyword(&mut keywords, cx) {
+            Err(refused) => return self.refuse(refused, cx),
+            Ok(true) => self.act(cx, |state, cx| state.set_keywords(json!(keywords), cx)),
+            Ok(false) => {}
         }
+        self.keyword
+            .update(cx, |field, cx| field.set_value("", window, cx));
     }
 
-    fn add_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(word) = self.editing.clone() else {
-            return;
-        };
-        if let Some(alias) = Self::take(&self.alias, window, cx) {
-            let mut keywords = self.state.read(cx).config.alerts.keywords.clone();
-            if let Some(keyword) = keywords.iter_mut().find(|k| k.word == word)
-                && !keyword.aliases.contains(&alias)
-            {
-                keyword.aliases.push(alias);
-                self.act(cx, |state, cx| state.set_keywords(json!(keywords), cx));
+    /// False when the text is still in the field, because it cannot be used.
+    fn add_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut keywords = self.state.read(cx).config.alerts.keywords.clone();
+        match self.typed_alias(&mut keywords, cx) {
+            Err(refused) => {
+                self.refuse(refused, cx);
+                return false;
             }
+            Ok(true) => self.act(cx, |state, cx| state.set_keywords(json!(keywords), cx)),
+            Ok(false) => {}
+        }
+        self.alias
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        true
+    }
+
+    /// The sheet closes: what was typed is meant, also without a tap on its button. One patch for
+    /// all of it, because a second one would come from a configuration that has changed.
+    pub fn settle(&mut self, cx: &mut Context<Self>) {
+        let config = self.state.read(cx).config.clone();
+        let mut patch = serde_json::Map::new();
+        let mut refused = Vec::new();
+        let mut keywords = config.alerts.keywords.clone();
+        let mut changed = false;
+        for added in [
+            self.typed_alias(&mut keywords, cx),
+            self.typed_keyword(&mut keywords, cx),
+        ] {
+            match added {
+                Ok(added) => changed |= added,
+                Err(why) => refused.push(why),
+            }
+        }
+        if changed {
+            patch.insert("alerts".into(), json!({ "keywords": keywords }));
+        }
+        let mut words = config.transcription.vocabulary.clone();
+        match self.typed_word(&mut words, cx) {
+            Ok(true) => {
+                patch.insert("transcription".into(), json!({ "vocabulary": words }));
+            }
+            Ok(false) => {}
+            Err(why) => refused.push(why),
+        }
+        let port = Self::typed(&self.port, cx).filter(|port| *port != self.saved_port.to_string());
+        let mut invalid = None;
+        match (self.typed_port(cx), port) {
+            (_, None) => {}
+            (Some(port), _) => {
+                patch.insert("mcp".into(), json!({ "port": port }));
+            }
+            (None, port) => invalid = port,
+        }
+        let title = Self::typed(&self.title, cx).unwrap_or_default();
+        let saved_port = self.saved_port;
+        self.act(cx, |state, cx| {
+            // It would start another session, so it waits in its field.
+            state.session_title = title;
+            if !patch.is_empty() {
+                state.patch_list(Value::Object(patch), cx);
+            }
+            if let Some(port) = invalid {
+                let s = t(cx);
+                let numbers = [saved_port, PORTS.0, PORTS.1].map(|n| n.to_string());
+                let [saved, first, last] = &numbers;
+                let why = fill(s.port_kept, &[saved, first, last]);
+                state.push_toast(true, fill(s.port_invalid, &[&port]), Some(why.into()), cx);
+            }
+        });
+        for refused in refused {
+            self.refuse(refused, cx);
         }
     }
 
@@ -268,6 +408,24 @@ impl SettingsView {
                     }
                 }));
                 let others = keyword.aliases.join(", ");
+                let exact = SwitchRow::new(
+                    format!("exact-{ix}"),
+                    s.keyword_exact,
+                    keyword.exact,
+                    cx.listener({
+                        let (word, exact) = (word.clone(), !keyword.exact);
+                        move |this, _, _, cx| {
+                            this.act(cx, |state, cx| {
+                                let mut keywords = state.config.alerts.keywords.clone();
+                                if let Some(k) = keywords.iter_mut().find(|k| k.word == word) {
+                                    k.exact = exact;
+                                }
+                                state.set_keywords(json!(keywords), cx);
+                            });
+                        }
+                    }),
+                )
+                .help(s.keyword_exact_help);
                 let edit = Btn::new(format!("aliases-{ix}"))
                     .icon(if open {
                         IconName::ChevronUp
@@ -278,8 +436,10 @@ impl SettingsView {
                     .on_tap(cx.listener({
                         let word = word.clone();
                         move |this, _, window, cx| {
-                            // A text typed for one word is not meant for another.
-                            Self::take(&this.alias, window, cx);
+                            // A text typed for one word belongs to it and to no other.
+                            if !this.add_alias(window, cx) {
+                                return;
+                            }
                             this.editing = (!open).then(|| word.clone());
                             cx.notify();
                         }
@@ -301,8 +461,12 @@ impl SettingsView {
                     .when(!open && !others.is_empty(), |el| {
                         el.child(muted(fill(s.aliases_list, &[&others]), cx).px_2())
                     })
+                    .when(!open && keyword.exact, |el| {
+                        el.child(muted(s.keyword_is_exact, cx).px_2())
+                    })
                     .when(open, |el| {
-                        el.child(muted(s.aliases_help, cx).px_2())
+                        el.child(exact)
+                            .child(muted(s.aliases_help, cx).px_2())
                             .child(self.aliases(keyword, cx))
                             .child(
                                 row()
@@ -318,7 +482,7 @@ impl SettingsView {
                                             .label(s.add)
                                             .big()
                                             .on_tap(cx.listener(|this, _, window, cx| {
-                                                this.add_alias(window, cx)
+                                                let _ = this.add_alias(window, cx);
                                             })),
                                     ),
                             )
@@ -781,7 +945,7 @@ impl SettingsView {
                 model
                     .error
                     .clone()
-                    .map(|error| match i18n::cause(&error, s) {
+                    .map(|error| match i18n::cause(&error, Work::Download, s) {
                         Some(cause) => format!("{cause}\n{error}"),
                         None => error,
                     })
@@ -895,6 +1059,14 @@ impl SettingsView {
                         ),
                     ),
             )
+            .child(self.toggle(
+                "double-check",
+                s.double_check,
+                Some(s.double_check_help),
+                config.transcription.double_check,
+                |on| json!({ "transcription": { "double_check": on } }),
+                cx,
+            ))
             .child(heading(s.vocabulary, cx))
             .child(muted(fill(s.vocabulary_help, &[&vocabulary_models]), cx))
             .child(
@@ -1329,6 +1501,10 @@ impl SettingsView {
                 cx,
             ))
             .child(heading(s.port, cx))
+            .child(muted(
+                fill(s.port_range, &[&PORTS.0.to_string(), &PORTS.1.to_string()]),
+                cx,
+            ))
             .child(
                 row()
                     .flex_wrap()
@@ -1473,7 +1649,9 @@ impl SettingsView {
                                     .state
                                     .update(cx, |state, cx| state.confirm(Confirm::NewSession, cx));
                                 if confirmed {
-                                    let title = Self::take(&this.title, window, cx);
+                                    let title = Self::typed(&this.title, cx);
+                                    this.title
+                                        .update(cx, |field, cx| field.set_value("", window, cx));
                                     this.act(cx, |state, cx| state.new_session(title, cx));
                                 }
                             })),
@@ -1643,7 +1821,7 @@ fn show_licences(cx: &mut App) {
     match file {
         Some(file) => cx.open_with_system(&file),
         None => cx.open_url(&format!(
-            "https://github.com/armio/opencomm/blob/main/{NOTICES}"
+            "https://github.com/armio/OpenComm/blob/main/{NOTICES}"
         )),
     }
 }

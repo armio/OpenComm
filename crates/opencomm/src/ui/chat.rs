@@ -10,9 +10,9 @@ use super::{
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FontWeight,
-    HighlightStyle, Hsla, IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledText, Subscription,
-    WeakEntity, Window, div, prelude::FluentBuilder as _, px, relative,
+    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    Role, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledText,
+    Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit_assets::IconName;
@@ -62,6 +62,8 @@ struct RowContext {
     strings: &'static Strings,
     look: Look,
     wide: bool,
+    /// Room for the name of the channel.
+    names: Pixels,
     open: Option<MessageId>,
     filter: Option<ChannelIndex>,
     arrivals: HashMap<MessageId, Instant>,
@@ -309,6 +311,7 @@ impl Render for ChatView {
             strings: t(cx),
             look,
             wide,
+            names: names_width(window.viewport_size().width, look.log, wide),
             open: self.open,
             filter,
             arrivals: self.arrivals.clone(),
@@ -401,6 +404,15 @@ fn card(content: impl IntoElement, _: &RowContext) -> gpui::Div {
     )
 }
 
+/// A wide window has room for longer names. In a narrow one they share a line with the time and the
+/// tags only.
+fn names_width(window: Pixels, scale: f32, wide: bool) -> Pixels {
+    if !wide {
+        return (window - px(280. * scale)).max(px(0.));
+    }
+    (window * 0.2).clamp(px(172. * scale), px(300. * scale))
+}
+
 struct Cells {
     time: String,
     channel: ChannelIndex,
@@ -426,6 +438,9 @@ impl Cells {
             }))
             .font_features(theme::tabular())
             .child(self.time);
+        // Names can start alike; the number on the device cannot. About how many letters fit.
+        let letters = (context.names - px(14.)) / (look.log_text(17.) * 0.6);
+        let long = self.name.chars().count() as f32 > letters;
         let chip = row()
             .min_w_0()
             .gap_2()
@@ -445,7 +460,18 @@ impl Cells {
                     .font_weight(FontWeight::BOLD)
                     .text_color(tint)
                     .child(self.name),
-            );
+            )
+            .when(long, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| format!("row-channel-{}", self.channel))
+                        .flex_shrink_0()
+                        .text_size(look.log_text(16.))
+                        .font_features(theme::tabular())
+                        .text_color(color(theme::SOFT_TEXT))
+                        .child(self.channel.to_string()),
+                )
+            });
         let body = div()
             .text_size(look.log_text(20.))
             .line_height(relative(1.4))
@@ -464,7 +490,7 @@ impl Cells {
                 .gap_4()
                 .items_start()
                 .child(cell(time).w(column(if twelve_hours { 104. } else { 72. })))
-                .child(cell(chip).flex_shrink_0().w(column(172.)))
+                .child(cell(chip).flex_shrink_0().w(context.names))
                 .child(body.flex_1().min_w_0())
                 .children(self.end.map(|end| cell(row()).flex_shrink_0().child(end)))
         } else {
@@ -530,6 +556,7 @@ pub fn is_problem(message: &Message) -> bool {
             SystemMarker::DeviceLost
                 | SystemMarker::AudioMissed
                 | SystemMarker::TranscriptionFailed
+                | SystemMarker::AppNotRunning
         )
     )
 }
@@ -787,9 +814,9 @@ fn actions(
         )
 }
 
-/// A word in a text that the model guessed is no reason for the strong look.
+/// Also in a text that the model guessed: missing a keyword costs more, and the text has its tag.
 pub fn has_keyword(message: &Message) -> bool {
-    !message.unclear && !message.keywords.is_empty()
+    !message.not_understood() && !message.keywords.is_empty()
 }
 
 /// Ranges that are safe to draw: in the text, on character boundaries, sorted, without overlap.

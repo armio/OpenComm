@@ -109,14 +109,11 @@ fn run(paths: AppPaths, options: RunOptions) -> ExitCode {
         .context("cannot create the folders")
         .and_then(|()| Ok(single_instance::acquire(&paths)?));
     let headless = options.headless;
-    let mut second = false;
     let folder = paths.config_dir.clone();
     let result = match instance {
         Ok(Instance::Primary(primary)) => start(paths, options, primary),
-        Ok(Instance::AlreadyRunning) => {
-            second = true;
-            show_running_app(&paths)
-        }
+        // It fails only when the running app does not answer, which the user has to know.
+        Ok(Instance::AlreadyRunning) => show_running_app(&paths),
         Err(error) => Err(error),
     };
     let Err(error) = result else {
@@ -124,7 +121,7 @@ fn run(paths: AppPaths, options: RunOptions) -> ExitCode {
     };
     tracing::error!("cannot start: {error:#}");
     eprintln!("Error: {error:#}");
-    if !headless && !second {
+    if !headless {
         show_failure(&folder, &error);
     }
     ExitCode::FAILURE

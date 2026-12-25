@@ -86,9 +86,6 @@ impl Core {
             },
         )?;
 
-        if let Some(error) = &primary.socket_error {
-            tracing::error!("no control socket: {error}");
-        }
         let server = AgentServer::spawn(
             handle.clone(),
             &paths,

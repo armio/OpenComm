@@ -1,20 +1,20 @@
 //! What is missing or broken, and the one tap that helps. Shown inside the main window: large while
-//! the log is empty, as a band above the log otherwise.
+//! the log is empty or when the user asks for it, as a short band above the log otherwise.
 
 use super::{
-    i18n::{self, Strings, fill, megabytes, t},
+    i18n::{self, Strings, Work, fill, megabytes, t},
     kit::{self, Btn, Tone, icon, row},
-    state::{AppState, Notice, Sheet, Tab},
+    state::{AppState, Confirm, Notice, Sheet, Tab},
     theme::{self, color, text},
 };
 use gpui::{
-    App, Entity, FontWeight, IntoElement, ParentElement as _, SharedString, Styled as _, div,
-    prelude::FluentBuilder as _, px, relative,
+    App, Entity, FontWeight, IntoElement, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_kit_assets::IconName;
 use opencomm_core::{
     api::{Folder, PermissionKind},
-    status::ProblemKind,
+    status::{CaptureState, DeviceFailure, ProblemKind},
 };
 
 type Act = Box<dyn Fn(&mut AppState, &mut gpui::Context<AppState>)>;
@@ -24,6 +24,9 @@ struct Content {
     /// Color of the icon and the edge.
     tint: u32,
     title: SharedString,
+    /// What to do now, in one short sentence. The band shows nothing else under the title.
+    now: Option<SharedString>,
+    /// All of it, for the large card.
     body: Option<SharedString>,
     /// The exact words of the app or the system, which are English.
     detail: Option<SharedString>,
@@ -50,11 +53,14 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
         .map(|m| m.id.clone())
         .unwrap_or_default();
     let name = info.map_or_else(|| id.clone(), |m| m.name.clone());
+    // The exact words of the audio system about the input.
+    let reason = || state.capture.reason.clone().map(SharedString::from);
     match notice {
         Notice::MicrophoneDenied => Content {
             icon: IconName::MicOff,
             tint: theme::DANGER,
             title: s.mic_denied_title.into(),
+            now: Some(s.mic_denied_now.into()),
             body: Some(s.mic_denied_body.into()),
             detail: None,
             progress: None,
@@ -67,6 +73,7 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
             icon: IconName::MicOff,
             tint: theme::DANGER,
             title: s.mic_denied_title.into(),
+            now: Some(s.mic_restricted_now.into()),
             body: Some(s.mic_restricted_body.into()),
             detail: None,
             progress: None,
@@ -91,27 +98,41 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
                     &[&(state.issues.len() - 1).to_string()],
                 );
             }
-            body.push(' ');
-            body += s.config_invalid_body;
+            for more in [s.config_invalid_body, s.config_restore_help] {
+                body.push(' ');
+                body += more;
+            }
+            let armed = state.is_armed(&Confirm::RestoreConfig);
             Content {
                 icon: IconName::TriangleAlert,
                 tint: theme::WARNING,
                 title: s.config_invalid_title.into(),
+                now: Some(s.config_invalid_now.into()),
                 body: Some(body.into()),
                 detail: state.issues.first().map(|i| i.message.clone().into()),
                 progress: None,
                 action: action(s.open_config_folder, Tone::Neutral, |state, cx| {
                     state.open_folder(Folder::Config, cx)
                 }),
-                other: None,
+                // It replaces a file, so it takes two taps.
+                other: if armed {
+                    action(s.config_restore_confirm, Tone::Danger, |state, cx| {
+                        state.restore_config(cx)
+                    })
+                } else {
+                    action(s.config_restore, Tone::Neutral, |state, cx| {
+                        state.restore_config(cx)
+                    })
+                },
             }
         }
         Notice::ChooseInput => Content {
             icon: IconName::Cable,
             tint: theme::ACCENT,
             title: s.setup_input_title.into(),
+            now: Some(s.setup_input_now.into()),
             body: Some(s.setup_input_body.into()),
-            detail: None,
+            detail: reason(),
             progress: None,
             action: action(s.setup_input_action, Tone::Primary, |state, cx| {
                 state.open(Sheet::Settings(Tab::Input), cx)
@@ -125,12 +146,21 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
                 .clone()
                 .or_else(|| state.config.input.device_name.clone())
                 .unwrap_or_else(|| s.the_input.into());
+            // Only one of them is about a cable, so the others must not send anybody to look for it.
+            let (title, now) = match state.capture.failure {
+                Some(DeviceFailure::NotConnected) => (s.device_gone_title, s.device_gone_now),
+                Some(DeviceFailure::CannotOpen) => (s.device_closed_title, s.device_closed_now),
+                Some(DeviceFailure::NoAudio) => (s.device_silent_title, s.device_silent_now),
+                Some(DeviceFailure::DriverStuck) => (s.problem_driver_title, s.problem_driver_now),
+                None => (s.device_lost_title, s.device_lost_now),
+            };
             Content {
                 icon: IconName::Unplug,
                 tint: theme::WARNING,
-                title: fill(s.device_lost_title, &[&device]).into(),
-                body: Some(s.device_lost_body.into()),
-                detail: None,
+                title: fill(title, &[&device]).into(),
+                now: Some(now.into()),
+                body: Some(format!("{now} {}", s.device_lost_body).into()),
+                detail: reason(),
                 progress: None,
                 action: action(s.setup_input_action, Tone::Neutral, |state, cx| {
                     state.open(Sheet::Settings(Tab::Input), cx)
@@ -142,8 +172,9 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
             icon: IconName::ListPlus,
             tint: theme::ACCENT,
             title: s.setup_channels_title.into(),
+            now: Some(s.setup_channels_now.into()),
             body: Some(s.setup_channels_body.into()),
-            detail: None,
+            detail: reason(),
             progress: None,
             action: action(s.add_channels, Tone::Primary, |state, cx| {
                 state.open(Sheet::Settings(Tab::Input), cx)
@@ -161,6 +192,7 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
                 icon: IconName::Download,
                 tint: theme::ACCENT,
                 title: s.model_missing_title.into(),
+                now: Some(s.model_missing_now.into()),
                 body: Some(body.into()),
                 detail: None,
                 progress: None,
@@ -183,6 +215,7 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
                 icon: IconName::Download,
                 tint: theme::ACCENT,
                 title: s.model_downloading_title.into(),
+                now: None,
                 body: Some(
                     format!(
                         "{name}: {} / {}",
@@ -203,6 +236,7 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
             icon: IconName::Cpu,
             tint: theme::MUTED_TEXT,
             title: s.model_loading_title.into(),
+            now: Some(s.model_loading_now.into()),
             body: Some(s.model_loading_body.into()),
             detail: None,
             progress: None,
@@ -219,9 +253,10 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
                 icon: IconName::TriangleAlert,
                 tint: theme::DANGER,
                 title: s.model_failed_title.into(),
+                now: Some(s.model_failed_now.into()),
                 body: error
                     .as_deref()
-                    .and_then(|e| i18n::cause(e, s))
+                    .and_then(|e| i18n::cause(e, Work::Download, s))
                     .map(Into::into),
                 detail: error.map(Into::into),
                 progress: None,
@@ -262,7 +297,10 @@ fn problem(kind: ProblemKind, state: &AppState, s: &'static Strings) -> Content 
             None,
         ),
         // It has a notice of its own.
-        ProblemKind::InputDevice | ProblemKind::Capture => red(
+        ProblemKind::InputDevice
+        | ProblemKind::Capture
+        | ProblemKind::NoInputDevice
+        | ProblemKind::NoChannels => red(
             IconName::MicOff,
             s.problem_capture_title,
             s.problem_capture_body.into(),
@@ -279,6 +317,14 @@ fn problem(kind: ProblemKind, state: &AppState, s: &'static Strings) -> Content 
                 }),
             )
         }
+        ProblemKind::TextFiles => yellow(
+            IconName::TriangleAlert,
+            s.problem_text_files_title,
+            s.problem_text_files_body,
+            action(s.open_folder, Tone::Neutral, |state, cx| {
+                state.open_folder(Folder::Sessions, cx)
+            }),
+        ),
         ProblemKind::TranscriptionBehind => {
             let wait = state.queue.oldest_wait_ms;
             let title = if wait >= 1000 {
@@ -332,9 +378,32 @@ fn problem(kind: ProblemKind, state: &AppState, s: &'static Strings) -> Content 
             choose_model(s.settings),
         ),
     };
+    let now = match kind {
+        ProblemKind::AudioDriver => s.problem_driver_now,
+        ProblemKind::InputDevice
+        | ProblemKind::Capture
+        | ProblemKind::NoInputDevice
+        | ProblemKind::NoChannels => s.problem_capture_now,
+        ProblemKind::Log => s.problem_log_now,
+        ProblemKind::TextFiles => s.problem_text_files_now,
+        ProblemKind::TranscriptionBehind => s.problem_behind_now,
+        ProblemKind::ModelOnProcessor | ProblemKind::Model => s.problem_processor_now,
+        ProblemKind::Socket => s.problem_socket_now,
+        ProblemKind::Clips => s.problem_clips_now,
+        ProblemKind::Sound => s.problem_sound_now,
+        ProblemKind::Download => s.problem_download_now,
+    };
     // The exact text of the app, in English, is left out where the body says everything.
-    let error = state.problem(kind).map(|p| p.error.message.as_str());
-    let cause = error.and_then(|e| i18n::cause(e, s));
+    let reason = match kind {
+        ProblemKind::Capture => state.capture.reason.as_deref(),
+        _ => None,
+    };
+    let error = reason.or_else(|| state.problem(kind).map(|p| p.error.message.as_str()));
+    let work = match kind {
+        ProblemKind::Download | ProblemKind::Model => Work::Download,
+        _ => Work::Other,
+    };
+    let cause = error.and_then(|e| i18n::cause(e, work, s));
     let body = match cause {
         Some(cause) => format!("{cause} {body}"),
         None => body,
@@ -347,6 +416,7 @@ fn problem(kind: ProblemKind, state: &AppState, s: &'static Strings) -> Content 
         icon: name,
         tint,
         title,
+        now: Some(now.into()),
         body: Some(body.into()),
         detail: error.filter(|_| exact).map(|e| e.to_owned().into()),
         progress: None,
@@ -367,20 +437,93 @@ pub fn title(notice: Notice, state: &AppState, cx: &App) -> SharedString {
     content(notice, state, cx).title
 }
 
+/// The most urgent notice in one line, with its color.
+pub fn headline(state: &AppState, cx: &App) -> Option<(u32, SharedString)> {
+    let first = state.notices().into_iter().next()?;
+    let c = content(first, state, cx);
+    Some((c.tint, c.title))
+}
+
+/// The most urgent notice in two or three words, for the smallest overlay.
+pub fn short_headline(state: &AppState, cx: &App) -> Option<SharedString> {
+    let s = t(cx);
+    let short = match state.notices().into_iter().next()? {
+        Notice::MicrophoneDenied | Notice::MicrophoneRestricted => s.short_microphone,
+        Notice::ConfigInvalid => s.short_config,
+        Notice::ChooseInput => s.short_input,
+        Notice::DeviceLost => s.short_input_lost,
+        Notice::ChooseChannels => s.short_channels,
+        Notice::ModelMissing => s.short_model,
+        Notice::ModelDownloading => s.short_downloading,
+        Notice::ModelLoading => s.short_loading,
+        Notice::ModelFailed => s.short_model_failed,
+        Notice::Problem(kind) => match kind {
+            ProblemKind::AudioDriver => s.short_driver,
+            ProblemKind::InputDevice => s.short_input_lost,
+            ProblemKind::Capture | ProblemKind::NoInputDevice | ProblemKind::NoChannels => {
+                s.short_capture
+            }
+            ProblemKind::Log => s.short_log,
+            ProblemKind::TranscriptionBehind if state.queue.oldest_wait_ms < 1000 => s.state_behind,
+            ProblemKind::TranscriptionBehind => {
+                let seconds = (state.queue.oldest_wait_ms / 1000).to_string();
+                return Some(fill(s.short_behind, &[&seconds]).into());
+            }
+            ProblemKind::Model => s.short_model_failed,
+            ProblemKind::ModelOnProcessor => s.short_slow_model,
+            ProblemKind::Socket => s.short_socket,
+            ProblemKind::Clips => s.short_clips,
+            ProblemKind::TextFiles => s.short_text_files,
+            ProblemKind::Sound => s.short_sound,
+            ProblemKind::Download => s.short_download,
+        },
+    };
+    Some(short.into())
+}
+
+/// What the input does now, for the bars of both windows.
+pub fn capture_state(state: &AppState, s: &'static Strings) -> (u32, IconName, &'static str) {
+    let capture = &state.capture;
+    match capture.state {
+        CaptureState::Stopped => (theme::MUTED_TEXT, IconName::MicOff, s.state_stopped),
+        // Some devices need long. Nothing is wrong, so nothing looks urgent.
+        CaptureState::Starting if capture.slow => (theme::SOFT_TEXT, IconName::Mic, s.state_slow),
+        CaptureState::Starting => (theme::WARNING, IconName::Mic, s.state_starting),
+        CaptureState::Running if state.is_behind() => {
+            (theme::WARNING, IconName::ClockAlert, s.state_behind)
+        }
+        CaptureState::Running => (theme::ACCENT, IconName::Mic, s.state_running),
+        CaptureState::Reconnecting => (theme::WARNING, IconName::Unplug, s.state_reconnecting),
+    }
+}
+
+/// How much of a notice there is room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    /// A card with everything.
+    Large,
+    /// A band above the log: the title, one sentence and the buttons.
+    Band,
+    /// The band without its buttons, which would push the words into so many lines that no room is
+    /// left for the log. A tap opens the card, which has them.
+    Words,
+}
+
 pub fn notice(
     kind: Notice,
-    large: bool,
+    size: Size,
     state: &Entity<AppState>,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    let large = size == Size::Large;
     let c = content(kind, state.read(cx), cx);
+    let name = match kind {
+        Notice::Problem(kind) => format!("{kind:?}"),
+        kind => format!("{kind:?}"),
+    };
     let button = |id: &str, action: Option<(SharedString, Tone, Act)>| {
         action.map(|(label, tone, act)| {
             let state = state.clone();
-            let name = match kind {
-                Notice::Problem(kind) => format!("{kind:?}"),
-                kind => format!("{kind:?}"),
-            };
             Btn::new(format!("{id}-{name}"))
                 .label(label)
                 .tone(tone)
@@ -392,6 +535,12 @@ pub fn notice(
         .into_iter()
         .flatten()
         .collect();
+    let text_of_card = if large {
+        c.body.or(c.now)
+    } else {
+        c.now.or(c.body)
+    };
+    let title = c.title.clone();
     let words = kit::column()
         .flex_1()
         .min_w_0()
@@ -403,16 +552,18 @@ pub fn notice(
                 .font_weight(FontWeight::BOLD)
                 .child(c.title),
         )
-        .children(c.body.map(|body| {
+        .children(text_of_card.map(|body| {
             div()
-                .text_size(text(if large { 18. } else { 15. }, cx))
-                .line_height(relative(1.4))
-                .text_color(color(theme::SOFT_TEXT))
+                .text_size(text(if large { 18. } else { 17. }, cx))
+                .line_height(relative(if large { 1.4 } else { 1.25 }))
+                .text_color(color(if large { theme::SOFT_TEXT } else { theme::TEXT }))
                 .child(body)
         }))
-        .children(c.detail.map(|detail| {
-            kit::muted(detail, cx).when(!large, |el| el.line_clamp(2).text_ellipsis())
-        }))
+        .children(
+            c.detail
+                .filter(|_| large)
+                .map(|detail| kit::muted(detail, cx)),
+        )
         .children(
             c.progress
                 .map(|part| div().pt_2().child(kit::progress(part))),
@@ -444,12 +595,29 @@ pub fn notice(
             .flex_shrink_0()
             .gap_4()
             .px_4()
-            .py(px(10.))
+            .py(kit::GAP)
             .bg(color(theme::SURFACE))
             .border_l_4()
             .border_color(tint)
-            .child(icon(c.icon, 28., tint))
-            .child(words)
-            .children(buttons)
+            .child(
+                // The words open everything that is known about it.
+                kit::target(format!("details-{name}"), kit::TARGET)
+                    .role(Role::Button)
+                    .aria_label(format!("{title}. {}", t(cx).details))
+                    .flex_1()
+                    .min_w_0()
+                    .gap_4()
+                    .active(|s| s.bg(color(theme::PRESSED)))
+                    .child(icon(c.icon, 28., tint))
+                    .child(words)
+                    .child(icon(IconName::ChevronRight, 24., color(theme::SOFT_TEXT)))
+                    .on_click({
+                        let state = state.clone();
+                        move |_, _, cx| {
+                            state.update(cx, |state, cx| state.show_all_notices(true, cx))
+                        }
+                    }),
+            )
+            .when(size == Size::Band, |el| el.children(buttons))
     }
 }

@@ -5,18 +5,21 @@ use super::{
     i18n::{fill, t},
     kit::{self, Btn, Tone, icon, row},
     log::{Phase, Row},
+    notices,
+    pan::SLOP,
     state::{AppState, UiEvent},
     theme::{self, channel_color, color, text},
 };
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowBounds,
-    WindowKind, WindowOptions, div, point, prelude::FluentBuilder as _, px, relative, size,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement as _, Pixels, Point, Render, Role, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, WindowBounds, WindowKind, WindowOptions, div, point,
+    prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_component::Root;
 use gpui_kit_assets::IconName;
-use opencomm_core::{events::AlertLevel, model::Message, status::CaptureState, traits::AppWindow};
+use opencomm_core::{events::AlertLevel, model::Message, traits::AppWindow};
 use serde_json::json;
 use std::time::Duration;
 
@@ -30,6 +33,8 @@ const ALERT: Duration = Duration::from_secs(3);
 pub struct Overlay {
     state: Entity<AppState>,
     alert: Option<(AlertLevel, Task<()>)>,
+    /// Where the finger is on the bar, until it moves the window.
+    held: Option<Point<Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -95,6 +100,7 @@ impl Overlay {
             ],
             state,
             alert: None,
+            held: None,
         }
     }
 
@@ -185,15 +191,16 @@ impl Render for Overlay {
         let low = size.height < theme::log_text(230., cx);
         let state = self.state.read(cx);
         let muted = state.config.alerts.muted;
-        let (tint, status) = match state.capture.state {
-            CaptureState::Stopped => (theme::MUTED_TEXT, s.state_stopped),
-            CaptureState::Starting => (theme::WARNING, s.state_starting),
-            CaptureState::Running if state.is_behind() => (theme::WARNING, s.state_behind),
-            CaptureState::Running => (theme::ACCENT, s.state_running),
-            CaptureState::Reconnecting => (theme::WARNING, s.state_reconnecting),
-        };
+        let (tint, _, status) = notices::capture_state(state, s);
+        // The user may see nothing but this window, so what is wrong takes the place of the state.
+        let notice = notices::headline(state, cx);
+        let wrong = notice.is_some();
+        let (tint, status) = notice.unwrap_or((tint, status.into()));
+        let small = size.width < text(460., cx);
+        let shown = notices::short_headline(state, cx).filter(|_| small);
+        let shown = shown.unwrap_or_else(|| status.clone());
         // A long state needs the place of the label.
-        let narrow = size.width < text(460., cx) || state.is_behind();
+        let narrow = small || state.is_behind() || wrong;
         // The lines of text that fit under one name. A longer message ends with an ellipsis.
         let bars = px(kit::PRIMARY_TARGET + 12. + 8. + 16.);
         let tail_height = if low {
@@ -271,17 +278,47 @@ impl Render for Overlay {
                     .p(px(6.))
                     .bg(color(theme::CARD))
                     .child(
-                        // The window has no title bar: this part of the bar moves it.
-                        row()
-                            .id("overlay-drag")
+                        // The window has no title bar: this part of the bar moves it. While it tells
+                        // what is wrong, a tap shows the main window, where the way out is.
+                        kit::target("overlay-drag", kit::PRIMARY_TARGET)
                             .flex_1()
                             .min_w_0()
                             .h(px(kit::PRIMARY_TARGET))
                             .px_2()
                             .gap_2()
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.start_window_move();
+                            .when(wrong, |el| {
+                                el.role(Role::Button)
+                                    .aria_label(format!("{status}. {}", s.show_main))
+                                    .active(|s| s.bg(color(theme::PRESSED)))
                             })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                                    this.held = Some(event.position);
+                                }),
+                            )
+                            // Not at once: the system takes over the mouse, and a tap would end there.
+                            .on_mouse_move(cx.listener(
+                                |this, event: &MouseMoveEvent, window, _| {
+                                    let Some(start) = this.held else {
+                                        return;
+                                    };
+                                    if event.pressed_button != Some(MouseButton::Left) {
+                                        this.held = None;
+                                    } else if (event.position - start).magnitude()
+                                        > f64::from(SLOP.as_f32())
+                                    {
+                                        this.held = None;
+                                        window.start_window_move();
+                                    }
+                                },
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // Without it the finger moved the window.
+                                if this.held.take().is_some() && wrong {
+                                    cx.defer(super::show_main_window);
+                                }
+                            }))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -291,10 +328,25 @@ impl Render for Overlay {
                             )
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_size(text(16., cx))
+                                    .debug_selector(move || {
+                                        let name = if wrong { "notice" } else { "state" };
+                                        format!("overlay-{name}")
+                                    })
+                                    .flex_1()
+                                    .min_w_0()
+                                    .map(|el| {
+                                        if wrong {
+                                            el.line_clamp(2)
+                                                .text_ellipsis()
+                                                .text_size(text(15., cx))
+                                                .line_height(relative(1.2))
+                                                .text_color(color(tint))
+                                        } else {
+                                            el.truncate().text_size(text(16., cx))
+                                        }
+                                    })
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(status),
+                                    .child(shown),
                             ),
                     )
                     .child(
