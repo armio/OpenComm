@@ -395,6 +395,11 @@ mod tests {
         );
         let issue = &parse_toml("a = 1\na = 2").unwrap_err()[0];
         assert!(issue.message.contains("duplicate key"), "{issue}");
+        // The path of the whole document says nothing to a reader. Others stay.
+        assert!(issue.to_string().starts_with("line 2: TOML"), "{issue}");
+        let issue = &parse_toml("ui.font_scale = 90").unwrap_err()[0];
+        let named = "line 1: ui.font_scale: ";
+        assert!(issue.to_string().starts_with(named), "{issue}");
     }
 
     #[test]

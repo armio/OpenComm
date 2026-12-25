@@ -177,6 +177,7 @@ pub enum MessageKind {
 #[serde(rename_all = "snake_case")]
 pub enum SystemMarker {
     CaptureStarted,
+    /// Also after [`NoChannelOn`](Self::NoChannelOn) when capture ends before its device ever opened.
     CaptureStopped,
     DeviceLost,
     /// `duration_ms` is how long no audio arrived.
@@ -195,7 +196,8 @@ pub enum SystemMarker {
     /// the app was not running, exact to a few seconds.
     AppNotRunning,
     /// Nothing is transcribed from here on: capture is wanted, but no channel is enabled. One when that
-    /// begins, also when capture starts like this.
+    /// begins, also when capture starts like this. It always ends with [`ChannelOn`](Self::ChannelOn) or
+    /// [`CaptureStopped`](Self::CaptureStopped).
     NoChannelOn,
     /// Capture is wanted and a channel is enabled again after NoChannelOn. `duration_ms` is how long no
     /// channel was enabled.
@@ -279,7 +281,7 @@ pub struct Message {
     /// Milliseconds from the end of the speech to the finished text. Unset for system messages. The first word is older: duration_ms + latency_ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u32>,
-    /// Alert keywords in the text, sorted by position, without overlaps.
+    /// Alert keywords in the text, sorted by position. Their places do not overlap, but the cues of a range such as "cues 42 to 45" share one place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<KeywordHit>,
     /// Marked by the user.

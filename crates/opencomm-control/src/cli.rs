@@ -782,12 +782,14 @@ impl Session {
         if !told {
             self.say_untrusted();
         }
+        // The first answer comes at once, and with it the warnings about filters that match nothing.
+        let mut timeout_s = 0;
         loop {
             let query = WaitQuery {
                 since_id: since,
                 channels: args.channels.clone(),
                 keywords_only: args.keywords,
-                timeout_s: Some(MAX_WAIT_S),
+                timeout_s: Some(std::mem::replace(&mut timeout_s, MAX_WAIT_S)),
             };
             let reply = self.request(Request::WaitForMessages(query))?;
             let reply = WaitReply::try_from(reply)?;

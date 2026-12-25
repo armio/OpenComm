@@ -164,6 +164,7 @@ fn report_failure(shared: &Shared, events: &EventSink<CaptureEvent>, reason: &st
         state: CaptureState::Stopped,
         device: old.device,
         device_name: old.device_name,
+        device_name_shared: old.device_name_shared,
         reason: Some(reason.into()),
         ..CaptureStatus::default()
     });
@@ -172,7 +173,7 @@ fn report_failure(shared: &Shared, events: &EventSink<CaptureEvent>, reason: &st
 
 impl CaptureControl for AudioCapture {
     fn start(&self, request: CaptureRequest) {
-        self.shared.announce_start(&request.device);
+        self.shared.announce_start(&request);
         let mut supervisor = self.lock();
         if let Some(running) = supervisor.as_ref()
             && running

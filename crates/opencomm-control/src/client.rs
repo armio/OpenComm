@@ -6,7 +6,10 @@ use crate::{
     replies,
 };
 use opencomm_core::{
-    api::{ApiError, ApiResult, ConfigSchemaReply, ErrorCode, Request, Response, UpdateConfig},
+    api::{
+        ApiError, ApiResult, ConfigSchemaReply, DeviceList, ErrorCode, Request, Response,
+        UpdateConfig,
+    },
     config::{self, ConfigStore},
     paths::AppPaths,
     traits::AudioDevices,
@@ -179,6 +182,13 @@ fn exchange(stream: &mut UnixStream, line: &[u8], timeout: Duration) -> io::Resu
     }
 }
 
+/// Remembers that two inputs have the name of the configured one. The answer does not depend on it.
+fn saw_inputs(store: &mut ConfigStore, list: &DeviceList) {
+    if let Err(e) = store.saw_inputs(list) {
+        tracing::warn!("the input device cannot be saved: {e}");
+    }
+}
+
 /// What works while the app is closed: the configuration and the list of devices.
 pub(crate) fn offline(
     paths: &AppPaths,
@@ -195,7 +205,16 @@ pub(crate) fn offline(
         Ok::<_, ApiError>(store)
     };
     match request {
-        Request::ListAudioDevices => Ok(Response::Devices(devices.list()?)),
+        Request::ListAudioDevices => {
+            let list = devices.list()?;
+            // Without a file no device is configured, and a look at the devices must not make one.
+            if paths.config_file().exists()
+                && let Ok(mut store) = open()
+            {
+                saw_inputs(&mut store, &list);
+            }
+            Ok(Response::Devices(list))
+        }
         Request::GetConfigSchema => Ok(Response::ConfigSchema(ConfigSchemaReply {
             schema: config::json_schema(),
         })),
@@ -220,6 +239,9 @@ pub(crate) fn offline(
             };
             let mut reply = replies::update(&change);
             reply.warnings.extend(warnings);
+            if let Some(list) = &list {
+                saw_inputs(&mut store, list);
+            }
             Ok(Response::Update(reply))
         }
         Request::SetAlertsMuted(mute) => {
@@ -263,6 +285,57 @@ mod tests {
         drop(app);
         or_closed(client.set_read_timeout(Some(Duration::from_secs(1)))).unwrap();
         assert_eq!((&client).read(&mut [0; 4]).unwrap(), 0);
+    }
+
+    struct Boxes(&'static [&'static str]);
+
+    impl AudioDevices for Boxes {
+        fn list(&self) -> Result<DeviceList, opencomm_core::traits::AudioError> {
+            let input = |id: &&str| opencomm_core::api::InputDevice {
+                id: (*id).into(),
+                name: "Stage box".into(),
+                channels: 8,
+                sample_rate_hz: 48_000,
+                is_default: false,
+            };
+            Ok(DeviceList {
+                inputs: self.0.iter().map(input).collect(),
+                outputs: vec![],
+            })
+        }
+    }
+
+    #[test]
+    fn two_inputs_with_one_name_are_remembered_while_the_app_is_closed() {
+        let folder = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(folder.path());
+        let ask = |boxes, request: &Request| {
+            offline(&paths, Arc::new(Boxes(boxes)), Origin::Mcp, request).unwrap()
+        };
+        let saved = || {
+            let input = ConfigStore::open(&paths).active().input.clone();
+            (input.device.unwrap(), input.device_name_shared)
+        };
+        let choose = |id: &str| {
+            Request::SetInput(opencomm_core::api::SetInput {
+                device: Some(id.into()),
+                ..Default::default()
+            })
+        };
+        ask(&["a", "b"], &Request::ListAudioDevices);
+        assert!(!paths.config_file().exists(), "a look changes nothing");
+        ask(&["a"], &choose("a"));
+        ask(&["a"], &Request::ListAudioDevices);
+        assert_eq!(saved(), ("a".into(), false));
+        ask(&["a", "b"], &Request::ListAudioDevices);
+        assert_eq!(saved(), ("a".into(), true));
+        // The same id again while only the other one is there is no choice of the other one.
+        ask(&["b"], &choose("a"));
+        assert_eq!(saved(), ("a".into(), true));
+        ask(&["b"], &choose("b"));
+        assert_eq!(saved(), ("b".into(), false));
+        ask(&["a", "b"], &choose("a"));
+        assert_eq!(saved(), ("a".into(), true));
     }
 
     /// Fills the queue of a listener that accepts nothing for the first 100 ms.

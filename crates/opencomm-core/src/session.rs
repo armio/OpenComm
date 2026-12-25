@@ -13,8 +13,8 @@ use crate::{
     SAMPLE_RATE_HZ,
     api::{
         ApiError, ChannelSelector, DEFAULT_TRANSCRIPT_LIMIT, ErrorCode, ExportFormat, ExportReply,
-        MAX_SESSION_MESSAGES, MAX_TRANSCRIPT_LIMIT, TranscriptQuery, TranscriptReply,
-        UNTRUSTED_NOTE,
+        MAX_SESSION_MESSAGES, MAX_TRANSCRIPT_LIMIT, NO_KEYWORDS_IN_SYSTEM_MESSAGES,
+        TranscriptQuery, TranscriptReply, UNTRUSTED_NOTE, sender_key,
     },
     config::{LogFormat, atomic_write},
     model::{ChannelIndex, Message, MessageId, NewMessage, SessionId, SessionMeta},
@@ -255,7 +255,11 @@ impl SessionLog {
     /// from older sessions too, so a client with an old `since_id` misses nothing.
     ///
     /// The next id is one above the highest id in any session file, also when the newest file is
-    /// damaged or empty. When a file cannot be read, its ids are unknown, and the next one is at least
+    /// damaged or empty. A session without an end record may lack messages in its text files, because a
+    /// write failed before the crash: they are written anew from the session file. When that fails, it
+    /// is tried again with every message, see [`text_trouble`](Self::text_trouble).
+    ///
+    /// When a file cannot be read, its ids are unknown, and the next one is at least
     /// the Unix time in seconds; see [`open_in_memory`](Self::open_in_memory).
     pub fn open(
         paths: &AppPaths,
@@ -317,7 +321,7 @@ impl SessionLog {
                 (meta, Some(file))
             }
         };
-        Ok(Self {
+        let mut log = Self {
             paths: paths.clone(),
             options,
             current,
@@ -340,7 +344,14 @@ impl SessionLog {
             last_id,
             jumps,
             senders,
-        })
+        };
+        if log.interrupted.is_some() && log.current.message_count > 0 {
+            log.broken = log.text_formats();
+            log.repair_text_files();
+            // Opened again by the first message, which looks at what is in them then.
+            log.side_files.clear();
+        }
+        Ok(log)
     }
 
     /// For the case that [`open`](Self::open) fails: a new session that lives in memory until its
@@ -672,7 +683,9 @@ impl SessionLog {
     /// `ids_restarted`, no messages, and `last_id` to go on from.
     ///
     /// `resolve_channel` turns a sender name into a channel. A name without a channel matches
-    /// messages by their stored sender. When no saved message has it either, `warnings` says so.
+    /// messages by their stored sender. `warnings` names a filter that nothing can match: a name that no
+    /// saved message has either, and `keywords_only` for the messages of the app itself. For
+    /// `wait_for_messages` see [`WaitQuery::warnings`](crate::api::WaitQuery::warnings).
     pub fn prepare_query(
         &self,
         query: &TranscriptQuery,
@@ -689,6 +702,7 @@ impl SessionLog {
             keywords_only: query.keywords_only,
         };
         let mut warnings = Vec::new();
+        let app = sender_key(crate::APP_NAME);
         for selector in &query.channels {
             match selector {
                 ChannelSelector::Index(channel) => filter.channels.push(*channel),
@@ -696,8 +710,7 @@ impl SessionLog {
                     Some(channel) => filter.channels.push(channel),
                     None => {
                         let sender = sender_key(name);
-                        let known =
-                            self.senders.contains(&sender) || sender == sender_key(crate::APP_NAME);
+                        let known = self.senders.contains(&sender) || sender == app;
                         if !known {
                             warnings.push(format!(
                                 "no channel in the configuration and no saved message has the name {name:?}, so nothing matches it; get_status lists the channels"
@@ -707,6 +720,15 @@ impl SessionLog {
                     }
                 },
             }
+        }
+        // Somebody whose words can have a keyword.
+        let speaks = |sender: &String| *sender != app && self.senders.contains(sender);
+        if filter.keywords_only
+            && filter.senders.contains(&app)
+            && filter.channels.is_empty()
+            && !filter.senders.iter().any(speaks)
+        {
+            warnings.push(NO_KEYWORDS_IN_SYSTEM_MESSAGES.to_owned());
         }
         let from_start = query.since_id.is_some() || query.since_ms.is_some();
 
@@ -1239,11 +1261,6 @@ fn id_from_time(now: DateTime<Utc>) -> MessageId {
 fn session_limit(limit: Option<u32>) -> usize {
     let limit = limit.unwrap_or(MAX_SESSION_MESSAGES);
     limit.clamp(1, MAX_SESSION_MESSAGES) as usize
-}
-
-/// How names of senders are compared.
-fn sender_key(name: &str) -> String {
-    name.trim().to_lowercase()
 }
 
 /// The jumps in the ids and the senders of all sessions. `last_id` is what this run goes on from, and

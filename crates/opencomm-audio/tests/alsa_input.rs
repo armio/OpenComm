@@ -9,11 +9,12 @@ use opencomm_core::{
     frames::{AudioBlock, FrameMessage, frame_channel},
     levels::Meters,
     model::ChannelIndex,
-    status::{CaptureState, DeviceFailure},
+    status::{CaptureState, CaptureStatus, DeviceFailure},
     traits::{AudioDevices, CaptureControl, CaptureRequest},
 };
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -93,6 +94,7 @@ pcm.{NAME} {{
         capture.start(CaptureRequest {
             device: selector.clone(),
             device_name: None,
+            device_name_shared: false,
             channels: (1..=4).filter_map(ChannelIndex::new).collect(),
         });
         let mut blocks: BTreeMap<u16, Vec<AudioBlock>> = BTreeMap::new();
@@ -127,6 +129,96 @@ pcm.{NAME} {{
         }
     }
     two_inputs_with_the_name_are_ambiguous(&list);
+    another_input_with_the_name_is_never_opened(&conf);
+}
+
+/// Rows of what is connected one after the other, and what runs then.
+fn another_input_with_the_name_is_never_opened(conf: &Path) {
+    let connect = |boxes: &[u8]| {
+        let boxes: String = boxes
+            .iter()
+            .map(|n| {
+                format!(
+                    r#"pcm.box{n} {{
+  type file
+  file /dev/null
+  infile /dev/zero
+  format raw
+  slave.pcm {{ type multi slaves.a {{ pcm {{ type null }} channels 1 }} bindings.0 {{ slave a channel 0 }} }}
+  hint {{ show on description "Stage box" }}
+}}
+"#
+                )
+            })
+            .collect();
+        std::fs::write(conf, format!("<confdir:alsa.conf>\n{boxes}")).unwrap();
+    };
+    let capture = AudioCapture::new(
+        InputSource::Device,
+        CaptureParts {
+            sink: Arc::new(frame_channel(10).0),
+            meters: Arc::new(Meters::new()),
+            events: Arc::new(|event| println!("{event:?}")),
+            thread_init: Arc::new(|| {}),
+        },
+    );
+    let start = |device: &str, shared: bool| {
+        capture.start(CaptureRequest {
+            device: device.into(),
+            device_name: Some("Stage box".into()),
+            device_name_shared: shared,
+            channels: vec![],
+        });
+    };
+    let runs = |device: &str, shared: bool| {
+        let status = until(&capture, |s| s.state == CaptureState::Running);
+        assert_eq!(status.device.as_deref(), Some(device));
+        assert_eq!(status.device_name_shared, shared);
+    };
+    let fails = |failure: DeviceFailure| {
+        let status = until(&capture, |s| s.failure == Some(failure));
+        assert!(status.device_name_shared, "{status:?}");
+    };
+
+    // One interface on another port.
+    connect(&[2]);
+    start("alsa:gone", false);
+    runs("alsa:box2", false);
+    capture.stop();
+    // Two of them, and then one is pulled out.
+    connect(&[2, 3]);
+    start("alsa:gone", false);
+    fails(DeviceFailure::Ambiguous);
+    connect(&[3]);
+    fails(DeviceFailure::NotConnected);
+    // Longer than the longest time between two attempts.
+    thread::sleep(Duration::from_secs(6));
+    fails(DeviceFailure::NotConnected);
+    // Chosen, among two.
+    connect(&[2, 3]);
+    start("alsa:box3", false);
+    runs("alsa:box3", true);
+    capture.stop();
+    // After a restart of the app, the other one is there alone.
+    connect(&[2]);
+    start("alsa:box3", true);
+    fails(DeviceFailure::NotConnected);
+    connect(&[2, 3]);
+    runs("alsa:box3", true);
+    capture.stop();
+    connect(&[2]);
+    start("alsa:box2", false);
+    runs("alsa:box2", false);
+}
+
+fn until(capture: &AudioCapture, wanted: impl Fn(&CaptureStatus) -> bool) -> CaptureStatus {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !wanted(&capture.status()) && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let status = capture.status();
+    assert!(wanted(&status), "{status:?}");
+    status
 }
 
 /// The saved id is gone, and closing other programs would not help: the user has to choose.
@@ -145,6 +237,7 @@ fn two_inputs_with_the_name_are_ambiguous(list: &DeviceList) {
     capture.start(CaptureRequest {
         device: "alsa:gone".into(),
         device_name: Some("Twin box".into()),
+        device_name_shared: false,
         channels: vec![],
     });
     let end = Instant::now() + Duration::from_secs(5);

@@ -419,7 +419,8 @@ impl ControllerHandle {
                     next_since_id: since,
                     timed_out,
                     ids_restarted: page.ids_restarted,
-                    warnings: page.warnings,
+                    // Those of the page are about saved messages, and this waits for new ones.
+                    warnings: query.warnings(&self.config.borrow()),
                     note: UNTRUSTED_NOTE.into(),
                 }));
             }

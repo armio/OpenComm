@@ -8,7 +8,7 @@ use crate::{
     driver::{Call, Driver, Poll},
     loss::{LossSum, micros},
     ring::{Fault, StreamStats, os_status},
-    stream::{OpenError, OpenStream, StreamFormat, WorkerSignal},
+    stream::{OpenError, OpenStream, Opener, StreamFormat, WorkerSignal},
     worker::{Selection, Worker, WorkerParts},
 };
 use chrono::{DateTime, TimeDelta, Utc};
@@ -102,12 +102,13 @@ impl Shared {
 
     /// Makes `status()` true to its promise directly after `start`. The event follows from the
     /// supervisor.
-    pub fn announce_start(&self, device: &str) {
+    pub fn announce_start(&self, request: &CaptureRequest) {
         let mut status = self.lock();
         if status.state == CaptureState::Stopped {
             *status = CaptureStatus {
                 state: CaptureState::Starting,
-                device: Some(device.to_owned()),
+                device: Some(request.device.clone()),
+                device_name_shared: request.device_name_shared,
                 since: Some(Utc::now()),
                 ..CaptureStatus::default()
             };
@@ -221,6 +222,9 @@ pub struct Supervisor {
     open_id: Option<String>,
     /// Also from the request, before the device was open.
     name: Option<String>,
+    /// Two inputs with this name were seen together, or the request says so. Then only the id
+    /// counts, see [`Self::ask_about`].
+    name_shared: bool,
     last_format: Option<StreamFormat>,
     outage: Option<Outage>,
     /// Why there is no audio.
@@ -261,6 +265,7 @@ impl Supervisor {
             asked: vec![],
             open_id: None,
             name: None,
+            name_shared: false,
             last_format: None,
             outage: None,
             reason: None,
@@ -333,9 +338,14 @@ impl Supervisor {
 
     /// From a start request until capture stops or another device is requested.
     fn session(&mut self, request: CaptureRequest) -> Next {
+        let is_same = self.is_same(&request);
+        self.name_shared = request.device_name_shared;
         self.selection.set(request.channels);
-        if !self.is_same(&request.device) {
+        // Nothing is open, so the request is the newest word about the id.
+        if self.open_id.as_ref() != Some(&request.device) {
             self.open_id = None;
+        }
+        if !is_same {
             self.name = None;
             self.asked.clear();
         }
@@ -357,17 +367,21 @@ impl Supervisor {
         self.failures = 0;
         self.publish(CaptureState::Starting, None, None);
         loop {
-            let (device, name) = (self.device.clone(), self.name.clone());
             self.attempt = Some(Attempt {
                 since: Instant::now(),
                 open: false,
             });
-            let opening = self
-                .driver
-                .ask(move |opener| opener.open(&device, name.as_deref()));
-            let next = match self.answer(&opening) {
-                Answer::Done(Ok(stream)) => self.stream(stream),
-                Answer::Done(Err(error)) => {
+            let device = self.device.clone();
+            let opening = self.ask_about(device, |opener, device, name, shared| {
+                opener.open(device, name, shared)
+            });
+            let answer = self.answer(&opening);
+            if let Answer::Done((true, _)) = &answer {
+                self.set_shared(true);
+            }
+            let next = match answer {
+                Answer::Done((_, Ok(stream))) => self.stream(stream),
+                Answer::Done((_, Err(error))) => {
                     let kind = match &error {
                         OpenError::NotFound(_) => DeviceFailure::NotConnected,
                         OpenError::Ambiguous(_) => DeviceFailure::Ambiguous,
@@ -395,11 +409,50 @@ impl Supervisor {
         }
     }
 
-    /// The request means the device of this session, under its old or its new id.
-    fn is_same(&self, device: &str) -> bool {
-        self.driver.ignores_device
-            || self.asked.iter().any(|asked| asked == device)
-            || self.open_id.as_deref() == Some(device)
+    /// Asks the driver thread to work with the device of this session. The first part of the answer
+    /// is whether two inputs with its name are connected. The driver looks for that first, so that the
+    /// work already goes by the id only.
+    fn ask_about<T: Send + 'static>(
+        &self,
+        device: String,
+        work: impl FnOnce(&mut dyn Opener, &str, Option<&str>, bool) -> T + Send + 'static,
+    ) -> Call<(bool, T)> {
+        let (open_id, name) = (self.open_id.clone(), self.name.clone());
+        let shared = self.name_shared;
+        self.driver.ask(move |opener| {
+            let known = open_id.as_deref().unwrap_or(&device);
+            let seen = opener.shares_name(known, name.as_deref());
+            let shared = shared || seen;
+            // The id of the device that was open last is the newest one.
+            let wanted = if shared { known } else { &device };
+            (seen, work(opener, wanted, name.as_deref(), shared))
+        })
+    }
+
+    fn set_shared(&mut self, shared: bool) {
+        if self.name_shared == shared {
+            return;
+        }
+        self.name_shared = shared;
+        if let Some(mut status) = self.sent.clone() {
+            status.device_name_shared = shared;
+            self.send(status);
+        }
+    }
+
+    /// The request means the device of this session, under its old or its new id. When another
+    /// input has the same name, the old id can be that one.
+    fn is_same(&self, request: &CaptureRequest) -> bool {
+        let device = &request.device;
+        if self.driver.ignores_device {
+            return true;
+        }
+        if (self.name_shared || request.device_name_shared)
+            && let Some(id) = &self.open_id
+        {
+            return id == device || self.name.as_ref() == Some(device);
+        }
+        self.asked.iter().any(|asked| asked == device) || self.open_id.as_ref() == Some(device)
     }
 
     fn remember(&mut self, device: String, name: Option<String>) {
@@ -551,9 +604,10 @@ impl Supervisor {
     fn handle(&mut self, command: Command) -> Handled {
         match command {
             Command::Start(request) => {
-                if !self.is_same(&request.device) {
+                if !self.is_same(&request) {
                     return Handled::Leave(Next::Start(request));
                 }
+                self.set_shared(request.device_name_shared);
                 self.remember(request.device, request.device_name);
                 self.selection.set(request.channels);
                 Handled::RetryNow
@@ -689,7 +743,7 @@ impl Supervisor {
         let (mut render_error, mut error_logged) = (0, false);
         let mut check_format_at: Option<Instant> = None;
         // The audio goes on during this call, so a slow driver is no problem here.
-        let mut check: Option<Call<Option<StreamFormat>>> = None;
+        let mut check: Option<Call<(bool, Option<StreamFormat>)>> = None;
         loop {
             // The fault first: after the end of a file the number of callbacks is final.
             let fault = stats.fault();
@@ -773,16 +827,17 @@ impl Supervisor {
                 // Nothing else tells when only the number of channels changes. A stream that does not
                 // run yet is checked when it does.
                 let device = self.open_id.clone().unwrap_or_else(|| self.device.clone());
-                let name = self.name.clone();
-                let ask = move |opener: &mut dyn crate::stream::Opener| {
-                    opener.probe(&device, name.as_deref())
-                };
-                check = Some(self.driver.ask(ask));
+                check = Some(self.ask_about(device, |opener, device, name, shared| {
+                    opener.probe(device, name, shared)
+                }));
             }
             match check.as_ref().map(Call::poll) {
                 None | Some(Poll::Waiting) => {}
-                Some(Poll::Done(now)) => {
+                Some(Poll::Done((shared, now))) => {
                     check = None;
+                    if shared {
+                        self.set_shared(true);
+                    }
                     if now.is_some_and(|now| now != format) {
                         let reason = format!("the format of {name} changed");
                         let kind = DeviceFailure::NoAudio;
@@ -803,8 +858,9 @@ impl Supervisor {
             };
             match self.commands.recv_timeout(poll) {
                 Ok(command) => match self.handle(command) {
-                    Handled::Done | Handled::RetryNow => {}
-                    Handled::DevicesChanged => {
+                    Handled::Done => {}
+                    // After a start too: it can take back that the name is shared.
+                    Handled::RetryNow | Handled::DevicesChanged => {
                         check_format_at = Some(Instant::now() + self.timing.settle);
                     }
                     Handled::Leave(next) => return Exit::Leave(next),
@@ -974,10 +1030,11 @@ impl Supervisor {
             Some(id) if open.is_some() => id.clone(),
             _ => self.device.clone(),
         };
-        let status = self.shared.store(CaptureStatus {
+        self.send(CaptureStatus {
             state,
             device: Some(device),
             device_name: self.name.clone(),
+            device_name_shared: self.name_shared,
             sample_rate_hz: open.map(|f| f.sample_rate),
             device_channels: open.map(|f| f.channels),
             since: None,
@@ -988,6 +1045,10 @@ impl Supervisor {
             reason,
             driver_stuck: self.stuck,
         });
+    }
+
+    fn send(&mut self, status: CaptureStatus) {
+        let status = self.shared.store(status);
         if self.sent.as_ref() != Some(&status) {
             self.sent = Some(status.clone());
             (self.parts.events)(CaptureEvent::State(status));
@@ -1045,7 +1106,7 @@ mod tests {
     use crate::{
         AudioCapture,
         ring::{RtSink, rt_ring},
-        stream::{OpenError, Opener},
+        stream::OpenError,
         test_util::channel,
     };
     use opencomm_core::{
@@ -1111,12 +1172,22 @@ mod tests {
         names: Arc<Mutex<Vec<Option<String>>>>,
         /// The id that the device has now. Without one it is made from the request.
         id: Arc<Mutex<Option<String>>>,
+        /// Two inputs with its name are connected.
+        shared: Arc<std::sync::atomic::AtomicBool>,
+        /// Whether only the id counted, for each attempt.
+        by_id_only: Arc<Mutex<Vec<bool>>>,
         opening: Gate,
         closing: Gate,
     }
 
     impl Opener for FakeOpener {
-        fn open(&mut self, device: &str, name: Option<&str>) -> Result<OpenStream, OpenError> {
+        fn open(
+            &mut self,
+            device: &str,
+            name: Option<&str>,
+            name_shared: bool,
+        ) -> Result<OpenStream, OpenError> {
+            self.by_id_only.lock().unwrap().push(name_shared);
             self.names.lock().unwrap().push(name.map(str::to_owned));
             self.attempts
                 .lock()
@@ -1156,8 +1227,12 @@ mod tests {
             })
         }
 
-        fn probe(&mut self, _device: &str, _name: Option<&str>) -> Option<StreamFormat> {
+        fn probe(&mut self, _: &str, _: Option<&str>, _: bool) -> Option<StreamFormat> {
             *self.probed.lock().unwrap()
+        }
+
+        fn shares_name(&mut self, _: &str, _: Option<&str>) -> bool {
+            self.shared.load(Relaxed)
         }
     }
 
@@ -1226,6 +1301,7 @@ mod tests {
             self.capture.start(CaptureRequest {
                 device: device.into(),
                 device_name: None,
+                device_name_shared: false,
                 channels: channels.iter().map(|&n| channel(n)).collect(),
             });
         }
@@ -1980,6 +2056,7 @@ mod tests {
             rig.capture.start(CaptureRequest {
                 device: device.into(),
                 device_name: Some("Rio".into()),
+                device_name_shared: false,
                 channels: vec![channel(1)],
             });
         };
@@ -2012,6 +2089,151 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         assert_eq!(rig.opener.attempts.lock().unwrap().len(), attempts);
         assert_eq!(rig.capture.status().state, CaptureState::Running);
+    }
+
+    /// The device was found by its name under a new id, and then a second one came. From then on the
+    /// new id counts, and the old one can be that second device.
+    #[test]
+    fn after_two_inputs_with_one_name_only_the_open_id_counts() {
+        let rig = rig();
+        let id = |id: &str| *rig.opener.id.lock().unwrap() = Some(id.into());
+        let start = |device: &str, shared: bool| {
+            rig.capture.start(CaptureRequest {
+                device: device.into(),
+                device_name: Some("Rio".into()),
+                device_name_shared: shared,
+                channels: vec![channel(1)],
+            });
+        };
+        let attempts = || rig.opener.attempts.lock().unwrap().len();
+        id("port-2");
+        rig.device_is_there();
+        start("port-1", false);
+        let mut stream = rig.stream();
+        stream.play(480);
+        let events = rig.until(|s| s.state == CaptureState::Running);
+        assert!(events.iter().all(
+            |event| !matches!(event, CaptureEvent::State(status) if status.device_name_shared)
+        ));
+        assert_eq!(*rig.opener.by_id_only.lock().unwrap(), [false]);
+
+        // A second one is plugged in while the first one runs. Nothing is opened again for it, and not
+        // when the configuration has the mark either.
+        rig.opener.shared.store(true, Relaxed);
+        rig.capture.send(Command::DevicesChanged);
+        let status = rig.state();
+        assert!(status.device_name_shared, "{status:?}");
+        assert_eq!(status.state, CaptureState::Running);
+        assert_eq!(status.device.as_deref(), Some("port-2"));
+        start("port-2", true);
+        start("port-2", false);
+        assert!(!rig.state().device_name_shared, "a new choice");
+        assert!(rig.state().device_name_shared, "both are still there");
+        assert_eq!(attempts(), 1);
+
+        // The first one is pulled out: the driver is asked for its id only, although one is left.
+        rig.opener.shared.store(false, Relaxed);
+        stream.stats.set_fault(Fault::Disconnected);
+        rig.until(|s| s.failure == Some(DeviceFailure::NotConnected));
+        while attempts() < 4 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        for (device, _) in &rig.opener.attempts.lock().unwrap()[1..] {
+            assert_eq!(device, "port-2");
+        }
+        assert!(
+            rig.opener.by_id_only.lock().unwrap()[1..]
+                .iter()
+                .all(|x| *x)
+        );
+        assert!(rig.capture.status().device_name_shared);
+
+        // The user chooses the one that is left, which has the first id now.
+        let last = || {
+            rig.opener
+                .attempts
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .0
+                .clone()
+        };
+        start("port-1", false);
+        while last() != "port-1" {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rig.opener.by_id_only.lock().unwrap().last(), Some(&false));
+        id("port-1");
+        rig.device_is_there();
+        rig.stream().play(480);
+        rig.until(|s| s.state == CaptureState::Running);
+        assert_eq!(rig.capture.status().device.as_deref(), Some("port-1"));
+        assert!(!rig.capture.status().device_name_shared);
+        rig.capture.stop();
+        start("port-1", true);
+        assert!(rig.capture.status().device_name_shared, "at once");
+        // The attempt is over, so it cannot take the device that comes next.
+        rig.until(|s| s.failure == Some(DeviceFailure::NotConnected));
+        rig.capture.stop();
+
+        // After a stop the request counts and not what was open before.
+        id("port-3");
+        rig.device_is_there();
+        start("port-1", false);
+        rig.stream().play(480);
+        rig.until(|s| s.state == CaptureState::Running);
+        rig.capture.stop();
+        rig.opener.shared.store(true, Relaxed);
+        start("port-1", false);
+        rig.until(|s| s.failure == Some(DeviceFailure::NotConnected));
+        assert_eq!(last(), "port-1");
+    }
+
+    /// The first id can be another device now. Without the mark it is an old request for the same one,
+    /// see `a_device_that_comes_back_with_another_id_is_the_same_device`.
+    #[test]
+    fn a_choice_between_two_inputs_with_one_name_ends_the_other_stream() {
+        let rig = rig();
+        let start = |shared: bool| {
+            rig.capture.start(CaptureRequest {
+                device: "port-1".into(),
+                device_name: Some("Rio".into()),
+                device_name_shared: shared,
+                channels: vec![channel(1)],
+            });
+        };
+        *rig.opener.id.lock().unwrap() = Some("port-2".into());
+        rig.device_is_there();
+        start(false);
+        let mut stream = rig.stream();
+        stream.play(480);
+        rig.until(|s| s.state == CaptureState::Running);
+
+        *rig.opener.id.lock().unwrap() = Some("port-1".into());
+        rig.device_is_there();
+        start(true);
+        assert!(rig.is_closed(&stream));
+        rig.stream().play(480);
+        let events = rig
+            .until(|s| s.state == CaptureState::Running && s.device.as_deref() == Some("port-1"));
+        // Not closed because it sent nothing.
+        let lost = |event: &CaptureEvent| matches!(event, CaptureEvent::DeviceLost { .. });
+        assert!(!events.iter().any(lost), "{events:?}");
+    }
+
+    /// Whoever holds the device: the name is known to be shared also when it does not open.
+    #[test]
+    fn a_shared_name_is_noticed_when_the_device_does_not_open() {
+        let rig = rig();
+        rig.opener.shared.store(true, Relaxed);
+        *rig.opener.error.lock().unwrap() = Some(OpenError::InUse("busy".into()));
+        rig.start("Rio", &[1]);
+        rig.until(|s| s.failure == Some(DeviceFailure::InUse) && s.device_name_shared);
+        rig.opener.shared.store(false, Relaxed);
+        *rig.opener.error.lock().unwrap() = None;
+        rig.until(|s| s.failure == Some(DeviceFailure::NotConnected) && s.device_name_shared);
+        assert_eq!(rig.opener.by_id_only.lock().unwrap().last(), Some(&true));
     }
 
     #[test]
@@ -2060,7 +2282,7 @@ mod tests {
     fn a_crash_of_the_supervisor_is_told_and_the_next_start_works() {
         struct Fails;
         impl Opener for Fails {
-            fn open(&mut self, _: &str, _: Option<&str>) -> Result<OpenStream, OpenError> {
+            fn open(&mut self, _: &str, _: Option<&str>, _: bool) -> Result<OpenStream, OpenError> {
                 Err(OpenError::Failed("harmless".into()))
             }
         }
@@ -2086,6 +2308,7 @@ mod tests {
         let request = CaptureRequest {
             device: "x".into(),
             device_name: None,
+            device_name_shared: false,
             channels: vec![],
         };
         let wait_for = |wanted: &dyn Fn(&CaptureStatus) -> bool| {
@@ -2107,7 +2330,7 @@ mod tests {
     fn a_crash_in_the_driver_does_not_take_the_app_down() {
         struct Crash(bool);
         impl Opener for Crash {
-            fn open(&mut self, _: &str, _: Option<&str>) -> Result<OpenStream, OpenError> {
+            fn open(&mut self, _: &str, _: Option<&str>, _: bool) -> Result<OpenStream, OpenError> {
                 assert!(!self.0, "test panic in open");
                 Err(OpenError::Failed("harmless".into()))
             }
@@ -2130,6 +2353,7 @@ mod tests {
         let request = CaptureRequest {
             device: "x".into(),
             device_name: None,
+            device_name_shared: false,
             channels: vec![],
         };
         let next = || match events.recv_timeout(Duration::from_secs(5)) {

@@ -148,8 +148,12 @@ fn uid(id: &str) -> &str {
 }
 
 /// By the exact id, or else by name: the CoreAudio id of a USB device without a serial number
-/// changes with the port. Never another device.
-fn find_input(selector: &str, name: Option<&str>) -> Result<cpal::Device, OpenError> {
+/// changes with the port. Never another device, and with `name_shared` only by the id.
+fn find_input(
+    selector: &str,
+    name: Option<&str>,
+    name_shared: bool,
+) -> Result<cpal::Device, OpenError> {
     let host = cpal::default_host();
     let by_id = cpal::DeviceId::from_str(selector)
         .ok()
@@ -157,28 +161,28 @@ fn find_input(selector: &str, name: Option<&str>) -> Result<cpal::Device, OpenEr
     if let Some(device) = by_id {
         return Ok(device);
     }
-    let mut devices = vec![];
-    let mut inputs = vec![];
-    for device in host.input_devices().map_err(open_error)? {
-        if let Ok((id, name)) = describe(&device) {
-            devices.push(device);
-            inputs.push((id.to_string(), name));
-        }
-    }
-    let index = choose(&inputs, selector, name)?;
+    let (mut devices, inputs) = connected(&host)?;
+    let index = choose(&inputs, selector, name, name_shared)?;
     if index >= devices.len() {
         return Err(OpenError::NotFound(name.unwrap_or(selector).into()));
     }
     Ok(devices.swap_remove(index))
 }
 
-/// Applies the one rule for all of the app, [`DeviceList::find_input_device`], to ids and names.
-fn choose(
-    inputs: &[(String, String)],
-    selector: &str,
-    name: Option<&str>,
-) -> Result<usize, OpenError> {
-    let list = DeviceList {
+type IdAndName = (String, String);
+
+/// The inputs that are connected now, with the id and the name of each.
+fn connected(host: &cpal::Host) -> Result<(Vec<cpal::Device>, Vec<IdAndName>), OpenError> {
+    let named = |device| describe(&device).ok().map(|named| (device, named));
+    let inputs = host.input_devices().map_err(open_error)?;
+    Ok(inputs
+        .filter_map(named)
+        .map(|(device, (id, name))| (device, (id.to_string(), name)))
+        .unzip())
+}
+
+fn device_list(inputs: &[IdAndName]) -> DeviceList {
+    DeviceList {
         inputs: inputs
             .iter()
             .map(|(id, name)| InputDevice {
@@ -190,10 +194,20 @@ fn choose(
             })
             .collect(),
         ..DeviceList::default()
-    };
+    }
+}
+
+/// Applies the one rule for all of the app, [`DeviceList::find_input_device`], to ids and names.
+fn choose(
+    inputs: &[IdAndName],
+    selector: &str,
+    name: Option<&str>,
+    name_shared: bool,
+) -> Result<usize, OpenError> {
+    let list = device_list(inputs);
     // Shown to the user, who knows the name and not the id.
     let shown = || name.unwrap_or(selector).to_owned();
-    match list.find_input_device(selector, name) {
+    match list.find_input_device(selector, name, name_shared) {
         Ok(found) => inputs
             .iter()
             .position(|(id, _)| *id == found.id)
@@ -203,6 +217,14 @@ fn choose(
         }
         Err(_) => Err(OpenError::NotFound(shown())),
     }
+}
+
+/// Whether two or more inputs have the name of this device: what it is called now, else what it was
+/// called. Without both it was chosen by its name. The same as in `ConfigStore::saw_inputs`.
+fn is_shared(inputs: &[IdAndName], selector: &str, name: Option<&str>) -> bool {
+    let present = inputs.iter().find(|(id, _)| id == selector);
+    let name = present.map(|(_, name)| name.as_str()).or(name);
+    device_list(inputs).shares_name(name.unwrap_or(selector))
 }
 
 fn open_error(error: cpal::Error) -> OpenError {
@@ -255,8 +277,13 @@ pub(crate) fn on_stream_error(stats: &StreamStats, error: &cpal::Error) {
 pub(crate) struct DeviceOpener;
 
 impl Opener for DeviceOpener {
-    fn open(&mut self, selector: &str, name: Option<&str>) -> Result<OpenStream, OpenError> {
-        let device = find_input(selector, name)?;
+    fn open(
+        &mut self,
+        selector: &str,
+        name: Option<&str>,
+        name_shared: bool,
+    ) -> Result<OpenStream, OpenError> {
+        let device = find_input(selector, name, name_shared)?;
         let (id, name) = describe(&device).map_err(open_error)?;
         // On macOS cpal would record an output-only device through a loopback tap.
         if !device.supports_input() {
@@ -288,9 +315,24 @@ impl Opener for DeviceOpener {
         })
     }
 
-    fn probe(&mut self, selector: &str, name: Option<&str>) -> Option<StreamFormat> {
-        let device = find_input(selector, name).ok()?;
+    fn probe(
+        &mut self,
+        selector: &str,
+        name: Option<&str>,
+        name_shared: bool,
+    ) -> Option<StreamFormat> {
+        let device = find_input(selector, name, name_shared).ok()?;
         probe(&device).ok().map(|current| current.format)
+    }
+
+    fn shares_name(&mut self, selector: &str, name: Option<&str>) -> bool {
+        match connected(&cpal::default_host()) {
+            Ok((_, inputs)) => is_shared(&inputs, selector, name),
+            Err(error) => {
+                tracing::warn!(%error, "cannot list the inputs");
+                false
+            }
+        }
     }
 
     fn uses_devices(&self) -> bool {
@@ -439,13 +481,14 @@ mod tests {
     #[test]
     fn a_missing_device_is_never_replaced() {
         for selector in ["", "no such device", "alsa:nothing", "coreaudio:nothing"] {
-            assert!(DeviceOpener.open(selector, None).is_err(), "{selector:?}");
-            assert_eq!(DeviceOpener.probe(selector, None), None);
+            let opened = DeviceOpener.open(selector, None, false);
+            assert!(opened.is_err(), "{selector:?}");
+            assert_eq!(DeviceOpener.probe(selector, None, false), None);
         }
         // Not an error of the device, so that it is called "not connected".
         if cfg!(target_os = "linux") {
             let error = DeviceOpener
-                .open("alsa:nothing", Some("No such device"))
+                .open("alsa:nothing", Some("No such device"), false)
                 .err();
             assert_eq!(error, Some(OpenError::NotFound("No such device".into())));
         }
@@ -478,6 +521,7 @@ mod tests {
 
     #[test]
     fn a_device_with_a_new_id_is_found_by_its_name() {
+        let choose = |inputs: &[_], selector: &str, name| choose(inputs, selector, name, false);
         let input = |id: &str, name: &str| (id.to_owned(), name.to_owned());
         let mut inputs = vec![
             input("coreaudio:mic", "Mic"),
@@ -498,6 +542,29 @@ mod tests {
         assert_eq!(
             choose(&inputs, "coreaudio:usb-1", Some("Rio")),
             Err(OpenError::Ambiguous("Rio".into()))
+        );
+    }
+
+    #[test]
+    fn a_shared_name_is_noticed_and_then_only_the_id_counts() {
+        let input = |id: &str, name: &str| (id.to_owned(), name.to_owned());
+        let both = [input("a", "Rio"), input("mic", "Mic"), input("b", "Rio")];
+        let rio = Some("Rio");
+        // Present, gone, chosen by its name, and with a name that is out of date.
+        for (selector, name) in [("a", rio), ("a", None), ("x", rio), ("Rio", None)] {
+            assert!(is_shared(&both, selector, name), "{selector:?} {name:?}");
+            assert!(!is_shared(&both[1..], selector, name));
+        }
+        assert!(is_shared(&both, "a", Some("Old")));
+        assert!(!is_shared(&both, "mic", Some("Mic")));
+        assert!(!is_shared(&both, "x", None));
+
+        assert_eq!(choose(&both, "b", rio, true), Ok(2));
+        let left = &both[1..];
+        assert_eq!(choose(left, "a", rio, false), Ok(1));
+        assert_eq!(
+            choose(left, "a", rio, true),
+            Err(OpenError::NotFound("Rio".into()))
         );
     }
 }

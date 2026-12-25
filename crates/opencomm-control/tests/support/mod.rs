@@ -88,6 +88,34 @@ impl AudioDevices for FakeDevices {
     }
 }
 
+/// Inputs that all have the name [`STAGE_BOX`]. The tests plug them in and out.
+#[derive(Default)]
+pub struct StageBoxes(Mutex<Vec<&'static str>>);
+
+pub const STAGE_BOX: &str = "Stage box";
+
+impl StageBoxes {
+    pub fn plug(&self, ids: &[&'static str]) {
+        *lock(&self.0) = ids.to_vec();
+    }
+}
+
+impl AudioDevices for StageBoxes {
+    fn list(&self) -> Result<DeviceList, AudioError> {
+        let input = |id: &&str| InputDevice {
+            id: (*id).into(),
+            name: STAGE_BOX.into(),
+            channels: 8,
+            sample_rate_hz: 48_000,
+            is_default: false,
+        };
+        Ok(DeviceList {
+            inputs: lock(&self.0).iter().map(input).collect(),
+            outputs: vec![],
+        })
+    }
+}
+
 /// An audio driver that never answers.
 pub struct HungDevices;
 
@@ -105,6 +133,8 @@ pub struct FakeCapture {
     events: EventSink<CaptureEvent>,
     meters: Arc<Meters>,
     status: Mutex<CaptureStatus>,
+    devices: Arc<dyn AudioDevices>,
+    request: Mutex<Option<CaptureRequest>>,
     pub calls: Mutex<Vec<String>>,
 }
 
@@ -114,9 +144,70 @@ impl FakeCapture {
         (self.events)(CaptureEvent::State(status));
     }
 
+    /// Opens the wanted device again, as after a change in the list of devices. Remembers a shared name
+    /// and the id that it opened, as [`CaptureControl::start`] promises.
+    pub fn look(&self) {
+        let Some(mut request) = lock(&self.request).clone() else {
+            return;
+        };
+        let list = self.devices.list().unwrap_or_default();
+        let name = request.device_name.as_ref().unwrap_or(&request.device);
+        request.device_name_shared |= list.shares_name(name);
+        let found = list.find_input_device(
+            &request.device,
+            request.device_name.as_deref(),
+            request.device_name_shared,
+        );
+        let since = Some(Utc::now());
+        let device_name_shared = request.device_name_shared;
+        let status = match found {
+            Ok(found) => {
+                request.device.clone_from(&found.id);
+                self.meters.begin(found.channels);
+                for c in &request.channels {
+                    let level = Level {
+                        peak_dbfs: -30.0,
+                        rms_dbfs: -40.0,
+                        hold_dbfs: -20.0,
+                    };
+                    self.meters.set_level(*c, level);
+                }
+                CaptureStatus {
+                    state: CaptureState::Running,
+                    device: Some(found.id.clone()),
+                    device_name: Some(found.name.clone()),
+                    device_name_shared,
+                    sample_rate_hz: Some(found.sample_rate_hz),
+                    device_channels: Some(found.channels),
+                    since,
+                    ..Default::default()
+                }
+            }
+            Err(e) => CaptureStatus {
+                state: CaptureState::Reconnecting,
+                device: Some(request.device.clone()),
+                device_name_shared,
+                since,
+                reason: Some(e.message),
+                ..Default::default()
+            },
+        };
+        *lock(&self.request) = Some(request);
+        self.set(status);
+    }
+
     /// The audio thread ends although nobody asked for it.
     pub fn give_up(&self) {
         self.set(CaptureStatus::default());
+    }
+
+    /// Capture is stopped, and its status has the last device.
+    pub fn keep_name(&self, id: &str, name: &str) {
+        self.set(CaptureStatus {
+            device: Some(id.into()),
+            device_name: Some(name.into()),
+            ..Default::default()
+        });
     }
 
     /// The audio driver does not answer any more.
@@ -151,43 +242,20 @@ impl FakeCapture {
 
 impl CaptureControl for FakeCapture {
     fn start(&self, request: CaptureRequest) {
-        lock(&self.calls).push(format!("start {}", request.device));
-        let list = FakeDevices.list().unwrap_or_default();
-        let since = Some(Utc::now());
-        match list.find_input_device(&request.device, request.device_name.as_deref()) {
-            Ok(found) => {
-                self.meters.begin(found.channels);
-                for c in &request.channels {
-                    let level = Level {
-                        peak_dbfs: -30.0,
-                        rms_dbfs: -40.0,
-                        hold_dbfs: -20.0,
-                    };
-                    self.meters.set_level(*c, level);
-                }
-                self.set(CaptureStatus {
-                    state: CaptureState::Running,
-                    device: Some(found.id.clone()),
-                    device_name: Some(found.name.clone()),
-                    sample_rate_hz: Some(found.sample_rate_hz),
-                    device_channels: Some(found.channels),
-                    since,
-                    ..Default::default()
-                });
-            }
-            Err(e) => self.set(CaptureStatus {
-                state: CaptureState::Reconnecting,
-                device: Some(request.device),
-                since,
-                reason: Some(e.message),
-                ..Default::default()
-            }),
-        }
+        let by_id = if request.device_name_shared {
+            " by its id only"
+        } else {
+            ""
+        };
+        lock(&self.calls).push(format!("start {}{by_id}", request.device));
+        *lock(&self.request) = Some(request);
+        self.look();
     }
 
     fn stop(&self) {
         lock(&self.calls).push("stop".into());
-        if self.hangs.load(SeqCst) {
+        // Nothing is reported when the capture had ended before.
+        if self.hangs.load(SeqCst) || !self.status().state.is_active() {
             return;
         }
         self.meters.end();
@@ -556,11 +624,29 @@ impl App {
         Self::build(home, platform, &[], Arc::new(FakeDevices), file)
     }
 
+    /// The capture finds the same inputs as the lists.
+    pub fn with_boxes(home: &Path, boxes: &Arc<StageBoxes>) -> Self {
+        let platform = FakePlatform::default();
+        Self::build_with(home, platform, &[], boxes.clone(), boxes.clone(), None)
+    }
+
     pub fn build(
         home: &Path,
         platform: FakePlatform,
         downloaded: &[&str],
         devices: Arc<dyn AudioDevices>,
+        file_input: Option<String>,
+    ) -> Self {
+        let heard = Arc::new(FakeDevices);
+        Self::build_with(home, platform, downloaded, devices, heard, file_input)
+    }
+
+    fn build_with(
+        home: &Path,
+        platform: FakePlatform,
+        downloaded: &[&str],
+        devices: Arc<dyn AudioDevices>,
+        heard: Arc<dyn AudioDevices>,
         file_input: Option<String>,
     ) -> Self {
         let paths = AppPaths::under(home);
@@ -571,6 +657,8 @@ impl App {
             events: sender.capture_events(),
             meters: meters.clone(),
             status: Mutex::default(),
+            devices: heard,
+            request: Mutex::default(),
             calls: Mutex::default(),
         });
         let engine = Arc::new(FakeEngine {

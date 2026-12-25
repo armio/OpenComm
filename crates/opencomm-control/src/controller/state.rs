@@ -19,7 +19,9 @@ use opencomm_core::{
         ModelList, PermissionKind, Request, Response, SessionList, UpdateConfig,
     },
     backend::{EventBus, ReplySender},
-    config::{self, Config, ConfigChange, ConfigIssue, ConfigStore, ReloadOutcome},
+    config::{
+        self, Config, ConfigChange, ConfigIssue, ConfigStore, ConfigStoreError, ReloadOutcome,
+    },
     events::{Alert, AlertLevel, AppEvent, CaptureEvent, DropReason, EngineEvent, ModelEvent},
     model::{
         ChannelIndex, LossCause, Message, MessageId, MessageKind, NewMessage, SystemMarker,
@@ -434,10 +436,7 @@ impl Controller {
             self.add_loss(marker, cause, since, total, Some(channel), &text);
         }
         // Also when an audio driver hangs and does not report the stop in time.
-        if std::mem::take(&mut self.capture_announced) {
-            let marker = SystemMarker::CaptureStopped;
-            self.add_marker(marker, Utc::now(), 0, None, "Capture stopped");
-        }
+        self.capture_ended();
         if let Err(e) = self.log.close(Utc::now()) {
             tracing::error!("cannot close the session: {e}");
         }
@@ -912,7 +911,14 @@ impl Controller {
                 (Some(_), None) => self.stop_stream(),
                 (None, None) => {}
                 (Some(old), Some(new)) if same_device || old.device == new.device => {
-                    if old.channels != new.channels {
+                    if old.device_name_shared != new.device_name_shared {
+                        // The device stays open. A capture that is not active gets it with its start.
+                        if !self.waiting_for_permission
+                            && self.parts.capture.status().state.is_active()
+                        {
+                            self.parts.capture.start(new);
+                        }
+                    } else if old.channels != new.channels {
                         self.parts.capture.set_channels(new.channels);
                     }
                 }
@@ -932,12 +938,17 @@ impl Controller {
             self.load_configured_model();
         }
         self.check_input();
+        let device_changed = old.input.device != new.input.device;
         self.publish(AppEvent::ConfigChanged {
             config: new.clone(),
             revision: change.revision,
             changed: change.changed,
             effects: change.effects,
         });
+        // An active capture tells it itself.
+        if device_changed && !self.parts.capture.status().state.is_active() {
+            self.publish(AppEvent::CaptureChanged(self.capture_status()));
+        }
     }
 
     // ---------- capture ----------
@@ -947,6 +958,7 @@ impl Controller {
             Some(name) => Some(CaptureRequest {
                 device: name.clone(),
                 device_name: None,
+                device_name_shared: false,
                 channels: config.enabled_channels().map(|c| c.index).collect(),
             }),
             None => CaptureRequest::from_config(config),
@@ -992,8 +1004,8 @@ impl Controller {
     }
 
     /// For whoever only reads the log, such as an agent that waits for messages: one marker when nothing
-    /// is transcribed any more and one when a channel is on again. A stop ends it too, but then "stopped"
-    /// says so. Without a device there is nothing to listen to, and the log says that already.
+    /// is transcribed any more and one when a channel is on again. The end of the capture ends it too, see
+    /// [`capture_ended`](Self::capture_ended). Without a device there is nothing to listen to.
     fn mark_channels(&mut self, no_channels: bool, no_device: bool) {
         let now = Utc::now();
         if no_channels {
@@ -1002,13 +1014,23 @@ impl Controller {
                 let text = "No channel is on. Nothing is transcribed";
                 self.add_marker(SystemMarker::NoChannelOn, now, 0, None, text);
             }
-        } else if let Some(since) = self.no_channel_since.take()
-            && self.capture_wanted
+        } else if self.capture_wanted
+            && let Some(since) = self.no_channel_since.take()
         {
             let length = (now - since).num_milliseconds().max(0);
             let length = u32::try_from(length).unwrap_or(u32::MAX);
             let text = "A channel is on again";
             self.add_marker(SystemMarker::ChannelOn, now, length, None, text);
+        }
+    }
+
+    /// One marker, however the capture ended, when the log says that it started or that no channel is
+    /// on. The device may never have opened.
+    fn capture_ended(&mut self) {
+        let announced = std::mem::take(&mut self.capture_announced);
+        if self.no_channel_since.take().is_some() || announced {
+            let marker = SystemMarker::CaptureStopped;
+            self.add_marker(marker, Utc::now(), 0, None, "Capture stopped");
         }
     }
 
@@ -1059,7 +1081,12 @@ impl Controller {
     fn stop_stream(&mut self) {
         if std::mem::take(&mut self.waiting_for_permission) {
             self.publish(AppEvent::CaptureChanged(self.capture_status()));
+            self.capture_ended();
             return;
+        }
+        // It ended by itself before, so no "stopped" follows.
+        if !self.parts.capture.status().state.is_active() {
+            self.capture_ended();
         }
         self.restart.at = None;
         self.restart.delay = FIRST_RESTART_DELAY;
@@ -1135,7 +1162,38 @@ impl Controller {
         let (Some(id), Some(name)) = (&status.device, &status.device_name) else {
             return;
         };
-        match self.store.remember_device(id, name) {
+        let result = self
+            .store
+            .remember_device(id, name, status.device_name_shared);
+        self.input_remembered(result);
+    }
+
+    /// The capture saw two inputs with the name of the device. It may run or wait for the device.
+    fn shared_name_seen(&mut self, status: &CaptureStatus) {
+        let Some(id) = &status.device else { return };
+        let name = status.device_name.as_ref().unwrap_or(id);
+        let input = &self.config().input;
+        // A late report of the device before says nothing about a new choice.
+        let is_chosen = [&input.device, &input.device_name]
+            .into_iter()
+            .flatten()
+            .any(|known| known == id || known == name);
+        if self.parts.file_input.is_some() || !is_chosen {
+            return;
+        }
+        let result = self.store.remember_device(id, name, true);
+        self.input_remembered(result);
+    }
+
+    /// For every list of devices that arrives.
+    fn saw_inputs(&mut self, list: &DeviceList) {
+        let result = self.store.saw_inputs(list);
+        self.input_remembered(result);
+    }
+
+    /// The app saved by itself what it found out about the input device.
+    fn input_remembered(&mut self, result: Result<Option<ConfigChange>, ConfigStoreError>) {
+        match result {
             Ok(Some(change)) if change.applied => self.apply(change, true),
             Ok(_) => {}
             Err(e) => tracing::warn!("the input device cannot be saved: {e}"),
@@ -1198,6 +1256,7 @@ impl Controller {
             self.report(Source::Capture, error);
             self.publish(AppEvent::CaptureChanged(self.capture_status()));
             self.check_input();
+            self.capture_ended();
         }
     }
 
@@ -1223,9 +1282,20 @@ impl Controller {
             // It starts again by itself in a moment.
             status.state = CaptureState::Reconnecting;
         }
-        // Before the first start the capture does not know it.
-        if status.device.is_none() {
-            status.device.clone_from(&self.parts.file_input);
+        if let Some(file) = &self.parts.file_input {
+            // Before the first start the capture does not know it.
+            status.device.get_or_insert_with(|| file.clone());
+        } else {
+            let input = &self.config().input;
+            // The capture goes on naming the device that it had.
+            let is_old = !status.state.is_active() || status.device.is_none();
+            if is_old && status.device != input.device {
+                status.device.clone_from(&input.device);
+                status.device_name = None;
+            }
+            if status.device == input.device && status.device_name.is_none() {
+                status.device_name.clone_from(&input.device_name);
+            }
         }
         if self.capture_wanted {
             status.reason = status
@@ -1342,6 +1412,9 @@ impl Controller {
             self.solved(Source::AudioDriver);
         }
         self.update_device_problem(&status);
+        if status.device_name_shared {
+            self.shared_name_seen(&status);
+        }
         let shown = self.complete_capture(status.clone());
         self.publish(AppEvent::CaptureChanged(shown));
         self.watch_queue();
@@ -1366,10 +1439,8 @@ impl Controller {
                 let ended = !self.capture_wanted
                     || self.parts.file_input.is_some()
                     || self.config().input.device.is_none();
-                if ended && std::mem::take(&mut self.capture_announced) {
-                    self.no_channel_since = None;
-                    let marker = SystemMarker::CaptureStopped;
-                    self.add_marker(marker, now, 0, None, "Capture stopped");
+                if ended {
+                    self.capture_ended();
                 }
             }
             CaptureState::Starting | CaptureState::Reconnecting => {}
@@ -1431,6 +1502,10 @@ impl Controller {
     fn devices_listed(&mut self, result: Result<DeviceList, AudioError>) {
         self.listing_devices = false;
         self.continue_changes(Some(&result), Instant::now());
+        // After the changes, so that a new choice is compared with the list it was checked with.
+        if let Ok(list) = &result {
+            self.saw_inputs(list);
+        }
         let result = result.map(Response::Devices).map_err(ApiError::from);
         for (_, reply) in self.device_waiters.drain(..) {
             reply.send(result.clone());

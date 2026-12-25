@@ -590,7 +590,7 @@ mod tests {
                 })
                 .collect();
 
-            let stream = match DeviceOpener.open(&input.id, None) {
+            let stream = match DeviceOpener.open(&input.id, None, false) {
                 Ok(stream) => stream,
                 Err(error) => {
                     log!("  not opened: {error}");

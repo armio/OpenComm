@@ -838,9 +838,14 @@ fn an_agent_learns_that_no_channel_is_on() {
         assert_eq!(result["isError"], false, "{result}");
     };
     let mut since = 1;
-    for (on, marker) in [(false, "no_channel_on"), (true, "channel_on")] {
+    // Without a filter, and with the one of the guide for whoever follows single channels.
+    let guide = json!(["Stage Manager", "OpenComm"]);
+    for (on, marker, channels) in [
+        (false, "no_channel_on", json!([])),
+        (true, "channel_on", guide),
+    ] {
         std::thread::scope(|scope| {
-            let wait = json!({ "since_id": since, "timeout_s": 20 });
+            let wait = json!({ "since_id": since, "timeout_s": 20, "channels": channels });
             let poll = scope.spawn(|| http.call("wait_for_messages", wait));
             std::thread::sleep(Duration::from_millis(300));
             switch(on);
@@ -879,13 +884,61 @@ fn a_wrong_channel_name_gives_a_warning() {
             assert_eq!(warnings.contains(name), wrong, "{tool} {name}: {warnings}");
         }
     }
-    // Its old messages keep the name, so it is no mistake to ask for it.
+    // Its old messages keep the name, so it is no mistake to ask for it. But nothing new comes under it.
     let rename = json!({ "channels": [{ "index": 1, "name": "SM" }] });
     http.call("set_input", rename);
     let result = http.call("get_transcript", json!({ "channels": ["Stage Manager"] }));
     let reply = &result["structuredContent"];
     assert!(reply["warnings"].is_null(), "{reply}");
     assert_eq!(reply["messages"].as_array().unwrap().len(), 1);
+    let old = json!({ "channels": ["Stage Manager"], "timeout_s": 0 });
+    let reply = http.call("wait_for_messages", old)["structuredContent"].clone();
+    let warnings = reply["warnings"].to_string();
+    assert!(warnings.contains("Stage Manager"), "{reply}");
+    app.stop();
+}
+
+/// An agent that waits for what cannot come takes a missed call for a quiet show.
+#[test]
+fn filters_that_match_no_speech_give_a_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    app.set_up();
+    app.patch(json!({ "alerts": { "keywords": ["Q42"] } }))
+        .unwrap();
+    let http = Http::new(&app, port);
+    app.engine.say(channel(1), "FOH, standby cue 42");
+    until("the message", || app.status().last_message_id == 1);
+    let ask = |tool: &str, mut arguments: Value| {
+        if tool == "wait_for_messages" {
+            arguments["timeout_s"] = 0.into();
+        }
+        let result = http.call(tool, arguments);
+        assert_eq!(result["isError"], false, "{result}");
+        let reply = result["structuredContent"].clone();
+        let found = reply["messages"].as_array().unwrap().len();
+        (found, reply["warnings"].to_string())
+    };
+    for tool in ["get_transcript", "wait_for_messages"] {
+        let keywords = |channels: Value| {
+            let arguments = json!({ "since_id": 0, "keywords_only": true, "channels": channels });
+            ask(tool, arguments)
+        };
+        let (found, warnings) = keywords(json!(["OpenComm"]));
+        assert!(
+            found == 0 && warnings.contains("keywords_only"),
+            "{warnings}"
+        );
+        for channels in [json!([]), json!(["OpenComm", 1]), json!(["Stage Manager"])] {
+            assert_eq!(keywords(channels), (1, "null".into()));
+        }
+        let system = json!({ "since_id": 0, "channels": ["OpenComm"] });
+        assert_eq!(ask(tool, system).1, "null");
+    }
+    let number = json!({ "since_id": 0, "channels": [1, 99] });
+    assert_eq!(ask("get_transcript", number.clone()), (1, "null".into()));
+    let (found, warnings) = ask("wait_for_messages", number);
+    assert!(found == 1 && warnings.contains("99"), "{warnings}");
     app.stop();
 }
 

@@ -24,17 +24,46 @@ fn text<'a>(update: &'a UpdateConfig, path: &[&str]) -> Option<&'a str> {
         .as_str()
 }
 
-/// The new input device and its name, when the request changes the device.
-fn new_input<'a>(request: &'a Request, config: &Config) -> Option<(&'a str, Option<&'a str>)> {
-    let (device, name) = match request {
+/// The input device in the request and its name.
+fn input(request: &Request) -> Option<(&str, Option<&str>)> {
+    Some(match request {
         Request::SetInput(input) => (input.device.as_deref()?, input.device_name.as_deref()),
         Request::UpdateConfig(update) => (
             text(update, &["input", "device"])?,
             text(update, &["input", "device_name"]),
         ),
         _ => return None,
-    };
-    (config.input.device.as_deref() != Some(device)).then_some((device, name))
+    })
+}
+
+fn is_configured(device: &str, config: &Config) -> bool {
+    config.input.device.as_deref() == Some(device)
+}
+
+/// [`input`], when the request changes the device.
+fn new_input<'a>(request: &'a Request, config: &Config) -> Option<(&'a str, Option<&'a str>)> {
+    input(request).filter(|(device, _)| !is_configured(device, config))
+}
+
+/// The configured device once more, while only its id counts. The store takes this for a new choice,
+/// after which the name counts again.
+fn same_input_by_id<'a>(request: &'a Request, config: &Config) -> Option<&'a str> {
+    let (device, _) = input(request)?;
+    (config.input.device_name_shared && is_configured(device, config)).then_some(device)
+}
+
+/// Leaves the input device as it is.
+fn keep_input(request: &mut Request) {
+    match request {
+        Request::SetInput(input) => (input.device, input.device_name) = (None, None),
+        Request::UpdateConfig(update) => {
+            if let Some(Value::Object(input)) = update.patch.get_mut("input") {
+                input.remove("device");
+                input.remove("device_name");
+            }
+        }
+        _ => {}
+    }
 }
 
 fn new_output<'a>(request: &'a Request, config: &Config) -> Option<&'a str> {
@@ -47,7 +76,9 @@ fn new_output<'a>(request: &'a Request, config: &Config) -> Option<&'a str> {
 
 /// Whether [`check`] wants to know the connected devices.
 pub fn needs_devices(request: &Request, config: &Config) -> bool {
-    new_input(request, config).is_some() || new_output(request, config).is_some()
+    new_input(request, config).is_some()
+        || same_input_by_id(request, config).is_some()
+        || new_output(request, config).is_some()
 }
 
 /// Returns warnings, and completes the request with the name of the device. While `running`, an
@@ -68,7 +99,7 @@ pub fn check(
     };
     if let Some((device, name)) = new_input(request, config) {
         let force = matches!(&*request, Request::SetInput(input) if input.force);
-        match devices.map(|list| list.find_input_device(device, name)) {
+        match devices.map(|list| list.find_input_device(device, name, false)) {
             // The same code as for a device that is not there, so that the window offers `force` too.
             None if running && !force => {
                 return Err(ApiError::new(ErrorCode::DeviceNotFound, unknown(device)).hint(
@@ -93,6 +124,24 @@ pub fn check(
             }
         }
     }
+    // Nobody chose the other input with this name, so it must not be opened in place of this one.
+    let mut keeps_input = false;
+    if let Some(device) = same_input_by_id(request, config) {
+        let name = config.input.device_name.as_deref();
+        match devices.map(|list| list.find_input_device(device, name, true)) {
+            Some(Ok(_)) => {}
+            None => {
+                keeps_input = true;
+                warnings.push(unknown(device));
+            }
+            Some(Err(error)) => {
+                keeps_input = true;
+                warnings.push(format!(
+                    "{error}. Nothing is heard until this is solved: see list_audio_devices"
+                ));
+            }
+        }
+    }
     if let Some(device) = new_output(request, config) {
         match devices.map(|list| list.find_output(device)) {
             None => warnings.push(unknown(device)),
@@ -101,6 +150,9 @@ pub fn check(
                 "{error}. Alert sounds do not play until this is solved: see list_audio_devices"
             )),
         }
+    }
+    if keeps_input {
+        keep_input(request);
     }
     if let Some(name) = found_name {
         match request {

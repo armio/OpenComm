@@ -43,6 +43,8 @@ pub struct CaptureRequest {
     pub device: String,
     /// The name the device had when it was chosen. Used only when no device has the id.
     pub device_name: Option<String>,
+    /// `input.device_name_shared`: two inputs with this name were seen together, so only the id counts.
+    pub device_name_shared: bool,
     /// Channels sent to the engine. All channels of the device are metered in any case. Empty is
     /// valid and gives meters only, so that the user can see which inputs carry a signal.
     pub channels: Vec<ChannelIndex>,
@@ -54,6 +56,7 @@ impl CaptureRequest {
         Some(Self {
             device: config.input.device.clone()?,
             device_name: config.input.device_name.clone(),
+            device_name_shared: config.input.device_name_shared,
             channels: config.enabled_channels().map(|c| c.index).collect(),
         })
     }
@@ -69,6 +72,13 @@ pub trait CaptureControl: Send + Sync {
     /// The device is found with [`DeviceList::find_input_device`]: by its id, else by its name when
     /// exactly one input has it. The status then carries the new id, and a request with either id
     /// counts as the same device.
+    ///
+    /// When it sees two or more inputs with that name at any look at the list, also at the one that
+    /// opens the device by its id, it goes on as if [`CaptureRequest::device_name_shared`] was true:
+    /// only the id counts, which is that of the device it opened last, or else the requested one. Every
+    /// status from then on has [`CaptureStatus::device_name_shared`]. So the input that is left when the
+    /// other one is pulled out is never opened by itself. Each call of `start` sets this again to the
+    /// value in the request, without a gap when the device is the same.
     ///
     /// Until the first audio after this call, a device has 10 s to open and to send its first buffer:
     /// some need that long. After 3 s `CaptureStatus::slow` becomes true, which raises no alert, and

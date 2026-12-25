@@ -50,10 +50,13 @@ pub enum DeviceFailure {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureStatus {
     pub state: CaptureState,
-    /// Id of the open device, or the configured id or name when none is open. After the device was found again by its name this is its new id.
+    /// Id of the open device. While none is open, also while capture is stopped, the configured id or name; null when none is configured. After the device was found again by its name this is its new id.
     pub device: Option<String>,
     /// Name of the open device, or the last known name.
     pub device_name: Option<String>,
+    /// true when two or more connected inputs with this name were seen since capture started. If the device is gone then, another one with its name is never opened by itself: the user must choose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_name_shared: bool,
     /// Set while running.
     pub sample_rate_hz: Option<u32>,
     /// Number of inputs of the open device. Set while running.

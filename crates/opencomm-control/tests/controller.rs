@@ -25,7 +25,7 @@ use std::{
     sync::{Arc, Mutex, atomic::Ordering::SeqCst},
     time::{Duration, Instant},
 };
-use support::{App, Call, DANTE, FakePlatform, HungDevices, channel, until};
+use support::{App, Call, DANTE, FakePlatform, HungDevices, STAGE_BOX, StageBoxes, channel, until};
 
 fn all_messages(app: &App) -> Vec<Message> {
     let query = TranscriptQuery {
@@ -794,6 +794,83 @@ fn the_log_says_when_no_channel_is_on() {
     app.stop();
 }
 
+/// Capture that ends before its device ever sent audio has no other marker for that.
+#[test]
+fn no_channel_on_ends_also_when_the_device_never_opened() {
+    use SystemMarker::{CaptureStopped, ChannelOn, NoChannelOn};
+    let markers =
+        |app: &App| -> Vec<_> { all_messages(app).iter().filter_map(|m| m.marker).collect() };
+    let missing = |app: &App| set_device(app, "coreaudio:gone", true).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    missing(&app);
+    app.ask(Request::StartCapture).unwrap();
+    assert_eq!(app.status().capture.state, CaptureState::Reconnecting);
+    assert_eq!(markers(&app), [NoChannelOn]);
+    app.ask(Request::StopCapture).unwrap();
+    app.status();
+    assert_eq!(markers(&app), [NoChannelOn, CaptureStopped]);
+    // Once, and not without a beginning.
+    app.ask(Request::StopCapture).unwrap();
+    app.ask(Request::NewSession(NewSession::default())).unwrap();
+    assert_eq!(markers(&app), [NoChannelOn, CaptureStopped]);
+
+    // The device is taken away, or a channel comes back.
+    app.ask(Request::StartCapture).unwrap();
+    app.patch(json!({ "input": { "device": null } })).unwrap();
+    app.status();
+    assert_eq!(markers(&app)[2..], [NoChannelOn, CaptureStopped]);
+    missing(&app);
+    app.status();
+    app.patch(json!({ "channels": [{ "index": 1, "name": "SM" }] }))
+        .unwrap();
+    app.ask(Request::StopCapture).unwrap();
+    app.status();
+    assert_eq!(markers(&app)[4..], [NoChannelOn, ChannelOn]);
+
+    // The app closes.
+    app.patch(json!({ "channels": [] })).unwrap();
+    app.ask(Request::StartCapture).unwrap();
+    app.stop();
+    let app = App::controller(home.path());
+    assert_eq!(markers(&app)[6..], [NoChannelOn, CaptureStopped]);
+    app.stop();
+}
+
+#[test]
+fn no_channel_on_ends_when_the_capture_was_already_gone() {
+    use SystemMarker::{CaptureStarted, CaptureStopped, DeviceLost, NoChannelOn};
+    let markers =
+        |app: &App| -> Vec<_> { all_messages(app).iter().filter_map(|m| m.marker).collect() };
+    // It ended by itself and waits for the next try.
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.patch(json!({ "input": { "device": DANTE } })).unwrap();
+    app.ask(Request::StartCapture).unwrap();
+    app.status();
+    app.capture.give_up();
+    app.status();
+    app.ask(Request::StopCapture).unwrap();
+    app.status();
+    let expected = [NoChannelOn, CaptureStarted, DeviceLost, CaptureStopped];
+    assert_eq!(markers(&app), expected);
+    app.stop();
+
+    // The user does not allow the microphone, or stops before the answer.
+    let home = tempfile::tempdir().unwrap();
+    let platform = FakePlatform {
+        microphone: Mutex::new(PermissionState::NotDetermined),
+        microphone_answer: Mutex::new(PermissionState::Denied),
+        ..FakePlatform::default()
+    };
+    let app = App::controller_with(home.path(), platform, &[]);
+    app.patch(json!({ "input": { "device": DANTE } })).unwrap();
+    app.ask(Request::StartCapture).unwrap();
+    app.status();
+    assert_eq!(markers(&app), [NoChannelOn, CaptureStopped]);
+    app.stop();
+}
+
 #[test]
 fn the_last_message_with_a_keyword_is_found_behind_others() {
     let home = tempfile::tempdir().unwrap();
@@ -1128,6 +1205,31 @@ fn a_text_file_that_cannot_be_written_is_one_problem_without_markers() {
     }
     let restored = |m: &Message| m.marker == Some(SystemMarker::LogRestored);
     assert!(!all_messages(&app).iter().any(restored));
+    app.stop();
+}
+
+/// The text files are written anew after a crash. What stands in the way is told at once.
+#[test]
+fn a_text_file_that_cannot_be_written_after_a_crash_is_a_problem_at_the_start() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.engine.say(channel(1), "one");
+    until("the message", || speech(&app).len() == 1);
+    let session = app.status().session.id;
+    let file = home.path().join(format!("sessions/{session}.txt"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    // Without its last record the session looks as after a crash.
+    let log = home.path().join(format!("sessions/{session}.jsonl"));
+    let crashed = std::fs::read(&log).unwrap();
+    app.stop();
+    std::fs::write(&log, crashed).unwrap();
+
+    let app = App::controller(home.path());
+    assert_eq!(kinds(&app), [ProblemKind::TextFiles]);
+    std::fs::remove_dir(&file).unwrap();
+    until("the file is written again", || kinds(&app).is_empty());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("one"));
     app.stop();
 }
 
@@ -1490,6 +1592,147 @@ fn a_device_with_a_new_id_is_remembered_without_a_restart() {
     assert_eq!(app.capture.take_calls(), ["start coreaudio:old"]);
     let text = std::fs::read_to_string(paths.config_file()).unwrap();
     assert!(text.contains(DANTE), "{text}");
+    app.stop();
+}
+
+fn boxes(ids: &[&'static str]) -> Arc<StageBoxes> {
+    let boxes = Arc::new(StageBoxes::default());
+    boxes.plug(ids);
+    boxes
+}
+
+/// The id in `config.toml`, and whether only this id counts.
+fn saved_input(app: &App) -> (String, bool) {
+    // The last events are done.
+    app.status();
+    let text = std::fs::read_to_string(app.paths.config_file()).unwrap();
+    let saved = opencomm_core::config::parse_toml(&text).unwrap().input;
+    assert_eq!(saved, app.handle.config().input);
+    assert_eq!(saved.device_name.as_deref(), Some(STAGE_BOX));
+    (saved.device.unwrap(), saved.device_name_shared)
+}
+
+#[test]
+fn the_other_input_with_the_same_name_is_never_opened_by_itself() {
+    // The capture sees the second one, or only a list for the window or an agent does.
+    for seen_by_list in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let plugged = boxes(&["box-1"]);
+        let app = App::with_boxes(home.path(), &plugged);
+        set_device(&app, "box-1", false).unwrap();
+        app.ask(Request::StartCapture).unwrap();
+        assert_eq!(saved_input(&app), ("box-1".into(), false));
+        app.capture.take_calls();
+
+        plugged.plug(&["box-1", "box-2"]);
+        if seen_by_list {
+            let _: DeviceList = app.get(Request::ListAudioDevices);
+        } else {
+            app.capture.look();
+        }
+        assert_eq!(saved_input(&app), ("box-1".into(), true));
+        assert_eq!(app.capture.take_calls(), ["start box-1 by its id only"]);
+
+        plugged.plug(&["box-2"]);
+        app.capture.look();
+        let is_waiting = |app: &App| {
+            assert_eq!(app.status().capture.state, CaptureState::Reconnecting);
+            assert_eq!(saved_input(app), ("box-1".into(), true));
+        };
+        is_waiting(&app);
+        app.ask(Request::StopCapture).unwrap();
+        app.ask(Request::StartCapture).unwrap();
+        is_waiting(&app);
+        app.stop();
+
+        let app = App::with_boxes(home.path(), &plugged);
+        app.ask(Request::StartCapture).unwrap();
+        is_waiting(&app);
+        // The same id again, as in the middle of another change, is not a choice of the other one.
+        set_device(&app, "box-1", false).unwrap();
+        is_waiting(&app);
+        let same = json!({ "input": { "device": "box-1", "device_name": STAGE_BOX } });
+        let reply = UpdateReply::try_from(app.patch(same).unwrap()).unwrap();
+        let warned = reply.warnings.iter().any(|w| w.contains(STAGE_BOX));
+        assert!(warned, "{:?}", reply.warnings);
+        is_waiting(&app);
+
+        set_device(&app, "box-2", false).unwrap();
+        assert_eq!(app.status().capture.state, CaptureState::Running);
+        assert_eq!(saved_input(&app), ("box-2".into(), false));
+        app.stop();
+    }
+}
+
+#[test]
+fn an_input_that_is_chosen_while_two_have_its_name_is_found_by_its_id_only() {
+    let home = tempfile::tempdir().unwrap();
+    let plugged = boxes(&["box-1", "box-2"]);
+    let app = App::with_boxes(home.path(), &plugged);
+    for id in ["box-1", "box-1", "box-2"] {
+        set_device(&app, id, false).unwrap();
+        assert_eq!(saved_input(&app), (id.into(), true));
+    }
+    // The other one is gone, and the user chooses this one again: the rule starts afresh.
+    plugged.plug(&["box-2"]);
+    set_device(&app, "box-2", false).unwrap();
+    assert_eq!(saved_input(&app), ("box-2".into(), false));
+    // The same input in another port.
+    plugged.plug(&["box-3"]);
+    app.ask(Request::StartCapture).unwrap();
+    assert_eq!(saved_input(&app), ("box-3".into(), false));
+    assert_eq!(app.status().capture.state, CaptureState::Running);
+
+    // A late report about it does not mark the next choice, which has another name.
+    let mut late = app.status().capture;
+    late.device_name_shared = true;
+    app.patch(json!({ "input": { "device": "desk", "device_name": "Desk" } }))
+        .unwrap_err();
+    app.ask(Request::StopCapture).unwrap();
+    app.patch(json!({ "input": { "device": "desk", "device_name": "Desk" } }))
+        .unwrap();
+    app.capture.send(CaptureEvent::State(late));
+    app.status();
+    assert!(!app.handle.config().input.device_name_shared);
+    app.stop();
+}
+
+#[test]
+fn the_status_names_the_chosen_device_while_none_is_open() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    let shown = |app: &App| {
+        let capture = app.status().capture;
+        (capture.device, capture.device_name)
+    };
+    assert_eq!(shown(&app), (None, None));
+    app.set_up();
+    let dante = (
+        Some(DANTE.to_owned()),
+        Some("Dante Virtual Soundcard".to_owned()),
+    );
+    assert_eq!(app.status().capture.state, CaptureState::Stopped);
+    assert_eq!(shown(&app), dante);
+    app.ask(Request::StartCapture).unwrap();
+    assert_eq!(shown(&app), dante);
+    app.ask(Request::StopCapture).unwrap();
+    assert_eq!(shown(&app), dante);
+
+    // The real capture goes on naming the device that it had. The window hears of the new choice.
+    app.capture.keep_name(DANTE, "Dante Virtual Soundcard");
+    let events = app.handle.subscribe();
+    set_device(&app, "coreaudio:gone", false).unwrap();
+    let told = drain(&events).into_iter().any(|event| match event {
+        AppEvent::CaptureChanged(capture) => capture.device.as_deref() == Some("coreaudio:gone"),
+        _ => false,
+    });
+    assert!(told);
+    assert_eq!(shown(&app), (Some("coreaudio:gone".into()), None));
+    app.ask(Request::StartCapture).unwrap();
+    assert_eq!(shown(&app).0.as_deref(), Some("coreaudio:gone"));
+    app.ask(Request::StopCapture).unwrap();
+    app.patch(json!({ "input": { "device": null } })).unwrap();
+    assert_eq!(shown(&app), (None, None));
     app.stop();
 }
 

@@ -104,9 +104,12 @@ pub struct InputConfig {
     /// Input device: the exact `id` (preferred, stable) or `name` from list_audio_devices. Unset = no device chosen yet; the app never guesses and never changes to another device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
-    /// Name of that device, written by the app. When no device has the id, the only input with this name is used. Remove it when you change device by hand.
+    /// Name of that device, written by the app. When no device has the id, the only input with this name is used, unless device_name_shared is true. Remove it when you change device by hand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
+    /// Written by the app: true once two inputs with this name were connected at the same time. From then on only the id counts, and the app never opens another input with this name by itself. Setting device again, also to the same value, starts afresh.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub device_name_shared: bool,
     /// Start capturing when the app launches.
     pub auto_start: bool,
 }
@@ -582,7 +585,11 @@ impl fmt::Display for ConfigIssue {
         if let Some(line) = self.line {
             write!(f, "line {line}: ")?;
         }
-        write!(f, "{}: {}", self.path, self.message)
+        // "." is the whole document, which is no place to look at.
+        if self.path != "." {
+            write!(f, "{}: ", self.path)?;
+        }
+        f.write_str(&self.message)
     }
 }
 

@@ -1141,6 +1141,61 @@ fn a_text_file_with_a_gap_is_written_anew() {
     }
 }
 
+/// The gap was not closed before the crash, and nobody knows of it after the restart.
+#[test]
+fn a_gap_in_a_text_file_is_closed_after_a_crash() {
+    let home = home();
+    let all = [LogFormat::Txt, LogFormat::Csv, LogFormat::Srt];
+    let open = |seconds| SessionLog::open(&home.paths, options(&all), at(seconds)).unwrap();
+    let mut log = open(0);
+    add(&mut log, "one", 1);
+    let files = ["txt", "csv", "srt"].map(|extension| home.file(&log, extension));
+    let gap = files
+        .clone()
+        .map(|path| (path.clone(), fs::read(path).unwrap()));
+    add(&mut log, "two", 2);
+    add(&mut log, "three", 3);
+    drop(log);
+    for (path, bytes) in &gap {
+        fs::write(path, bytes).unwrap();
+    }
+    let complete = |log: &SessionLog| {
+        for (path, format) in
+            files
+                .iter()
+                .zip([ExportFormat::Txt, ExportFormat::Csv, ExportFormat::Srt])
+        {
+            assert_eq!(fs::read_to_string(path).unwrap(), export(log, format));
+        }
+    };
+    // At once, and the next messages go on from there.
+    let mut log = open(4);
+    assert!(log.text_trouble().is_none());
+    complete(&log);
+    add(&mut log, "four", 5);
+    complete(&log);
+
+    // The trouble is still there after the restart: it is told, and solved with a later message.
+    drop(log);
+    fs::remove_file(&files[0]).unwrap();
+    fs::create_dir(&files[0]).unwrap();
+    let mut log = open(6);
+    assert!(log.text_trouble().is_some());
+    fs::remove_dir(&files[0]).unwrap();
+    add(&mut log, "five", 7);
+    assert!(log.text_trouble().is_none());
+    complete(&log);
+
+    // A session that was closed has no gap, so what somebody wrote into its file stays.
+    log.close(at(8)).unwrap();
+    drop(log);
+    append_raw(&files[0], b"a note\n");
+    let mut log = open(9);
+    add(&mut log, "six", 10);
+    let text = fs::read_to_string(&files[0]).unwrap();
+    assert!(text.contains("a note") && text.contains("six"), "{text}");
+}
+
 #[test]
 fn a_session_that_was_not_closed_tells_since_when_the_app_was_not_running() {
     let home = home();
@@ -1391,7 +1446,24 @@ fn the_last_messages_with_a_keyword_come_from_old_sessions_too() {
         "{:?}",
         reply.warnings
     );
-    assert!(query(&log, named("OpenComm")).warnings.is_empty());
+    // The app itself never says a keyword.
+    let app = |keywords_only, others: &[&str]| {
+        let mut names = vec!["OpenComm"];
+        names.extend(others);
+        let channels = names
+            .iter()
+            .map(|name| ChannelSelector::Name((*name).into()));
+        let query = TranscriptQuery {
+            channels: channels.collect(),
+            keywords_only,
+            ..Default::default()
+        };
+        super::tests::query(&log, query).warnings
+    };
+    assert_eq!(app(false, &[]), [""; 0]);
+    assert_eq!(app(true, &["light \"foh\""]), [""; 0]);
+    assert_eq!(app(true, &[]).len(), 1);
+    assert!(app(true, &[])[0].contains("keywords_only"));
     // A channel in the configuration that said nothing yet.
     let reply = log.query(&named("Video"), |_| Some(channel(7)));
     assert!(reply.warnings.is_empty());

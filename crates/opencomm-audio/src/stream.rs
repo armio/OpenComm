@@ -56,11 +56,27 @@ pub struct OpenStream {
 /// Opens streams. Lives on the thread of [`crate::driver::Driver`], where it may block.
 pub trait Opener: Send {
     /// `device` is an id or a name. `name` is the last known name, for a device whose id changed.
-    fn open(&mut self, device: &str, name: Option<&str>) -> Result<OpenStream, OpenError>;
+    /// With `name_shared` only the id counts.
+    fn open(
+        &mut self,
+        device: &str,
+        name: Option<&str>,
+        name_shared: bool,
+    ) -> Result<OpenStream, OpenError>;
 
     /// The format that `open` would use now. `None` when unknown.
-    fn probe(&mut self, _device: &str, _name: Option<&str>) -> Option<StreamFormat> {
+    fn probe(
+        &mut self,
+        _device: &str,
+        _name: Option<&str>,
+        _name_shared: bool,
+    ) -> Option<StreamFormat> {
         None
+    }
+
+    /// Whether two or more connected inputs have the name of this device now.
+    fn shares_name(&mut self, _device: &str, _name: Option<&str>) -> bool {
+        false
     }
 
     /// The source is fixed, so every request means the same device.
