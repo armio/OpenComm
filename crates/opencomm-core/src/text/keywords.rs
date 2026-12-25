@@ -15,7 +15,7 @@ pub struct KeywordMatcher {
     /// The patterns by the first character of their first word. Only these can match at a word, and
     /// with the longest list allowed there are 2100.
     by_first: HashMap<char, Vec<usize>>,
-    /// The patterns that can match at a cue: `q`, `cue`, `queue` and `pie` are the same there.
+    /// The patterns that can match at a cue: `q`, `cue`, `pie` and the rest are the same there.
     at_cue: Vec<usize>,
     /// Entries with [`Keyword::exact`].
     exact: Vec<Exact>,
@@ -88,7 +88,9 @@ impl KeywordMatcher {
                 continue;
             };
             let letter = first.token.word.chars().next();
-            if first.is_cue || letter.is_some_and(|c| matches!(c, 'q' | 'c' | 'p')) {
+            let is_like = letter.is_some_and(|c| matches!(c, 'q' | 'c' | 'p'))
+                || begins_like_q(&first.token.word);
+            if first.is_cue || is_like {
                 at_cue.push(at);
             }
             if let Some(letter) = letter {
@@ -132,13 +134,20 @@ impl KeywordMatcher {
     /// - A model can write a cue and its countdown in one: "Q5321 go". From four digits on, `Q5` is
     ///   found there when no other keyword is.
     /// - Before a number, `Q`, `cue`, `queue` and `pie` are the same, also when the Q hangs on the
-    ///   letters before it: `Q42` matches `cue cuarenta y dos`, `cue number 42` and `cue no. 42`, and
-    ///   `LX` and `cue 17` match in `LXQ17`.
-    /// - A single letter behind the number of a cue belongs to it: `Q42A`, `Q42 A`, "cue 42-A" and "cue
-    ///   forty two A" are the same. Behind a space it must be a capital, and "a", "y", "o", "e" and "I"
-    ///   are always words. `Q42` is found in "cue 42A" too, unless `Q42A` is a keyword.
+    ///   letters before it: `Q42` matches `cue cuarenta y dos`, and `LX` and `cue 17` match in `LXQ17`.
+    ///   So are "kiu" and "kyu", which the models write for the Spanish "cue", and "Hugh" when nothing
+    ///   is between it and the number.
+    /// - "Number", "no.", "is", "es" and "es el" can stand between the cue and its number: "cue numbers
+    ///   42 and 43", "the next cue is forty-two". After "is" and "es" a number that counts is never a
+    ///   cue: "the cue is 8 bars long". With other words between them, "cue uh 42", there is no cue.
+    /// - A single letter behind the number of a cue belongs to it: `Q42A`, `Q42 A`, "cue 42-A",
+    ///   "Q42.A", "Q42/A" and "cue forty two A" are the same. Unless it hangs on a digit it must be a
+    ///   capital, not before an apostrophe ("C'mon"), and "a", "y", "o", "e" and "I" are always words.
+    ///   `Q42` is found in "cue 42A" too, unless `Q42A` is a keyword.
     /// - After "cues" or "pies" every number of a list is a cue: "cues 5, 6 and 7", "cues 42 & 43".
-    ///   After one "cue", the numbers behind "and", "y" or "&" are too. A range, "cues 42 to 45", "pies 5
+    ///   After one "cue", the numbers behind "and", "y" or "&" are too, and with them those before the
+    ///   "and": "cue 5, 6 and 7". Without commas, "Q five six and seven" is `Q56` and `Q7` if there
+    ///   is a `Q56`. Without the "and", "cue 5, 6, 7" is only `Q5`. A range, "cues 42 to 45", "pies 5
     ///   al 8", "from cue 42 to cue 45", is each keyword whose number lies in it, for up to 100 numbers.
     /// - A cue is not a cue when its number counts units of time or "times": "al pie dos segundos",
     ///   "cue 42 times". Other nouns, and "of" with a number, make a count only at the end of the
@@ -168,6 +177,8 @@ impl KeywordMatcher {
         }
         // Numbers with their countdown. They count only where nothing else does.
         let mut doubtful: Vec<KeywordHit> = Vec::new();
+        // The further numbers in the row of a single "cue". They take nothing from the others.
+        let mut in_row: Vec<KeywordHit> = Vec::new();
         let words = words(text, tokens);
         // The cues in the ranges, each with the range in the text that marks them all.
         let mut ranges: Vec<(KeywordHit, Vec<String>)> = Vec::new();
@@ -196,7 +207,9 @@ impl KeywordMatcher {
                         start: word.token.start,
                         end: last.token.end,
                     };
-                    if found.with_countdown {
+                    if word.in_row && pattern.starts_with_cue() {
+                        in_row.push(hit);
+                    } else if found.with_countdown {
                         doubtful.push(hit);
                     } else {
                         hits.push(hit);
@@ -207,12 +220,12 @@ impl KeywordMatcher {
         // The sort is stable: with equal ranges, the keyword that is configured first wins, and
         // before it all the cues that end there.
         hits.splice(0..0, ranges.iter().map(|(hit, _)| hit.clone()));
-        for hits in [&mut hits, &mut doubtful] {
+        for hits in [&mut hits, &mut doubtful, &mut in_row] {
             hits.sort_by_key(|hit| (Reverse(hit.end - hit.start), hit.start));
         }
         // Sorted by position and without overlaps, so only the two neighbors can be in the way.
         let mut kept: Vec<KeywordHit> = Vec::new();
-        for hit in hits.into_iter().chain(doubtful) {
+        for hit in hits.into_iter().chain(doubtful).chain(in_row) {
             let at = kept.partition_point(|other| other.start < hit.start);
             let after_previous = kept[..at].last().is_none_or(|other| other.end <= hit.start);
             if after_previous && kept.get(at).is_none_or(|next| hit.end <= next.start) {
@@ -284,12 +297,25 @@ impl Pattern {
             only_as_call,
         }
     }
+
+    fn starts_with_cue(&self) -> bool {
+        self.words.first().is_some_and(|word| word.is_cue)
+    }
+}
+
+/// The position behind the cue at `at` and the words before its number.
+fn behind_cue(words: &[Word], at: usize) -> usize {
+    let rest = words.get(at + 1..).unwrap_or_default();
+    at + 1 + rest.iter().take_while(|word| word.is_filler).count()
 }
 
 fn only_cue(words: &[Word]) -> Option<(Number, bool)> {
     words.first().filter(|word| word.is_cue)?;
-    let at = if words.get(1)?.is_filler { 2 } else { 1 };
-    let (number, end) = words.get(at)?.number.as_ref()?.longest()?;
+    let (number, end) = words
+        .get(behind_cue(words, 0))?
+        .number
+        .as_ref()?
+        .longest()?;
     let has_letter = words.get(*end).is_some_and(|word| word.is_cue_letter);
     (end + usize::from(has_letter) == words.len()).then(|| (number.clone(), has_letter))
 }
@@ -325,12 +351,14 @@ fn find_exact(entry: &Exact, text: &[Token], hits: &mut Vec<KeywordHit>) {
 
 struct Word {
     token: Token,
-    /// "Q", "cue", "queue" or "pie" before a number that counts nothing.
+    /// "Q", "cue", "pie" and the like before a number that counts nothing.
     is_cue: bool,
-    /// "number" between a cue and its number.
+    /// "number", "is" or "es el" between a cue and its number.
     is_filler: bool,
     /// A further number of "cues 42 and 43": it is a cue without a word of its own.
     after_cues: bool,
+    /// The same, and only because the row after one "cue" ends with "and": the 6 of "cue 5, 6 and 7".
+    in_row: bool,
     /// The last number of a range of cues starts here, or the word for a cue before it.
     range: Option<Range>,
     /// The A of "cue 42 A", which belongs to the cue.
@@ -366,8 +394,23 @@ fn is_vowel(c: char) -> bool {
     "aeiouy".contains(c)
 }
 
+/// The word, and how the models write it when a Spanish speaker says it.
 fn is_q(word: &str) -> bool {
-    matches!(word, "q" | "cue" | "queue")
+    matches!(word, "q" | "cue" | "queue" | "kiu" | "kyu")
+}
+
+/// Another spelling of the models. It is a name too, so it is a cue only directly before a number.
+const NAME_FOR_Q: &str = "hugh";
+
+fn sounds_like_q(word: &str) -> bool {
+    is_q(word) || word == NAME_FOR_Q
+}
+
+/// Whether a keyword that begins with `word` can match at one of the other spellings as an ordinary
+/// word: "Hugh", "K.I.U.".
+fn begins_like_q(word: &str) -> bool {
+    let mut spellings = ["kiu", "kius", "kyu", NAME_FOR_Q].into_iter();
+    spellings.any(|cue| cue.starts_with(word) || word.starts_with(cue))
 }
 
 /// A range with more numbers is more likely a mistake than a call.
@@ -388,6 +431,7 @@ fn words(text: &str, tokens: Vec<Token>) -> Vec<Word> {
             is_cue: cue.is_cue,
             is_filler: cue.is_filler,
             after_cues: cue.after_cues,
+            in_row: cue.in_row,
             range: cue.range,
             is_cue_letter: cue.is_letter,
             is_glued_letter,
@@ -410,6 +454,7 @@ struct Cue {
     is_cue: bool,
     is_filler: bool,
     after_cues: bool,
+    in_row: bool,
     range: Option<Range>,
     is_letter: bool,
 }
@@ -426,14 +471,20 @@ impl Cues {
             if is_call.is_none_or(|number| number.counts) {
                 continue;
             }
-            // "Was that the cue? 42 people are waiting."
-            if !row.goes_on(at + 1) && row.counts(number_at) {
+            // "Was that the cue? 42 people are waiting." And "the cue is 8 bars long" is no cue 8,
+            // but "cue 8 bars before the end" is.
+            let is_linked = matches!(row.word(at + 1), "is" | "es") && number_at > at + 1;
+            if is_linked && row.is_percent(number_at) {
+                continue;
+            }
+            if (is_linked || !row.goes_on(at + 1)) && row.counts(number_at) {
                 continue;
             }
             // "Cue, 12, go." is a cue, but "me duele el pie, 42 personas" is not.
             let close = || row.connected(at + 1) && row.connected(number_at);
             let word = row.word(at);
-            if is_q(word) || row.is_plural(at) || (word == "pie" && close()) {
+            let is_name = word == NAME_FOR_Q && number_at == at + 1;
+            if is_q(word) || row.is_plural(at) || ((word == "pie" || is_name) && close()) {
                 cues.list(&row, numbers, at, number_at);
             } else if word == "pies" && close() {
                 // One number after "pies" is a length.
@@ -453,7 +504,7 @@ impl Cues {
     }
 
     /// Marks the cue at `at`, whose number is at `number_at`, and the numbers that go on with it: "cues
-    /// 5, 6 and 7", "cue 42 and 43", "cues 42 to 45". Gives how many numbers there are.
+    /// 5, 6 and 7", "cue 42 and 43", "cues 42 to 45", "cue 5, 6 and 7". Gives how many numbers there are.
     fn list(
         &mut self,
         row: &Row,
@@ -462,8 +513,8 @@ impl Cues {
         number_at: usize,
     ) -> usize {
         self.set(at, |cue| cue.is_cue = true);
-        if number_at > at + 1 {
-            self.set(at + 1, |cue| cue.is_filler = true);
+        for at in at + 1..number_at {
+            self.set(at, |cue| cue.is_filler = true);
         }
         let is_list = row.is_plural(at) || row.word(at) == "pies";
         let from_here = (1..=3).filter_map(|back| at.checked_sub(back));
@@ -479,6 +530,11 @@ impl Cues {
         let mut whole = (0, 0);
         // Whether a range is written like the digits of one number.
         let mut spelled = false;
+        // After one "cue": where the row that ends with "and" and a number has its "and", and whether
+        // numbers without a mark between them are apart in it.
+        let mut row_end = 0;
+        let mut is_apart = false;
+        let mut in_row = false;
         while let Some(reading) = numbers.get(number_at).and_then(Option::as_ref) {
             let (Some((first, first_end)), Some((longest, _))) =
                 (reading.numbers.first(), reading.numbers.last())
@@ -493,19 +549,28 @@ impl Cues {
                 self.set(reading.end, |cue| cue.is_letter = true);
             }
             found.push((number_at, first.whole));
+            let behind = reading.end + usize::from(has_letter);
             // "Cues one oh five and one oh six" has no cue 5.
-            let is_zero = |at: usize| row.word(at) == "oh" || row.value(at) == Some(0);
-            let split = is_list && *first_end < reading.end && !is_zero(*first_end);
-            let next = if split {
-                *first_end
+            let can_split = *first_end < reading.end && !row.is_zero(*first_end);
+            if !is_list && row_end <= behind {
+                let from = if can_split { *first_end } else { behind };
+                row_end = row.end_of_row(numbers, from, first.whole).unwrap_or(0);
+            }
+            let split = can_split && (is_list || *first_end < row_end);
+            let next = if split { *first_end } else { behind };
+            let is_inside = next < row_end;
+            is_apart |= is_inside && split;
+            in_row |= is_inside && !split;
+            let link = if is_inside {
+                Some((Link::And, next))
             } else {
-                reading.end + usize::from(has_letter)
+                row.link(next, is_list, is_range)
             };
-            let Some((link, next_at)) = row.link(next, is_list, is_range) else {
+            let Some((link, next_at)) = link else {
                 break;
             };
             // "From cue 42 to cue 45" has its second cue already.
-            let is_named = link == Link::To && is_q(row.word(next_at));
+            let is_named = link == Link::To && sounds_like_q(row.word(next_at));
             let start = next_at;
             let next_at = if is_named {
                 row.behind_filler(next_at + 1)
@@ -521,7 +586,10 @@ impl Cues {
                 break;
             }
             if !is_named {
-                self.set(next_at, |cue| cue.after_cues = true);
+                self.set(next_at, |cue| {
+                    cue.after_cues = true;
+                    cue.in_row = in_row;
+                });
             }
             if link == Link::To
                 && let Some((to, end)) = next.numbers.last()
@@ -539,11 +607,12 @@ impl Cues {
             }
             number_at = next_at;
         }
-        // "Cues five six and seven" goes up in steps of one, so that is not cue 56.
+        // "Cues five six and seven" goes up in steps of one, so that is not cue 56. After one "cue" it
+        // is, when there is a cue 56.
         let in_steps = found
             .windows(2)
             .all(|pair| matches!(pair, [(_, a), (_, b)] if a.checked_add(1) == Some(*b)));
-        if spelled || (found.len() > 2 && in_steps) {
+        if spelled || (found.len() > 2 && in_steps && !is_apart) {
             for (at, _) in &found {
                 if let Some(reading) = numbers.get_mut(*at).and_then(Option::as_mut) {
                     reading.prefer_first();
@@ -576,6 +645,10 @@ impl Row<'_> {
         up_to_thousands(self.tokens, at).map(|(value, _)| value)
     }
 
+    fn is_zero(&self, at: usize) -> bool {
+        self.word(at) == "oh" || self.value(at) == Some(0)
+    }
+
     fn goes_on(&self, at: usize) -> bool {
         self.tokens.get(at).is_some_and(Token::goes_on)
     }
@@ -599,7 +672,7 @@ impl Row<'_> {
     }
 
     fn is_plural(&self, at: usize) -> bool {
-        matches!(self.word(at), "cues" | "queues" | "qs")
+        matches!(self.word(at), "cues" | "queues" | "qs" | "kius")
             // "Q's 42 and 43".
             || (is_q(self.word(at)) && self.is_plural_s(at + 1))
     }
@@ -610,10 +683,19 @@ impl Row<'_> {
             .is_some_and(|token| token.suffix && token.word == "s")
     }
 
-    /// The position behind the filler, if there is one at `at`.
+    /// The position behind the words between a cue and its number, if there are any at `at`.
     fn behind_filler(&self, at: usize) -> usize {
+        // "The next cue is 42", "el cue es el número 42", but not "was that the cue? Is 42 ready?".
+        let link = self.word(at);
+        if matches!(link, "is" | "es") && self.connected(at) {
+            let is_article = link == "es" && self.word(at + 1) == "el";
+            let number_at = at + 1 + usize::from(is_article);
+            let number_at = number_at + usize::from(self.is_number_word(number_at));
+            let is_near = self.goes_on(number_at) || self.gap(number_at) == ":";
+            return if is_near { number_at } else { at };
+        }
         let is_filler = match self.word(at) {
-            "number" | "numero" | "nº" => true,
+            _ if self.is_number_word(at) => true,
             // "Cue no. 42", but not "cue? No, 42".
             "no" | "num" => {
                 let end = self
@@ -636,7 +718,12 @@ impl Row<'_> {
         at + usize::from(is_filler)
     }
 
-    /// Whether the letter of a cue is at `at`, behind its number: "42A", "42-A", "42 A". The words
+    fn is_number_word(&self, at: usize) -> bool {
+        let word = self.word(at);
+        matches!(word, "number" | "numbers" | "numero" | "numeros" | "nº")
+    }
+
+    /// Whether the letter of a cue is at `at`, behind its number: "42A", "42-A", "42/A", "42 A". The words
     /// "a", "y", "o", "e" and "I" are none.
     fn has_letter(&self, at: usize) -> bool {
         let Some(token) = self.tokens.get(at) else {
@@ -650,9 +737,11 @@ impl Row<'_> {
         }
         let written = self.text.get(token.start..token.end).unwrap_or_default();
         let next = self.tokens.get(at + 1);
-        // "Cue 42 A-2" speaks to A2.
-        let is_alone = next.is_none_or(|next| !next.tight || next.joined_by.is_none());
-        (token.spaced || token.joined_by == Some('-'))
+        // "Cue 42 A-2" speaks to A2, and "Cue 42 C'mon" has no letter.
+        let is_alone = next.is_none_or(|next| {
+            !next.is_behind_apostrophe() && (!next.tight || next.joined_by.is_none())
+        });
+        (token.spaced || (token.tight && token.joined_by.is_some()))
             && written.chars().next().is_some_and(char::is_uppercase)
             && token.word != "i"
             && is_alone
@@ -684,16 +773,66 @@ impl Row<'_> {
             .then_some((Link::And, at))
     }
 
+    /// Where the "and" stands before the last number of a row, when `at` is behind a number, `before`,
+    /// and the row goes on there with a comma or without a mark: "cue 5, 6 and 7". `None` when there
+    /// is no "and", or when a count or a countdown is among the numbers.
+    fn end_of_row(
+        &self,
+        numbers: &[Option<Reading>],
+        mut at: usize,
+        mut before: u64,
+    ) -> Option<usize> {
+        // How many numbers up to here go down in steps of one.
+        let mut steps = 1;
+        let mut is_first = true;
+        loop {
+            // "Cue 5 and 6" is no such row.
+            let last = self.link(at, false, false).filter(|_| !is_first);
+            let number_at = last.as_ref().map_or(at, |(_, next)| *next);
+            if last.is_none() && !self.tokens.get(at)?.spaced && self.gap(at) != "," {
+                return None;
+            }
+            let reading = numbers.get(number_at)?.as_ref()?;
+            let (number, first_end) = reading.numbers.first()?;
+            if reading.is_count || self.is_no_cue(number_at, reading, before, false) {
+                return None;
+            }
+            let goes_down = number.whole.checked_add(1) == Some(before);
+            steps = if goes_down { steps + 1 } else { 1 };
+            if last.is_some() {
+                // "Cue five, three, two and one".
+                let is_countdown = steps > 2 && number.whole == 1;
+                return (!is_countdown).then_some(at);
+            }
+            before = number.whole;
+            is_first = false;
+            at = if *first_end < reading.end && !self.is_zero(*first_end) {
+                *first_end
+            } else {
+                reading.end + usize::from(self.has_letter(reading.end))
+            };
+        }
+    }
+
+    fn is_percent(&self, at: usize) -> bool {
+        up_to_thousands(self.tokens, at).is_some_and(|(_, end)| self.is_percent_sign(end))
+    }
+
+    /// Whether "%" or its word stands behind the number that ends before `end`.
+    fn is_percent_sign(&self, end: usize) -> bool {
+        let last = end.checked_sub(1).and_then(|last| self.tokens.get(last));
+        let rest = last.and_then(|token| self.text.get(token.end..));
+        rest.is_some_and(|rest| rest.trim_start().starts_with('%'))
+            || self.word(end) == "percent"
+            || (self.word(end) == "por" && self.word(end + 1) == "ciento")
+    }
+
     /// Whether the number at `at` belongs to something else than a list of cues: a count, a
     /// countdown, or outside of a list after "cues" a percentage. `before`: the number before it.
     fn is_no_cue(&self, at: usize, reading: &Reading, before: u64, in_list: bool) -> bool {
         let is_countdown = countdown(self.tokens, at)
             .is_some_and(|steps| steps > 2 || (steps == 2 && before == 3));
-        let rest = self.tokens.get(reading.end.saturating_sub(1));
-        let rest = rest.and_then(|token| self.text.get(token.end..));
-        let is_percent = rest.is_some_and(|rest| rest.trim_start().starts_with('%'))
-            || self.word(reading.end) == "percent"
-            || (self.word(reading.end) == "por" && self.word(reading.end + 1) == "ciento");
+        let is_percent = self.is_percent_sign(reading.end);
         is_countdown || (is_percent && !in_list) || self.counts(at)
     }
 }
@@ -723,20 +862,21 @@ fn split_cues(text: &str, tokens: Vec<Token>) -> Vec<Token> {
         let (letters, digits) = word.split_at(word.len() - digits.count());
         let (prefix, cue) = match letters.strip_suffix("cue") {
             Some("") => ("", letters),
-            _ if letters == "queue" => ("", letters),
+            _ if matches!(letters, "queue" | "kiu" | "kyu" | NAME_FOR_Q) => ("", letters),
             _ => letters.split_at(letters.strip_suffix('q').map_or(0, str::len)),
         };
         // Then the positions in the word are the positions in the text.
         let is_ascii = text.get(token.start..token.end).is_some_and(str::is_ascii);
-        let has_cue = is_q(cue)
+        let has_cue = sounds_like_q(cue)
             // A short name without a vowel, such as LX: "Iraq 12" is no cue.
             && prefix.len() <= 3
             && prefix.bytes().all(|b| b.is_ascii_alphabetic() && !is_vowel(b.into()))
             && !(prefix.is_empty() && digits.is_empty())
             && (!digits.is_empty() || number(&tokens, at + 1).is_some())
             && is_ascii;
-        after_cue |=
-            has_cue || is_q(&token.word) || matches!(&*token.word, "pie" | "cues" | "queues");
+        after_cue |= has_cue
+            || sounds_like_q(&token.word)
+            || matches!(&*token.word, "pie" | "cues" | "queues" | "kius");
         let has_letter =
             after_cue && letters.is_empty() && !letter.is_empty() && !token.suffix && is_ascii;
         if !has_cue && !has_letter {
@@ -775,9 +915,6 @@ struct Match {
 
 /// The match in `text` that starts at `first`.
 fn match_words(pattern: &[Word], text: &[Word], first: usize) -> Option<Match> {
-    let behind_cue = |words: &[Word], at: usize| {
-        at + 1 + usize::from(words.get(at + 1).is_some_and(|word| word.is_filler))
-    };
     // The next word on each side, and what is left of the word before it.
     let (mut p, mut t) = (0, first);
     let (mut p_rest, mut t_rest) = ("", "");
@@ -798,10 +935,15 @@ fn match_words(pattern: &[Word], text: &[Word], first: usize) -> Option<Match> {
                     });
                 };
                 let word = text.get(t)?;
-                let same_cue = word.is_cue
-                    && (wanted.is_cue || (is_q(&wanted.token.word) && is_q(&word.token.word)));
-                if same_cue {
+                if word.is_cue && wanted.is_cue {
                     (p, t) = (behind_cue(pattern, p), behind_cue(text, t));
+                    continue;
+                }
+                // "Cue" or "next cue is" as a keyword, without a number.
+                let is_word = matches!(&*wanted.token.word, "q" | "cue" | "queue")
+                    && sounds_like_q(&word.token.word);
+                if word.is_cue && is_word {
+                    (p, t) = (p + 1, t + 1);
                     continue;
                 }
                 // "Q 2 minutes" is not cue 2, and "cue 42 a la una" not cue 42A.
@@ -946,12 +1088,18 @@ fn is_cut(words: &[Word], first: usize, end: usize, before_countdown: bool) -> b
     };
     let has_cue = matched.iter().any(|word| word.is_cue || word.after_cues);
     let after = words.get(end).filter(|after| {
-        !before_countdown && !(has_cue && (after.is_cue_letter || after.after_cues))
+        // "Cue 5-C'mon, go".
+        let is_word = words
+            .get(end + 1)
+            .is_some_and(|next| next.token.is_behind_apostrophe());
+        !before_countdown && !(has_cue && (after.is_cue_letter || after.after_cues || is_word))
     });
     let cut_after = match (matched, after) {
         // A keyword such as "42" or "mic 3" is not in "42A" and "mic 3A".
         (_, Some(after)) if after.is_glued_letter => true,
-        ([rest @ .., last], Some(after)) if !after.is_cue && is_single(last) => {
+        ([rest @ .., last], Some(after))
+            if !after.is_cue && is_single(last) && !last.is_glued_letter =>
+        {
             let spelled = last.is_letter() && rest.last().is_some_and(is_single);
             (after.token.tight && is_single(after)) || (spelled && after.is_consonant())
         }
@@ -1059,6 +1207,11 @@ impl Token {
     /// Whether a countdown can go on with it: "3 2", "3, 2", "3-2", "3... 2".
     fn goes_on(&self) -> bool {
         self.is_connected() || self.after_pause
+    }
+
+    /// The "mon" of "C'mon", but not the "go" of "A 'go'".
+    fn is_behind_apostrophe(&self) -> bool {
+        self.suffix && self.joined_by.is_some()
     }
 
     fn is_digits(&self) -> bool {
@@ -1569,6 +1722,14 @@ fn below_thousand(tokens: &[Token], at: usize) -> Option<Part> {
 /// "forty two", "forty-two", "cuarenta y dos", "twelve".
 fn below_hundred(tokens: &[Token], at: usize) -> Option<Part> {
     let first = value(&tokens.get(at)?.word).filter(|value| *value < 100)?;
+    let word = |ahead: usize| connected(tokens, at + ahead);
+    // "Diez y seis", as some write 16.
+    if first == 10
+        && word(1) == Some("y")
+        && let Some(unit @ 6..=9) = word(2).and_then(value)
+    {
+        return Some((u64::from(first + unit), at + 3));
+    }
     if first >= 20
         && first % 10 == 0
         && let Some(next) = connected(tokens, at + 1)

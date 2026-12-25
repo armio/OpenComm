@@ -1,7 +1,7 @@
 # Sentences and the keywords that must be found in them, for the test `keywords_are_found_in_calls`.
 # One in each line: the keywords with ";" between them, the sentence, and the hits in the order of the
 # text, or "-" for none. A keyword that is not in the sentence can still be configured, and that counts:
-# "cue four two" is Q42 when there is a Q42, and Q4 when there is none.
+# "cue four two" is Q42 when there is a Q42, and Q4 when there is none. "Q1..120" stands for Q1 to Q120.
 
 # --- Numbers and cues in every form ---
 Q42|cue 42|Q42
@@ -65,7 +65,7 @@ Q42|cue 42 point|Q42
 Q42|cue 42 punto|Q42
 Q42|cue 42. Point the light at him.|Q42
 Q42|queue 42|Q42
-Q42|kiu 42|-
+Q42|kiu 42|Q42
 Q42|cu 42|-
 Q42|Cue cuarentaidós|-
 Q42|cue cuarentidos|-
@@ -86,8 +86,8 @@ Q42|cue 42 grados|Q42
 Q42|cue 42 percent|Q42
 Q42|42|-
 Q42|el cue que sigue es el 42|-
-Q42|the next cue is 42|-
-Q42|cue is 42|-
+Q42|the next cue is 42|Q42
+Q42|cue is 42|Q42
 Q42|cue: 42|Q42
 Q42|Cue. 42.|Q42
 Q42|cue twenty one forty two|-
@@ -199,8 +199,8 @@ Q200|cue doscientos|Q200
 Q200|cue two hundred|Q200
 Q17|LX Q seventeen|Q17
 Q17|cue dieciséis y diecisiete|Q17
-Q17|cue diez y siete|-
-Q16|cue diez y seis|-
+Q17|cue diez y siete|Q17
+Q16|cue diez y seis|Q16
 Q1500|cue fifteen hundred|Q1500
 Q1500|cue mil quinientos|Q1500
 Q1500|cue one five zero zero|Q1500
@@ -1306,3 +1306,1152 @@ Q3|Prevenidos cuetres, un minuto.|-
 Q42|cuecuarenta y dos|-
 Q42|Q42 people to places|Q42
 Q12|cue 12 personas fuera|Q12
+
+# --- V4: letters behind other marks, 16 to 19 in two words, and a letter before an apostrophe ---
+Q42A|Q42.A go|Q42A
+Q42A;Q42|Q42.A go|Q42A
+Q42|Q42.A go|Q42
+Q42A|Q42/A go|Q42A
+Q42A|Q42_A go|Q42A
+Q42A|Q42–A go|Q42A
+Q42A|Q42—A go|Q42A
+Q42A;Q42|cue forty two/A, go|Q42A
+Q42A|Cue cuarenta y dos.A, dale|Q42A
+Q42A;Q42|Q42. A go|Q42
+Q42A;Q42|Q42, A go|Q42
+Q42A;Q42|Q42.a go|Q42
+Q42A;Q42|Q42/alpha go|Q42
+Q42A|Q42A/B go|Q42A
+Q42A|Q42A-3-2-1|Q42A
+Q42A;Q42|Q42A-3-2-1|Q42A
+Q42A;Q42B|cues 42A/B|Q42A
+mic 3A|cue 42, mic 3A-B is dead|mic 3A
+3D|cue 42 3D-X go|3D
+mic 3A|cue 42, mic 3AB is dead|-
+Q42;Q42A|Q42.A.B. is on stage|Q42
+Q16;Q10;Q6|cue diez y seis|Q16
+Q17;Q10;Q7|cue diez y siete, dale|Q17
+Q18;Q10;Q8|Prevenidos cue diez y ocho|Q18
+Q19;Q10;Q9|pie diez y nueve|Q19
+Q10;Q6|cue diez y seis|-
+Q116|cue ciento diez y seis|Q116
+Q10;Q5|cue diez y cinco|Q10;Q5
+Q10;Q20|cue diez y veinte|Q10;Q20
+Q10;Q16;Q6|cue 10 y 6|Q10;Q6
+Q16;Q17|cues diez y seis y diez y siete|Q16;Q17
+Q10;Q16|cue diez y seis segundos|-
+Q42;Q42C|Cue 42 C'mon go|Q42
+Q42;Q42D|Cue 42 D'Artagnan enters|Q42
+Q42;Q42D|Cue 42 D’Artagnan entra|Q42
+Q42;Q42C|Cue 42 C, come on|Q42C
+Q42;Q42A|Q42A's light is out|Q42A
+
+# --- V5: commas after one cue ---
+Q5;Q6;Q7|standby cue five, six and seven|Q5;Q6;Q7
+Q5;Q6;Q7|Standby cue 5, 6 and 7.|Q5;Q6;Q7
+Q5;Q6;Q7|Standby cue 5, 6, and 7|Q5;Q6;Q7
+Q5;Q6;Q7|Q5, 6 & 7|Q5;Q6;Q7
+Q5;Q6;Q7|Prevenidos Q5, 6 y 7.|Q5;Q6;Q7
+Q5;Q6;Q7|Prevenidos cue cinco, seis y siete|Q5;Q6;Q7
+Q5;Q6;Q7|Standby pie cinco, seis y siete|Q5;Q6;Q7
+Q1;Q2;Q3|Prevenidos Q1, 2 y 3.|Q1;Q2;Q3
+Q5;Q6;Q7;Q8|cue 5, 6, 7 and 8, go|Q5;Q6;Q7;Q8
+Q42;Q43;Q44|cue forty two, forty three and forty four|Q42;Q43;Q44
+Q42;Q43;Q44|cue cuarenta y dos, cuarenta y tres y cuarenta y cuatro|Q42;Q43;Q44
+Q42A;Q42B;Q43|cue 42A, 42B and 43|Q42A;Q42B;Q43
+Q6|cue 5, 6 and 7|Q6
+Q5;Q6;Q7|cue 5, 6, 7|Q5
+Q5;Q6;Q7|cue five, six, seven|Q5
+Q5;Q6;Q7|cue 5. 6 and 7 are out|Q5
+Q5;Q6;Q7|cue 5, mic 6 and 7|Q5
+Q5;Q6;Q7|cue 5, 6 and 7 minutes|Q5
+Q5;Q6;Q7|cue 5, 6 minutes and 7 seconds|Q5
+Q5;Q6;Q7|cue cinco, seis y siete segundos|Q5
+Q5;Q2;Q3|cue five, two and three minutes later|Q5
+Q5;Q50;Q60|cue 5, 50 and 60 percent|Q5
+Q5;Q3;Q2;Q1|cue five, three, two and one|Q5
+Q5;Q3;Q2;Q1|cue cinco, tres, dos y uno, dale|Q5
+Q3;Q2;Q1|cue three, two and one|Q3
+Q5;Q3;Q2;Q1;Q6|cue 5, 3, 2, 1 and go|Q5
+Q5;Q6;Q7;Q3;Q2;Q1|cue 5, 6 and 7, 3, 2, 1, go|Q5;Q6;Q7
+Q42;Q5;Q6|cue 42, 5 and 6|Q42;Q5;Q6
+Q5;Q6;Q7;Q56|Q five six and seven|Q56;Q7
+Q5;Q6;Q7|Q five six and seven|Q5;Q6;Q7
+Q5;Q6;Q7|Standby Q cinco seis y siete|Q5;Q6;Q7
+Q56;Q7|cue five six and seven|Q56;Q7
+Q42;Q43;Q44|cue 42 43 and 44|Q42;Q43;Q44
+Q42;Q4;Q2;Q43|cue four two and forty three|Q42;Q43
+Q105;Q1;Q5;Q106|cue one oh five and one oh six|Q105;Q106
+Q105;Q5;Q6|cue one oh five and six|Q105;Q6
+Q5;Q6|cue five six|Q5
+Q5;Q3;Q2;Q1;Q6|cue five three two one and six|Q5
+Q5;Q6;Q7;=Q6|cue 5, 6 and 7|Q5;Q6;Q7
+Q5;Q6;Q7;=Q5|standby cue five, six and seven|Q5;Q6;Q7
+seven;Q67;Q5;Q8|cue five, six seven and eight|Q5;seven;Q8
+Q5;Q6;Q7|me duele el pie, cinco, seis y siete|-
+
+# --- V6: a word between the cue and its number ---
+Q42|The next cue is forty-two.|Q42
+Q42|The next cue is 42|Q42
+Q42|Next cue is Q42|Q42
+Q42|next cue is: 42|Q42
+Q42|Next cue is number 42|Q42
+Q42|el cue es el 42|Q42
+Q42|El próximo cue es cuarenta y dos|Q42
+Q42|El pie es el cuarenta y dos|Q42
+Q42;Q43|cue numbers 42 and 43|Q42;Q43
+Q42;Q43|cue números 42 y 43|Q42;Q43
+Q42;Q43;Q44|cues numbers 42, 43 and 44|Q42;Q43;Q44
+Q42;Q43|the next cue is 42 and 43|Q42;Q43
+Q42A|the next cue is 42 A|Q42A
+Q5|the next cue is five, three, two, one, go|Q5
+Q5|the cue is five seconds late|-
+Q5|el cue es cinco segundos tarde|-
+Q20;Q25|the cue is twenty five minutes late|-
+Q8|The cue is 8 bars long|-
+Q42|The queue is 42 people long|-
+Q3|the cue is 3 times too loud|-
+Q1|the cue is one more time|-
+Q42|the cue is late, 42 people wait|-
+Q42|What is the cue? Is 42 good?|-
+Q42|that's my cue. Is 42 ready?|-
+Q42|the cue is. 42 people are waiting|-
+Q42|the cue is not 42|-
+Q42|El cue es que 42 personas|-
+Q42|cue uh 42|-
+Q42|cue was 42|-
+cue is;Q42|the cue is 42|Q42
+cue is|the cue is 42|cue is
+cue|the cue is 42|cue
+cue number|cue number 42|cue number
+cue is 42|Q42 go|cue is 42
+=Q42|the next cue is 42|-
+
+# --- V7: other spellings of the word cue ---
+Q20|Kiu veinte, dale|Q20
+Q20|Kiú veinte, dale|Q20
+Q20|Kyu veinte, dale|Q20
+Q42|Prevenidos kiu cuarenta y dos|Q42
+Q42|kiu 42 go|Q42
+Q42|Kiu42 dale|Q42
+Q42|kiu número 42|Q42
+Q5;Q6;Q7|Prevenidos kius cinco, seis y siete|Q5;Q6;Q7
+Q42;Q43;Q44|Kius 42 al 44|Q42;Q43;Q44
+Q42A|kiu 42A|Q42A
+Q20;Q23|Hugh twenty three two one go|Q20
+Q5|Hugh cinco, tres, dos, uno, dale.|Q5
+Q42|Standby Hugh 42|Q42
+Q42A|Hugh 42A go|Q42A
+Q5|Hugh 5 minutes|-
+Q5|kiu cinco minutos|-
+Q42|Hugh, go|-
+Q42|Hugh is late|-
+Q42|Hugh, 42 people are waiting|-
+Q42|Hugh. 42 is dead|-
+Q42|Hugh is 42|-
+Q42|Hugh number 42|-
+Q42|Hugh's 42|-
+Q42|Hughes 42|-
+Q42|Kiutras 42|-
+Q5|kilo 5|-
+Q5|kilo cinco|-
+Q42|qué cuarenta y dos|-
+Q42|yo cuarenta y dos|-
+Q42|quiero cuarenta y dos|-
+Q42|you 42|-
+Q42|pues cuarenta y dos|-
+Q42|fue 42|-
+Q42|cube 42|-
+Q42|P 42|-
+Q42|hue 42|-
+=Q42|kiu 42|-
+=Q42|Hugh 42|-
+=cue 42|kiu 42|-
+Hugh|Hugh 42 go|Hugh
+Hugh|Hugh, go|Hugh
+kiu|kiu 42|kiu
+K.I.U.|kiu 42|K.I.U.
+kiudos|kiu dos|kiudos
+6|kiu 42b/6|-
+Q42;Q44;Q45|cue numbers 42 to 45|Q42
+Kiu 42|cue 42|Kiu 42
+Q|kiu 42|Q
+Q42|the cue is. 42 next|-
+Q42|the cue is, 42|Q42
+Q42|the cue is number 42|Q42
+Q42|el cue es el número 42|Q42
+Q100|the cue is 100 percent ready|-
+Q100|el cue es 100 por ciento listo|-
+Q5;Q3;Q2;Q1|cue 5, 3 2 and 1|Q5
+Q42;Q42A|Cue 42 A 'go'|Q42A
+Q42;Q42A|Cue 42 A's light is out|Q42
+Q5;6;Q7|cue 5, 6 and 7|Q5;6;Q7
+6;Q6|cue 5, 6 and 7|6
+Q42;Q44|from Hugh 42 to Hugh 45|Q42;Q44
+Q42;LX|LX Hugh 42|LX;Q42
+Q42|cue number is 42|-
+Q42;Q43|the next cues are 42 and 43|-
+Q42;Q43|cue numbers 42, 43|Q42
+Q5|Cue 5-C'mon, go|Q5
+Q5|Cue 5—C'mon, go|Q5
+cue;kiu|Q 45|cue
+
+# --- What the check of the fourth round tried. Each result here was decided, also where the check
+# wished for another one: "cue 42 and 3 mics" is Q3 too, and "cue uh 42" is nothing ---
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cue 42|standby;Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cue forty two|standby;Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby lights cue twelve|standby;Q12
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Lights cue twelve, go|Q12;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twelve go|Q12;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q12 go|Q12;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Sound cue five, go.|Q5;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Sound cue five standing by|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue five is complete|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 complete, standby 6|Q5;standby
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|We're in cue 17|Q17
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Going back to cue 88|Q88
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Back to the top of cue 9 please|Q9
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Stand by for cue one hundred and twelve|standby;Q112
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one hundred twelve, go|Q112;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one twelve go|Q112;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue a hundred go|Q100;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one oh five go|Q105;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one zero five go|Q105;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue number seven, go|Q7;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue number 7|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The next cue is 42|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Next cue is forty two|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Next cue 33|Q33
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Your next cue will be 15|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue fifty one, go|Q51;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue fifty-one go|Q51;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue five one go|Q51;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue nineteen, go|Q19;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue ninety go|Q90;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue nine go|Q9;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q9, go go go|Q9;go;go;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Follow on cue 28|Q28
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Autofollow cue 29 in|Q29
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Go cue 31|go;Q31
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Go, cue 31.|go;Q31
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Hold cue 31|Q31
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Skip cue 66|Q66
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cut cue 66 for tonight|Q66
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Load cue 70|Q70
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Loading cue 70, one sec|Q70
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Preset is cue 1|Q1
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|House to half is cue 2|Q2
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|House out cue 3 go|Q3;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 3 go, cue 4 go|Q3;go;Q4;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue three go, cue four standby|Q3;go;Q4;standby
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cue 10, cue 11 follows|standby;Q10;Q11
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby LX cue 42|standby;Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby sound cue 7 and lights cue 8|standby;Q7;Q8
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Video cue 18 did not fire|Q18
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Did cue 18 fire?|Q18
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Was that cue 18 or cue 19?|Q18;Q19
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 is late every night|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 warning|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Warning cue 42|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 please|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42, thank you|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 on the downbeat|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 on my mark|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 with the blackout|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 when she exits|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 as she turns|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 at the end of the song|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 in ten seconds|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 in 10|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 in 5, 4, 3, 2, 1, go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 in three, two, one, go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 in two minutes|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 coming up in five minutes|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Give me two minutes|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Five minutes to places|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Ten minutes, thank you ten|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue the band in five minutes|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The cue is in two minutes|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|You have your cue in 30 seconds|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|I missed the cue by two seconds|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The cue was 3 seconds late|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Run that cue two more times|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|We ran the cue three times|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one more time please|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Take the cue one more time|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|That cue twice please|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Thirty people in the wings|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|There are 42 people in the pit|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|He plays 16 bars|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Mics 3 and 4 are dead|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Channel 12 is noisy|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 seconds|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue the singer two of them|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|We need two of those|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Truss two is stuck|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue five, three, two, one, go|Q5;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue five three two one go|Q5;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 3 2 1 go|Q5;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5, 3, 2, 1, go|Q5;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q5 3 2 1 go|Q5;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty two three two one go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty-two, three, two, one, go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42, 5, 4, 3, 2, 1|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty two five four three two one|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three two one go|Q20;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty, three, two, one, go|Q20;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue thirty three two one go|Q30;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue fifty three two one go|Q50;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue ninety three two one|Q90
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q twenty three two one go.|Q20;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three three two one go|Q23;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three, three, two, one, go|Q23;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty four three two one go|Q20;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty five four three two one go|Q20;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one hundred three two one go|Q100;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one hundred twenty three two one go|Q120;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one hundred twenty three go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three|Q23
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three go|Q23;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three, go|Q23;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 23 go|Q23;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three, two more to go|Q23;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue thirty two one more time|Q32
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue thirty two, one more time|Q32
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty two one go|Q22;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty, two, one, go|Q20;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 23, 2, 1, go|Q23;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 23 2 1 go|Q23;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q1 3, 2, 1, go|Q1;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q1, 3, 2, 1, go|Q1;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q12 3, 2, 1, go|Q12;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q8, 5, 4, 3, 2, 1|Q8
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cue sixteen in three two one go|standby;Q16;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue sixteen three two one|Q16
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue sixteen three two|Q16
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Three, two, one, cue 16|Q16
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Three two one go cue sixteen|go;Q16
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three two and go|Q23;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty three two go|Q43;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|In three, two, one, go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue the lights three two one go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue lights in three, two, one|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue band, three, two, one|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue three two one go|Q3;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue three, two, one, go|Q3;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one, three, two, one, go|Q1;go
+Q23|Cue twenty three two one go|Q23
+Q23|Cue 23 2 1|Q23
+Q23|Cue 20 3 2 1|-
+Q23|Cue twenty three|Q23
+Q20;Q23|Cue 23 2 1|Q23
+Q20;Q23|Cue 20 3 2 1|Q20
+Q20;Q23|Cue twenty three|Q23
+Q20|Cue twenty three|-
+Q20|Cue twenty three go|-
+Q20|Cue twenty three, two more to go|-
+Q3|Cue twenty three two one|-
+Q2|Cue twenty three two one|-
+Q20;Q23|Cue twenty three, two, one, go|Q20
+Q20;Q23|Cue twenty three, two|Q23
+Q20;Q23;Q32|Cue three two one go|Q32
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty five minutes|Q20
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cue twenty, five minutes|standby;Q20
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cue twenty five minutes|standby;Q20
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue three two minutes|Q3
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue seven, five minutes|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty two, five minutes|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty two five minutes|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42, 5 minutes|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 5 minutes|Q42
+Q25|Cue twenty five minutes|-
+Q20|Cue twenty five minutes|Q20
+Q20|Cue in twenty five minutes|-
+Q20|The cue is in twenty five minutes|-
+Q20|Next cue twenty five minutes|Q20
+Q20|Cue twenty minutes|-
+Q20|Cue twenty seconds|-
+Q20|Cue 25 minutes|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twelve hours|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 12, half an hour|Q12
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue thirty seconds|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue thirty, ten seconds|Q30
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue thirty ten seconds|Q30
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The cue lasts forty five seconds|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The cue fades over forty five seconds|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Prevenidos cue 42|standby;Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Prevenidos para el cue cuarenta y dos|standby;Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cuarenta y dos, dale|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cuarenta y dos ya|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Pie cuarenta y dos, dale|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Dale pie 12|Q12
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Vamos con el cue doce|Q12
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Vamos al cue número siete|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Pie número 7, dentro|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Luces, cue quince|Q15
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue quince fuera|Q15
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue dieciséis, dale|Q16
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue dieciseis dale|Q16
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue diez y seis|Q16
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue veintitrés|Q23
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue veintitrés dale|Q23
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue veintitres, dale|Q23
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue veintitrés dos uno dale|Q23
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue veinte tres dos uno dale|Q20
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue veinte, tres, dos, uno, dale|Q20
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue treinta y dos uno dale|Q32
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue treinta y dos, uno más|Q32
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue treinta, tres, dos, uno|Q30
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue treinta tres dos uno|Q30
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue treinta y tres dos uno|Q33
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue treinta y cinco cuatro tres dos uno|Q35
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cinco, tres, dos, uno, dale|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cinco tres dos uno dale|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cuarenta y dos tres dos uno dale|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cien|Q100
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue ciento cinco dale|Q105
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue ciento veinte, va|Q120
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cien tres dos uno|Q100
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue uno dale|Q1
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue uno tres dos uno dale|Q1
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue en tres, dos, uno|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 en tres, dos, uno, dale|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 en cinco segundos|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 en dos minutos|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue veinte cinco minutos|Q20
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue veinte, cinco minutos|Q20
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue veinticinco minutos|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cinco minutos|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|El cue es en cinco minutos|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|El cue dura cinco segundos|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Repite el cue dos veces|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue una vez más|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Otra vez el cue, dos veces más|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue dos de ellos|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue doce, personas fuera, dale|Q12
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue doce personas fuera dale|Q12
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 12 personas fuera|Q12
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue dos compases antes|Q2
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue dos compases.|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue dos tiempos.|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 8 compases después del coro|Q8
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 de 12 listos|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 de 12|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 del segundo acto|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 de la segunda parte|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Faltan dos minutos para el cue 8|Q8
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Faltan cinco minutos|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Me duelen los pies|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Mide dos pies de alto|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|La tarima tiene 6 pies de alto|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Tiene los pies 2 metros atrás|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Mueve la caja tres pies a la derecha|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Los pies 5 y 6 van juntos|Q5;Q6
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Pies cinco, seis y siete prevenidos|Q5;Q6;Q7;standby
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Pies 5 al 8|Q5;Q6;Q7;Q7B;Q8
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 42 y 43|Q42;Q43
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 y 43|Q42;Q43
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cuarenta y dos y cuarenta y tres|Q42;Q43
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Del cue 42 al 45|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Del 42 al 45|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Del cue 5 al cue 7|Q5;Q6;Q7;Q7B
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Desde el cue 5 hasta el 7|Q5;Q6;Q7;Q7B
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Desde el cue 5 hasta el final|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Del cue 5 al final|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 3 o 4|Q3
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 y 8|Q7;Q8
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 y la sala|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 12 e instrumentos|Q12
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 12 y luces fuera|Q12
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 a la señal|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 a tu señal|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cuarenta y dos a mi señal|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 o lo que sea|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 y va|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cuarenta y dos A, dale|Q42A
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cuarenta y dos B, dale|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue siete B, dale|Q7B
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue siete b, dale|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7b dale|Q7B
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 b dale|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue siete be dale|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 20 personas en escena|Q20
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 2 gente fuera|Q2
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 9 entra la banda|Q9
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 9, entra la banda|Q9
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Pie 30, sube el telón|Q30
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 30 sube el telón|Q30
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|El cue 30 se cancela|Q30
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Olvida el cue 30, vamos con el 31|Q30
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 12 people are clear go|Q12;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twelve people are clear go|Q12;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twelve, people are clear, go|Q12;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q twelve people are clear go.|Q12;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 bars before the end|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue eight bars before the chorus|Q8
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 beats after the snare|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue two bars.|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue two bars|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue two bars in|Q2
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue two measures.|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue two beats|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue four people|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue four people on stage left|Q4
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Give me the cue in two bars|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The cue comes 8 bars into the song|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The cue is 8 bars long|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 of 12 is ready|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 of 12|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 of 12, go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue five of twelve go|Q5;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 of the second act|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 of act two|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 of course|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue two of them|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue two of them go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 dancers enter left|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 dancers left|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 lights|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 lights go|Q7;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 mics open|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 mics hot|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 doors|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 percent|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 9 times out of ten it works|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 screens down|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 screens|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 drums go|Q14;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 strings|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 curtains|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 vocals up|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 speakers off|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 guys go|Q14;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 guys|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 folks|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 thanks|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 yes|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 please guys|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 stands by|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 starts now|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 is yours|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 runs long|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 looks good|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 lights out|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 dos|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 luces|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 atentos|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 todos listos|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 chicos|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 gracias|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 estamos listos|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 14 vamos|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue catorce vamos|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue catorce, vamos|Q14
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue tres vamos|Q3
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 a go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 A go|Q42A;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42A go|Q42A;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42a go|Q42A;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q42A|Q42A
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q42a|Q42A
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q42-A go|Q42A;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q42.A go|Q42A;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q 42 A|Q42A
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty two A go|Q42A;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty-two A, go|Q42A;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty two a, go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty two A.|Q42A
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 alpha go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42, a little slower|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42, A little slower|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42. A little slower please.|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 A little slower|Q42A
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42. A quick note from the director.|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42, go. A bit late.|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q5 I think|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 I think|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 I need a check|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 B go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42B go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 B go|Q7B;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7B go|Q7B;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue seven B go|Q7B;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue seven A go|Q7;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7. B stage is ready|Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 7 B stage is ready|Q7B
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 C stand ready|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 L truss|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 OK|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 LX go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|CUE 42 A GO|Q42A;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|CUE 7 GO|Q7;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 3 K|Q3
+Q42A|Cue 42 go|-
+Q42A|Cue 42 a go|-
+Q42A|Cue 42B go|-
+Q42A|Cue 42, A, go|-
+Q42|Cue 42 A go|Q42
+Q42|Q42A, go|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cues 5, 6 and 7|standby;Q5;Q6;Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cues five six and seven|standby;Q5;Q6;Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cues five, six and seven|standby;Q5;Q6;Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Standby cues five six seven|standby;Q5;Q6;Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 5, 6 and 7 are cut|Q5;Q6;Q7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 5 6 7 go|Q5;Q6;Q7;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and 43|Q42;Q43
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and 43 go|Q42;Q43;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty two and forty three go|Q42;Q43;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 42, 43|Q42;Q43
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 42 & 43|Q42;Q43
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 and 6 people|Q5
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and 3 mics|Q42;Q3
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and 3 mics are open|Q42;Q3
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and 5 seconds|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and two minutes later 43|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and go|Q42;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and then 43|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and hold|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and mic 3|Q42;mic 3
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and channel 3|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 and cue 43|Q42;Q43
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 then 43|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 or 43|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues twenty and thirty|Q20;Q30
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues twenty one and twenty two|Q21;Q22
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 42 to 45|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 42 through 45|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 42 thru 45 are cut|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 42-45|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues forty two to forty five|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|From cue 42 to cue 45|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|From cue 42 to 45|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|From cue 42 to the end|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|From the top of cue 42 to the end|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|From cue 5 go to cue 9|Q5;go;Q9
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Jump from cue 5 to cue 9|Q5;Q6;Q7;Q7B;Q8;Q9
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 to 45|Q42
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 45 to 42|Q45;Q42
+Q43;Q44|Cues 42 to 45|Q43;Q44
+Q43;Q44|Cues 1 to 500|-
+Q43;Q44|Cues 1 to 100|Q43;Q44
+Q43;Q44|Cue 42 to 45|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 2 to 3 minutes|Q2
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 4 through the door|Q4
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 4 to the wings|Q4
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 4 to black|Q4
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 4 to one|Q4
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues for the band|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The cues are late|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|All my cues are gone, 5 minutes|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|We have 40 cues tonight|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|There are 12 cues in act one|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Two more cues to go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Two cues 5 seconds apart|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cues 5 seconds apart|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|All cues. 3 people missing|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42.5 go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 point 5 go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue forty two point five go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 42 punto 5|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue cuarenta y dos punto cinco dale|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 142 go|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 420|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 1042|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue 5 6 7 8|Q56
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Mic 42 is on|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Set the delay to 42 milliseconds|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|It is 42 degrees out here|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The queue is 42 people long|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|There's a queue outside, 30 people|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Thank you|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Forty two is ready|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Go to forty two|go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Thank 42|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Marisol to the stage please|Marisol
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Marisol's mic is dead|Marisol
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|marisol, cue 9 go|Marisol;Q9;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Mic 3 is dead|mic 3
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Mic three is dead|mic 3
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Mic 3 and 4 are dead|mic 3
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Mic 30 is dead|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Mic thirty three is dead|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|The microphone 3 is dead|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Canal 7 tiene ruido|canal 7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Canal siete tiene ruido|canal 7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Canal 70 tiene ruido|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Canal 7 y 8 con ruido|canal 7
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|El canal setenta tiene ruido|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|2 truss is moving|2 truss
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|12 truss is moving|-
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Two truss is moving|-
+Q42A|Q42. A go|-
+Q42A|Cue 42.A go|Q42A
+Q42A|Q42'A go|-
+Q42A|Q42, A go|-
+Q42.A|Q42.A go|Q42.A
+Q42.A|Q42A go|Q42.A
+Q42.A|cue forty two A go|Q42.A
+Q42-A|Q42.A go|Q42-A
+Q42-A|Q42A go|Q42-A
+Q42/A|Q42A go|Q42/A
+Q42 a|Q42A go|Q42 a
+Q42 a|Q 42 a go|Q42 a
+q42a|Cue 42 A go|q42a
+cue 42 a|Q42A go|cue 42 a
+cue 42 a|cue 42 a go|cue 42 a
+cue 42 alpha|cue 42 alpha go|cue 42 alpha
+Q42A|cue 42 alpha go|-
+Q42A|cue 42 ay go|-
+Q42A|cue 42 A. Go|Q42A
+Q42A|cue 42 A, B and C|Q42A
+Q42A;Q42B|cue 42 A and B|Q42A
+Q42A;Q42B|cues 42 A, 42 B|Q42A;Q42B
+Q42A;Q42B;Q43|cue 42 A and 43|Q42A;Q43
+Q42A;Q43|cue 42 A, 3, 2, 1, go|Q42A
+Q42A|cue 42 A three two one go|Q42A
+Q42A;Q42|cue 42 A three two one go|Q42A
+Q42A|Q42A3|-
+Q42AB|Q42AB go|Q42AB
+Q42AB|cue 42 AB go|-
+Q42AA|Q42AA go|Q42AA
+Q42a1|Q42a1 go|Q42a1
+Q42I|Cue 42 I go|-
+Q42E|Cue 42 E go|Q42E
+Q42O|Cue 42 O go|Q42O
+Q42Y|Cue 42 Y go|Q42Y
+Q42O|Q42O go|Q42O
+Q42Ñ|Q42Ñ go|Q42Ñ
+Q42Ñ|Cue 42 Ñ go|-
+Q42.5|Q42.5 go|Q42.5
+Q42.5|Cue forty two point five go|Q42.5
+Q42.5A|Q42.5A go|Q42.5A
+mic 3A|mic 3A is dead|mic 3A
+mic 3A|mic 3 A is dead|-
+mic 3A|mic three A is dead|-
+mic 3|mic 3A is dead|-
+LX42A|LX42A go|LX42A
+LX42A|LX 42 A go|-
+LX 42A|LX cue 42A go|-
+LXQ42A|LX cue 42 A go|LXQ42A
+LXQ42A|LXQ42A go|LXQ42A
+SQ7B|SQ7B go|SQ7B
+5B|truss 5B is moving|5B
+5B|truss 5 B is moving|-
+42A|cue 42 A go|-
+42|cue 42 go|42
+42|cue 42A go|-
+42|cues 42 and 43|42
+43|cue 42 and 43|43
+5|cues 5, 6 and 7|5
+6|cues 5, 6 and 7|6
+6|cues five six and seven|-
+20|cue twenty three two one|-
+20|cue 20 3 2 1|20
+20|cue 20, 3, 2, 1|20
+20|20 3 2 1|20
+2 truss|2 truss is moving|2 truss
+Q42 go|cue 42 go|Q42 go
+Q42 go|cue forty two, go|Q42 go
+Q42 go|cues 41 and 42 go|Q42 go
+standby Q42|standby cue 42|standby Q42
+standby Q42|standby cues 42 and 43|standby Q42
+standby Q43|standby cues 42 and 43|-
+Q20 go|cue twenty three two one go|-
+go Q12|go cue 12|go Q12
+LX42|LX42 go|LX42
+LX 42|LX cue 42 go|-
+LX Q42|LX cue 42 go|LX Q42
+LX Q20|LX cue twenty three two one go|LX Q20
+LX Q20;LX Q23|LX cue twenty three two one go|LX Q20
+LX Q42|LX cues 42 and 43|LX Q42
+Q3|cue 3 mics.|Q3
+Q3|cue 42 and 3 mics|Q3
+Q3|cue 42 and 3 mics.|Q3
+Q3|cue 42 and 3 people|-
+Q3|cue 42 and 3 people.|-
+Q3|cue 42 and three dancers|Q3
+Q3|cue 42 and 3 singers go|Q3
+Q3|cue 42 and 3 more|-
+Q3|cue 42 y 3 micros|Q3
+Q3|cue 42 y tres bailarines|Q3
+Q2|cue 42 y dos luces|Q2
+Q2|cue 42 and two spots|Q2
+Q2|cue 42 and 2 follow spots|Q2
+Q2|cue 42 and 2 guys on deck|Q2
+Q1|cue 42 and one light|Q1
+Q1|cue 42 y una luz|-
+Q1|cue 42 and one more|-
+Q10|cue 42 and 10 more seconds|-
+Q10|cue 42 and ten more seconds|-
+Q10|cue 42 and in ten seconds|-
+Q5|cue 42 and 5 more|-
+Q4|cue 42 to 4 people|-
+Q42;Q100|cue 42 and 100 percent|Q42
+Q42;Q50|cue 42 & 50 percent|Q42
+Q42;Q50|cue 42 and 50%|Q42
+Q42;Q8|cue 42 and 8 o'clock|Q42;Q8
+Q42;Q8|cue 42 y 8 personas|Q42
+Q42;Q8|cue 42 y 8 personas fuera|Q42
+Q42;Q30|cue 42 and 30 seconds later|Q42
+Q42;Q2|cue 42 and 2 songs later|Q42;Q2
+Q42;Q5|cue 42 at 5|Q42
+Q42;Q1|cue 42 and 1, 2, 3|Q42;Q1
+Q42;Q5|cue 42 and 5 4 3 2 1|Q42
+Q42;Q3|cue 42 and three two one|Q42
+Q42;Q3;Q2;Q1|cue 42 and 3, 2, 1, go|Q42
+Q42;Q3|cue 42 y tres, dos, uno, dale|Q42
+Q42;Q3;Q2|cues 42 and 43, 3, 2, 1, go|Q42
+Q42;Q43;Q3;Q2;Q1|cues 42 and 43, 3, 2, 1, go|Q42;Q43
+Q42;Q43;Q3;Q2;Q1;Q433|cues 42 and 43 3 2 1 go|Q42;Q43
+Q5;Q6;Q7;Q3;Q2;Q1|cues five, six, seven, three, two, one, go|Q5;Q6;Q7
+Q5;Q6;Q7;Q3;Q2;Q1|cues 5, 6 and 7 in 3, 2, 1|Q5;Q6;Q7
+Q2;Q1|cues 2, 1|Q2;Q1
+Q3;Q2;Q1|cues 3, 2, 1|Q3
+Q3;Q2;Q1|cues three, two and one|Q3;Q2;Q1
+Q3;Q2;Q1|cues 3, 2 and 1 are cut|Q3;Q2;Q1
+Q4;Q3;Q2;Q1|cues four, three, two and one|Q4;Q3;Q2;Q1
+Q20;Q3;Q2;Q1|cues 20, 3, 2, 1|Q20
+Q20;Q30|cues twenty and thirty|Q20;Q30
+Q20;Q21;Q22|cues twenty twenty one twenty two|Q20;Q21;Q22
+Q20;Q21;Q22|cues 20 21 22|Q20;Q21;Q22
+Q20;Q21;Q22|cues 20 21 and 22|Q20;Q21;Q22
+Q42;Q43|cues 42 - 43|Q42;Q43
+Q42;Q43|cues 42+43|Q42;Q43
+Q42;Q43|cues 42 plus 43|Q42
+Q42;Q43|Q's 42 and 43|Q42;Q43
+Q42;Q43|Qs 42 and 43|Q42;Q43
+Q42;Q43|Q42 and Q43|Q42;Q43
+Q42;Q43|Q42, 43|Q42
+Q42;Q43|Q42 and 43|Q42;Q43
+Q42;Q43|Q42/43|Q42
+Q42;Q43|cue 42/43|Q42
+Q42;Q43|cue 42, and 43|Q42;Q43
+Q42;Q43|cue 42 and also 43|Q42
+Q42;Q43|cue 42 as well as 43|Q42
+Q42;Q43|cues 42 or 43|Q42
+Q42;Q43|cues 42 and then 43|Q42
+Q42;Q43|cues 42, then 43|Q42
+Q42;Q43|cues 42 go 43 standby|Q42
+Q42;Q43|cues 42 e 43|Q42
+Q42;Q43|cues 42 o 43|Q42
+Q42;Q43|both cues, 42 and 43|Q42;Q43
+Q42;Q43|cues: 42, 43|Q42;Q43
+Q42;Q43|cues number 42 and 43|Q42;Q43
+Q42;Q43|cues números 42 y 43|Q42;Q43
+Q42;Q43|cue 42 and cue 43|Q42;Q43
+Q42;Q43|cue 42 y el 43|Q42
+Q42;Q43|cues 42 y el 43|Q42
+Q42;Q43|los cues 42 y 43|Q42;Q43
+Q1;Q2;Q10|cues 1 to 10|Q1;Q2;Q10
+Q1;Q2;Q10|cues one to ten|Q1;Q2;Q10
+Q1;Q2;Q10|cues 10 to 1|Q10;Q1
+Q42;Q44;Q45|cues 45 to 42|Q45;Q42
+Q42;Q44;Q45|from cue 45 to cue 42|Q45;Q42
+Q42;Q44;Q45|from cue 45 back to 42|Q45
+Q42;Q44;Q45|cues 42 to 45, go|Q42;Q44;Q45
+Q42;Q44;Q45|cues 42 up to 45|Q42
+Q42;Q44;Q45|cues 42 until 45|Q42
+Q42;Q44;Q45|cues 42 a 45|Q42;Q44;Q45
+Q42;Q44;Q45|cues 42 a la 45|Q42
+Q42;Q44;Q45|cues del 42 al 45|Q42;Q44;Q45
+Q42;Q44;Q45|cues del 42 hasta el 45|Q42;Q44;Q45
+Q42;Q44;Q45|cues desde el 42 hasta el 45|-
+Q42;Q44;Q45|los cues desde 42 hasta 45|-
+Q42;Q44;Q45|cues between 42 and 45|-
+Q42;Q44;Q45|cues from 42 to 45|Q42;Q44;Q45
+Q42;Q44;Q45|cues 42 to 45 minutes|Q42
+Q42;Q44;Q45|cues 42 to 45 seconds|Q42
+Q2;Q3|cue 2 to 3 minutes|Q2
+Q2;Q3|cue two to three minutes|Q2
+Q2;Q3;Q5|from cue 2 to 5 minutes|Q2
+Q2;Q3;Q5|cue 2, two to three minutes|Q2
+Q4;Q42|cue 4 to 2|Q4
+Q10;Q20|cue 10 to 20 people|Q10
+Q42;Q44|from cue 42 a 45|Q42;Q44
+Q42;Q44|del cue 42 a la 45|Q42
+Q42;Q44|Del cue 42 pasamos al 45|Q42
+Q42;Q44|From cue 42 we go to 45|Q42
+Q42;Q44|from cue 42 to 45 seconds|Q42
+Q42;Q44|Jump from the top, cue 42 to 45 percent|Q42
+Q42;Q44|from the cue 42 to 45|Q42;Q44
+Q20;Q23|cue twenty three to one|Q23
+Q20;Q23|cue twenty three, one more time|Q23
+Q20;Q23|cue twenty three one more time|Q23
+Q20;Q23|cue twenty three two|Q23
+Q20;Q23|cue twenty three two one more time|Q23
+Q20;Q24|cue twenty four three two|Q24
+Q20;Q24|cue twenty, four three two|Q20
+Q20;Q24|cue twenty four, three, two|Q24
+Q20;Q22|cue twenty two one|Q22
+Q20;Q22|cue twenty, two, one|Q20
+Q20;Q25|cue twenty five four three go|Q25
+Q20;Q25|cue twenty five four three|Q25
+Q20;Q25|cue veinte cinco cuatro tres|Q25
+Q20;Q23|cue veintitrés, dos, uno|Q23
+Q20;Q23|cue veintitres dos uno|Q23
+Q23;Q20|cue veinte y tres dos uno|Q23
+Q30;Q32|cue treinta y dos uno|Q32
+Q30;Q33|cue treinta y tres, dos, uno|Q33
+Q20;Q23;Q3|cue twenty three, three two one|Q23
+Q20;Q25|cue twenty five people are ready|Q25
+Q20;Q25|cue twenty five people.|Q20
+Q20;Q25|cue twenty five bars.|Q20
+Q20;Q25|cue twenty five dancers enter|Q25
+Q20;Q25|cue twenty five times|Q20
+Q20;Q25|cue twenty five seconds after|Q20
+Q20;Q25|cue twenty five in five minutes|Q25
+Q20;Q25|cue twenty five minute warning|Q25
+Q20;Q25|cue twenty five minutes late|Q20
+Q20;Q25|cue veinticinco, minutos|Q25
+Q20;Q25|that cue took twenty five minutes|-
+Q20;Q25|the last cue twenty five minutes ago|Q20
+Q20;Q25|cue twenty five minutos|Q20
+Q100;Q105|cue one hundred five minutes|Q100
+Q100;Q105|cue ciento cinco minutos|-
+Q100;Q120|cue one hundred twenty minutes|Q100
+Q12|cue twelve bars|-
+Q12|cue twelve bars.|-
+Q12|cue twelve bars in the intro|Q12
+Q12|cue twelve bars, go|-
+Q12|cue twelve people, go|-
+Q12|cue 12 people|-
+Q12|cue 12 people are clear|Q12
+Q12|cue 12 measures from now|Q12
+Q12|cue 12 beats go|Q12
+Q12|cue 12 times|-
+Q12|cue 12 compases.|-
+Q12|cue 12 tiempos después|Q12
+Q12|cue 12 personas.|-
+Q12|cue 12 personas, dale|-
+Q12|cue doce compases más|Q12
+Q12|cue 12 bars and go|Q12
+Q12|cue 12 second warning|Q12
+Q12|cue 12, seconds away|Q12
+Q12|cue 12. Seconds later|Q12
+Q12|cue 12 minutes please|-
+Q12|cue 12 minute call|Q12
+Q12|cue 12 hours|-
+Q12|cue 12 of 14.|Q12
+Q12|cue 12 of 14, go|Q12
+Q12|cue 12 of 14 go|Q12
+Q12|cue 12 de 14, dale|Q12
+Q12|cue 12 de luces|Q12
+Q12|cue 12 de luces.|Q12
+Q12|cue 12 of the show|Q12
+Q12|cue 12 of lights.|Q12
+Q12|cue 12 dancers.|Q12
+Q12|cue 12 dancers|Q12
+Q12|cue 12 songs|Q12
+Q12|cue 12 songs.|Q12
+Q12|cue 12 mics|Q12
+Q12|cue 12 steps.|Q12
+Q12|cue 12 counts.|Q12
+Q12|cue 12 counts after|Q12
+Q42A|cues 42A/B|Q42A
+Q42A|Q42A-B go|Q42A
+Q42A;Q42B|cues 42A, B and C|Q42A
+Q42A|Q42A 3-2-1|Q42A
+Q42A|Q42A3, 2, 1|-
+Q42A|Q42A...3, 2, 1|Q42A
+Q42A|Q42A,3,2,1,go|Q42A
+Q42A|Q42A,go|Q42A
+Q42A|Q42A.go|Q42A
+Q42A|Q42A-go|Q42A
+Q42A|Q42A. 3, 2, 1|Q42A
+Q42A|Q42A—go|Q42A
+Q42A|Q42A—3, 2, 1|Q42A
+Q42A|cue 42A—go|Q42A
+Q42A|Q42a.|Q42A
+Q42A|Q42A's late|Q42A
+Q42A|Q42As|-
+Q42A|"Q42A"|Q42A
+Q42A|(Q42A)|Q42A
+Q42A|Q42(A)|-
+Q42A|Q42 "A"|-
+Q42A|Q42:A|-
+Q42A|Q 42.A.|Q42A
+Q42A|Q forty two, A, go|-
+Q42A|Q forty two. A. Go.|-
+Q42A;Q42|Q forty two. A. Go.|Q42
+Q42A;Q42|Q42.A. Go.|Q42A
+Q42A;Q42|Q42/A|Q42A
+3D|cue 42, 3D go|3D
+3D|cue 42 3D-1 go|3D
+4K|cue 42, 4K screen|4K
+2A|cue 42, truss 2A down|2A
+2A|cue 42, truss 2A/B down|2A
+2A|truss 2A/B down|2A
+2 A|cue 42, truss 2A down|2 A
+5.1|cue 5.1 go|5.1
+CH12A|cue 42, CH12A is dead|CH12A
+CH 12A|cue 42, CH 12A is dead|CH 12A
+CH 12A|cue 42, CH-12-A is dead|CH 12A
+A|cue 42, A stage|A
+B|cue 42 B stage|B
+cue A|cue A go|cue A
+cue A|cue 42 A|-
+Q42a go|cue 42 A go|Q42a go
+Q42|cue forty two|Q42
+Q4|Cue 42|-
+Q20;Q23|cue twenty three two one|Q20
+Q23|cue twenty three two one|Q23
+Q42A|Q 42 A|Q42A
+Q42A|cue forty two A|Q42A
+Q42|cue forty two A|Q42
+Q42;Q42A|cue forty two A|Q42A
+Q42;Q44;Q45|Cues 42 to 45|Q42;Q44;Q45
+Q42;Q44;Q45|from cue 42 to cue 45|Q42;Q44;Q45
+Q3|cuetres|-
+Q43|cue 42 or 43|-
+mic 3|mics 3 and 4|-
+LX 42|LX cues 42 and 43|-
+Q42|LX cues 42 and 43|Q42
+Q42|cue cuarenta y dos|Q42
+Q42|pie 42|Q42
+Q1|Q1 3, 2, 1, go|Q1
+Q2|cue two times|-
+Q2|two of them|-
+Q42A|cue 42 I|-
+Q42;Q42A|cue 42 I|Q42
+Q20;Q23|cue veinte tres dos uno|Q20
+Q5;Q6;Q8|pies 5 al 8|Q5;Q6;Q8
+Q42;Q44;Q45|del cue 42 al 45|Q42;Q44;Q45
+Q11|cue one one|Q11
+Q5|Pues cinco|-
+Q3|1 of 3|-
+Q5|cue 5 of 12 is ready|Q5
+Q42|Cue 42 alfa go|Q42
+Q23|Cue twenty-three, two, one, go|Q23
+Q20;Q23|Cue twenty-three, two, one, go|Q20
+Q20;Q23|Cue twenty-three, three, two, one, go|Q23
+Q20;Q23|Cue twenty-three in three, two, one|Q23
+Q20;Q23|Cue twenty-three. Three, two, one, go|Q23
+Q20;Q23|Cue twenty-three. Two, one, go|Q23
+Q20;Q23|Q23, two, one, go|Q23
+Q20;Q23|Q23 two one go|Q23
+Q20;Q25|Standby cue twenty-five, minutes to go|Q25
+Q20;Q25|Q25 minutes|-
+Q20;Q21|Cue twenty one minute|Q20
+Q20;Q21|Cue twenty one, one minute|Q21
+Q20;Q21|Cue twenty one minute warning|Q21
+Q20;Q25|Cue twenty-five minute warning|Q25
+Q42|The cue 42 is next|Q42
+Q42|Cue it, 42|-
+Q42|Cue, uh, 42|-
+Q42|Cue uh 42 go|-
+Q42|El cue es el 42|Q42
+Q42|El cue es 42|Q42
+Q42|cue LX 42|-
+Q42|light cue number forty two|Q42
+Q42|cues 41, 42, 43|Q42
+Q42|Cues four one, four two|Q42
+Q2|cue 42 and 2 seconds|-
+Q42|Kew 42|-
+Q42|cued 42|-
+Q300|cue three hundred|Q300
+Q3|cue three hundred|-
+Q15|cue 1.5|-
+Q6|cue diez y seis|-
+Q18|cue diez y ocho|Q18
+Q8|cue diez y ocho dale|-
+Q22|cue veinte y dos|Q22
+Q20|cue 20 minutes|-
+Q20|cue 20 in 5 minutes|Q20
+Q100;Q120;Q123|cue one hundred twenty three|Q123
+Q100;Q120|cue one hundred twenty three|-
+Q100;Q120|cue one hundred twenty three go|-
+Q100;Q120;Q123|cue one hundred twenty three two one|Q120
+Q23|cue 23 2 1|Q23
+Q20;Q23|cue 23 2 1|Q23
+Q20|we have twenty five minutes until the cue|-
+Q20|hold the cue twenty five minutes|Q20
+Q30|cue treinta y dos uno|-
+Q20;Q23|cue twenty five four three|-
+Q20;Q25|cue twenty five four|Q25
+Q20;Q25|cue twenty five four three two|Q25
+Q20;Q24|cue twenty four three|Q24
+Q20;Q23|cue twenty three two go|Q23
+Q5|cue five four three|Q5
+Q54|cue five four three|Q54
+Q5;Q54|cue five four three|Q54
+Q42|cue 42 three two|Q42
+Q42|cue 42 5 4 3|Q42
+Q42|cue forty two five four three and go|Q42
+Q7;Q8|cue 7 y 8|Q7;Q8
+Q3;Q4|cue 3 o 4|Q3
+Q12|cue 12 e instrumentos|Q12
+Q5|Q5 I think|Q5
+Q42;Q44|from cue 42 to the end|Q42
+Q42;Q44|del 42 al 45|-
+Q4|cue 4 through the door|Q4
+Q5;Q6;Q7|cues 5, 6 and 7 are cut|Q5;Q6;Q7
+Q6|los pies 6 metros más allá|-
+Q6|los pies 6 y 7 metros|Q6
+Q2;Q3|mueve los pies dos o tres veces|-
+Q2;Q3|mueve los pies 2, 3 veces|-
+Q5;Q10|pies 5 a 10 centímetros|Q5;Q10
+Q5;Q7|tarimas de 5 pies, 7 de ellas|-
+Q5;Q7|son 5 pies 7 pulgadas|-
+Q5;Q7|mide 5 pies y 7 pulgadas|-
+Q3;Q4|a los pies 3 personas y 4 sillas|-
+Q3;Q4|se cae a los pies, 3 o 4 veces|-
+Q50|we jump from cue 10 to cue 90|Q50
+Q15|we go from cue 4 to 20 percent|-
+Q15|from cue 4 to 20 bars later|-
+Q15|from cue 4 to 20 people on stage|-
+Q15|away from cue 4 to 20 seconds of black|-
+Q15|from cue 4 fade to 20|-
+Q5;Q10|from cue 5 to 10 minutes later|Q5
+Q15|cues 1 to 20 are for lights|Q15
+Q15|cues 10-20|Q15
+Q15|cues 10 - 20|Q15
+Q15|cues ten to twenty|Q15
+Q15|Q10-20|-
+Q15|cue 10-20|-
+Q15|cues one oh to two oh|Q15
+Q10;Q15;Q20|cues 10 15 20|Q10;Q15;Q20
+Q10;Q15;Q20|cues ten fifteen twenty|Q10;Q15;Q20
+Q10;Q15;Q1015|cues ten fifteen|Q1015
+Q12;Q1;Q2|cues one two|Q12
+Q12;Q1;Q2|cues one and two|Q1;Q2
+Q1;Q2;Q3;Q12;Q123|cues one two three|Q1;Q2;Q3
+Q1;Q2;Q3;Q12|cues one, two, three|Q1;Q2;Q3
+Q1;Q2;Q3;Q4|cues one through four|Q1;Q2;Q3;Q4
+Q22;Q2;Q20|cues twenty two|Q22
+Q101;Q102|cues one oh one and one oh two|Q101;Q102
+Q101;Q102|cues 101 102|Q101;Q102
+Q101;Q102|cues one hundred one and one hundred two|Q101;Q102
+Q20;Q21;Q22;Q1;Q2|cues twenty one and two|Q21;Q2
+Q42.5;Q43|cues 42.5 and 43|Q42.5;Q43
+Q42.5;Q42;Q43|cues 42 to 43|Q42;Q42.5;Q43
+Q42;Q42A;Q43|cues 42, 42A and 43|Q42;Q42A;Q43
+Q7;Q7B;Q8|cues 7, 7B, 8|Q7;Q7B;Q8
+Q7;Q7B;Q8|cues seven, seven B and eight|Q7;Q7B;Q8
+Q42;Q42A|cue 42 and 42A|Q42;Q42A
+Q42;Q42A|cue 42 and A|Q42
+Q42;Q42A|Standby cue forty-two A, and cue forty-two.|Q42A;Q42
+Q42;Q42A|CUE 42 A LITTLE LATER|Q42A
+Q42;Q42T|Cue 42 T-minus five|Q42
+Q42;Q42E|Cue 42 E stop|Q42E
+Q42;Q42X|Cue 42 X fade|Q42X
+Q42;Q42A|Cue 42 A1 go|Q42
+Q42;Q42A|Cue 42 A 1 go|Q42A
+Q42;Q42A|Cue 42. A-1 to stage|Q42
+Q42;Q42A|Cue 42 A B C|Q42A
+Q42|Cue 42 FOH go|Q42
+Q42|Cue 42 F.O.H. go|Q42
+Q42|Cue 42 F O H go|Q42
+Q42|Cue 42 L. X.|Q42
+Q42|Cue 42 LX|Q42
+Q42|Cue 42 U.S. center|Q42
+Q42|Cue 42 a.m.|Q42
+Q42|Cue 42 x|Q42
+Q42|Q42x go|Q42
+Q42|Q42nd street|-
+Q42|cue 42ish|-
+Q42|cue 42s go|Q42
+Q42|Cue 42 K go|Q42
+Q42|Cue 42 K-9|Q42
+Q10|cue 10K|Q10
+Q4|cue 4K video|Q4
+Q3|cue 3D glasses|Q3

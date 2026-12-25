@@ -740,6 +740,15 @@ mod tests {
             ("only cues", "cue 1 20 ".repeat(3000)),
             ("only lists of cues", "cues 1 2 and 3, 4 ".repeat(1500)),
             ("only countdowns", "cue 5 3 2 1 ".repeat(3000)),
+            ("only rows", "cue 1, 2 3, 4 and 5, ".repeat(1500)),
+            (
+                "one row",
+                format!("the cue is {} and 1", "7, 1 ".repeat(5000)),
+            ),
+            (
+                "a row without its end",
+                "cue 7, 1, 7 and 1, ".repeat(1500) + &"7, 1 ".repeat(5000),
+            ),
         ] {
             let start = std::time::Instant::now();
             let hits = matcher.find(&text).len();
@@ -760,8 +769,12 @@ mod tests {
             let [keywords, text, expected] = line.split('|').collect::<Vec<_>>()[..] else {
                 panic!("not three parts: {line}");
             };
+            let (hundred, keywords) = match keywords.strip_prefix("Q1..120;") {
+                Some(others) => (120, others),
+                None => (0, keywords),
+            };
             // "=" stands before a keyword that is searched exactly.
-            let keywords = keywords
+            let named = keywords
                 .split(';')
                 .map(|word| match word.strip_prefix('=') {
                     Some(word) => Keyword {
@@ -770,7 +783,8 @@ mod tests {
                     },
                     None => Keyword::new(word),
                 });
-            let hits = KeywordMatcher::new(&keywords.collect::<Vec<_>>()).find(text);
+            let hundred = (1..=hundred).map(|number| Keyword::new(format!("Q{number}")));
+            let hits = KeywordMatcher::new(&hundred.chain(named).collect::<Vec<_>>()).find(text);
             let hits: Vec<_> = hits.iter().map(|hit| hit.keyword.as_str()).collect();
             let expected: Vec<_> = expected.split(';').filter(|name| *name != "-").collect();
             if hits != expected {
@@ -778,7 +792,7 @@ mod tests {
             }
             count += 1;
         }
-        assert!(count > 1200, "{count}");
+        assert!(count > 2200, "{count}");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -876,9 +890,47 @@ mod tests {
             "ñ",
         ]);
         let parts = [
-            "cues ", " to ", "A", "a", "Q", "q", "42", "4", "LXQ", "ñ", "n\u{303}", " ", "-", ". ",
-            "stand", "by", "cuarenta", " y ", "dos", "ß", "İ", "４２", "²", "c\u{301}", "\u{301}",
-            "'", "🎤", "que", "ch", "12", "hundred", "cien",
+            "cues ",
+            " to ",
+            "A",
+            "a",
+            "Q",
+            "q",
+            "42",
+            "4",
+            "LXQ",
+            "ñ",
+            "n\u{303}",
+            " ",
+            "-",
+            ". ",
+            "stand",
+            "by",
+            "cuarenta",
+            " y ",
+            "dos",
+            "ß",
+            "İ",
+            "４２",
+            "²",
+            "c\u{301}",
+            "\u{301}",
+            "'",
+            "🎤",
+            "que",
+            "ch",
+            "12",
+            "hundred",
+            "cien",
+            ", ",
+            " and ",
+            "kiu",
+            "Hugh ",
+            " is ",
+            " es el ",
+            " numbers ",
+            ".A",
+            "’",
         ];
         // A simple generator is enough, and gives the same texts each time.
         let mut state = 1_u32;
