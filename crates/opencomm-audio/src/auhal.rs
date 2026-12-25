@@ -397,9 +397,10 @@ mod tests {
     use super::*;
     use crate::{CpalDevices, devices::DeviceOpener, stream::Opener};
     use objc2_core_audio::{
-        AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectPropertyAddress,
-        kAudioDevicePropertyStreams, kAudioObjectPropertyElementMain,
-        kAudioObjectPropertyScopeWildcard, kAudioStreamPropertyPhysicalFormat,
+        AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectHasProperty,
+        AudioObjectPropertyAddress, AudioObjectPropertyScope, kAudioDevicePropertyStreams,
+        kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyScopeOutput, kAudioStreamPropertyPhysicalFormat,
         kAudioStreamPropertyVirtualFormat,
     };
     use opencomm_core::traits::AudioDevices;
@@ -448,12 +449,27 @@ mod tests {
         }
     }
 
+    /// The streams of both directions. A driver need not answer for the wildcard scope.
     fn streams(device: AudioObjectID) -> Vec<u32> {
+        let inputs = streams_in(device, kAudioObjectPropertyScopeInput);
+        assert!(
+            !inputs.is_empty(),
+            "an input without a stream proves nothing"
+        );
+        let outputs = streams_in(device, kAudioObjectPropertyScopeOutput);
+        [inputs, outputs].concat()
+    }
+
+    fn streams_in(device: AudioObjectID, scope: AudioObjectPropertyScope) -> Vec<u32> {
         let address = AudioObjectPropertyAddress {
             mSelector: kAudioDevicePropertyStreams,
-            mScope: kAudioObjectPropertyScopeWildcard,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain,
         };
+        // SAFETY: a valid pointer.
+        if !unsafe { AudioObjectHasProperty(device, NonNull::from(&address)) } {
+            return Vec::new();
+        }
         let mut size = 0u32;
         // SAFETY: valid pointers; the property is a list of 32 bit ids.
         unsafe {
