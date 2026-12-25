@@ -73,6 +73,12 @@ pub fn decode_answer(line: &[u8]) -> ApiResult {
     }
 }
 
+/// For the first request on a connection. Shorter than the time that the command line waits for an
+/// answer, so that clients that connect and say nothing cannot lock it out.
+pub const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// For each later request.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How long a client waits, always longer than the app needs to report its own timeout.
 pub fn client_timeout(request: &Request) -> Duration {
     let wait = match request {
@@ -98,4 +104,27 @@ pub fn read_only(
         ));
     }
     Ok(())
+}
+
+/// The limits of the agent server belong to the user: an agent that could change them could also
+/// lift them. `change` comes from a dry run.
+pub fn agent_settings(
+    origin: Origin,
+    change: &opencomm_core::config::ConfigChange,
+) -> Result<(), ApiError> {
+    let changed = change.changed.iter().map(String::as_str);
+    let refused: Vec<&str> = changed
+        .filter(|path| !opencomm_core::config::agent_may_change(path))
+        .collect();
+    if origin == Origin::Cli || refused.is_empty() {
+        return Ok(());
+    }
+    let first = refused.first().copied().unwrap_or("mcp.access");
+    Err(ApiError::new(
+        ErrorCode::ReadOnly,
+        format!("agents cannot change {}; nothing was changed", refused.join(", ")),
+    )
+    .hint(format!(
+        "ask the user to change it in the settings of the app or with: opencomm config set {first} VALUE"
+    )))
 }

@@ -13,6 +13,10 @@ axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
 getrandom.workspace = true
+# axum::serve cannot limit the time for the headers of a request.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+libc.workspace = true
 notify.workspace = true
 opencomm-core.workspace = true
 rmcp.workspace = true
@@ -20,7 +24,6 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -29,3 +32,4 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+tempfile.workspace = true

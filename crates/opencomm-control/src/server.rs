@@ -3,8 +3,9 @@
 use crate::{
     ControllerHandle,
     controller::{Input, Source},
+    limits,
     mcp::{Backend, McpServer},
-    protocol::{self, Answer, MAX_REQUEST_BYTES},
+    protocol::{self, Answer, FIRST_REQUEST_TIMEOUT, IDLE_TIMEOUT, MAX_REQUEST_BYTES},
     token,
 };
 use axum::{
@@ -12,6 +13,11 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response as HttpResponse},
+};
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
 };
 use opencomm_core::{
     api::{ApiError, ErrorCode, Request},
@@ -32,6 +38,7 @@ use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixStream},
     sync::Semaphore,
+    task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -39,6 +46,16 @@ const RETRY: Duration = Duration::from_secs(5);
 /// For answers that are being sent when the server moves or stops.
 const DRAIN: Duration = Duration::from_secs(1);
 const MAX_CONNECTIONS: usize = 128;
+/// A client that does not read its answer is cut off.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Each long poll over HTTP holds one. Together with the socket this stays below 256 open files, the
+/// limit of a Mac app that could not raise it.
+const MAX_HTTP_CONNECTIONS: usize = 64;
+/// For the complete headers of a request, also of the next one on the same connection. Usual HTTP
+/// clients drop an idle connection earlier themselves, so they do not run into it.
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// For one request with its body, longer than the longest long poll and the wait for the app.
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
 const MAX_HTTP_BODY_BYTES: usize = 1 << 20;
 
 /// Dropping it stops the thread.
@@ -50,12 +67,14 @@ pub struct AgentServer {
 impl AgentServer {
     /// `listener` comes from `opencomm_platform::single_instance`. `None` when the socket path is too
     /// long: HTTP still works then. A busy port is not an error; it is reported in the status and
-    /// tried again every 5 s.
+    /// tried again every 5 s. `socket_error` is the reason when there is no listener.
     pub fn spawn(
         handle: ControllerHandle,
         paths: &AppPaths,
         listener: Option<UnixListener>,
+        socket_error: Option<String>,
     ) -> io::Result<Self> {
+        limits::raise_open_files();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -67,7 +86,7 @@ impl AgentServer {
             .spawn(move || {
                 runtime.block_on(async {
                     tokio::join!(
-                        serve_socket(&handle, &paths, listener, &stopped),
+                        serve_socket(&handle, &paths, listener, socket_error, &stopped),
                         supervise_http(&handle, &paths, &stopped),
                     )
                 });
@@ -97,14 +116,16 @@ async fn serve_socket(
     handle: &ControllerHandle,
     paths: &AppPaths,
     listener: Option<UnixListener>,
+    socket_error: Option<String>,
     stop: &CancellationToken,
 ) {
     let listener = match listener.map(|l| private(l, paths)) {
         Some(Ok(listener)) => listener,
         failed => {
-            let reason = match (failed, paths.socket_file()) {
-                (Some(Err(e)), _) => e.to_string(),
-                (_, Err(e)) => e.to_string(),
+            let reason = match (failed, socket_error, paths.socket_file()) {
+                (Some(Err(e)), ..) => e.to_string(),
+                (_, Some(reason), _) => reason,
+                (.., Err(e)) => e.to_string(),
                 _ => "the socket could not be created".into(),
             };
             let error = ApiError::new(
@@ -161,23 +182,29 @@ async fn connection(
 ) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
+    let mut patience = FIRST_REQUEST_TIMEOUT;
     loop {
         let mut line = Vec::new();
-        (&mut reader)
-            .take(MAX_REQUEST_BYTES)
-            .read_until(b'\n', &mut line)
-            .await?;
+        let mut limited = (&mut reader).take(MAX_REQUEST_BYTES);
+        tokio::time::timeout(patience, limited.read_until(b'\n', &mut line)).await??;
         if line.is_empty() {
             return Ok(());
         }
+        patience = IDLE_TIMEOUT;
         let complete = line.ends_with(b"\n");
         let answer = match protocol::decode_call(&line) {
             Ok(call) => {
+                // A client that gave up must not change anything any more.
+                if call.request.is_mutating() && is_closed(&mut reader).await {
+                    return Ok(());
+                }
                 let waits = matches!(call.request, Request::WaitForMessages(_));
                 let answer = async {
                     let config = handle.watch_config().borrow().clone();
                     protocol::read_only(call.client, &call.request, &config)?;
-                    handle.call(call.request, stop.cancelled()).await
+                    handle
+                        .call(call.request, call.client, stop.cancelled())
+                        .await
                 };
                 tokio::select! {
                     answer = answer => answer,
@@ -187,9 +214,8 @@ async fn connection(
             }
             Err(error) => Err(error),
         };
-        write
-            .write_all(&protocol::encode(&Answer::from(answer)).map_err(io::Error::other)?)
-            .await?;
+        let answer = protocol::encode(&Answer::from(answer)).map_err(io::Error::other)?;
+        tokio::time::timeout(WRITE_TIMEOUT, write.write_all(&answer)).await??;
         // The rest of a line that is too long cannot be read as a request.
         if !complete {
             return Ok(());
@@ -201,6 +227,16 @@ async fn connection(
 async fn closed(reader: &mut (impl AsyncBufRead + Unpin)) {
     if reader.fill_buf().await.is_ok_and(|data| !data.is_empty()) {
         std::future::pending().await
+    }
+}
+
+async fn is_closed(reader: &mut (impl AsyncBufRead + Unpin)) -> bool {
+    // Lets the runtime see what happened on the socket.
+    tokio::task::yield_now().await;
+    tokio::select! {
+        biased;
+        () = closed(reader) => true,
+        () = std::future::ready(()) => false,
     }
 }
 
@@ -341,14 +377,69 @@ async fn serve_http(
                 async move {
                     match guard {
                         Some(guard) if !guard.allows(&request) => unauthorized(),
-                        _ => next.run(request).await,
+                        _ => tokio::time::timeout(HTTP_REQUEST_TIMEOUT, next.run(request))
+                            .await
+                            .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response()),
                     }
                 }
             },
         ));
-    axum::serve(listener, router)
-        .with_graceful_shutdown(closing.cancelled_owned())
-        .await
+    serve_connections(listener, router, &closing).await;
+    Ok(())
+}
+
+/// Like `axum::serve`, which has no limits: any local program could open so many connections, or
+/// leave them open without a request, that the app has no files left for its log.
+async fn serve_connections(
+    listener: TcpListener,
+    router: axum::Router,
+    closing: &CancellationToken,
+) {
+    let limit = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    loop {
+        let accepted = async {
+            // The semaphore is never closed.
+            let permit = limit.clone().acquire_owned().await.ok();
+            (permit, listener.accept().await)
+        };
+        let (permit, accepted) = tokio::select! {
+            accepted = accepted => accepted,
+            () = closing.cancelled() => break,
+        };
+        // Forgets the connections that ended.
+        while connections.try_join_next().is_some() {}
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                tracing::warn!("MCP over HTTP: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let (service, closing) = (TowerToHyperService::new(router.clone()), closing.clone());
+        connections.spawn(async move {
+            let _permit = permit;
+            let connection = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HTTP_HEADER_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(connection);
+            let result = tokio::select! {
+                result = &mut connection => result,
+                () = closing.cancelled() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            };
+            if let Err(e) = result {
+                tracing::debug!("MCP over HTTP: {e}");
+            }
+        });
+    }
+    // New clients must not wait for the last answers.
+    drop(listener);
+    while connections.join_next().await.is_some() {}
 }
 
 struct TokenGuard {

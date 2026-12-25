@@ -10,10 +10,12 @@
 //!
 //! `Request::WaitForMessages` is answered in the caller's task, never on the controller thread.
 
+mod choice;
 pub mod cli;
 pub mod client;
 pub mod controller;
 mod launch;
+mod limits;
 mod mcp;
 mod protocol;
 mod replies;

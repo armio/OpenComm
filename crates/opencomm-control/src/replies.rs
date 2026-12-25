@@ -26,6 +26,7 @@ pub fn update(change: &ConfigChange) -> UpdateReply {
         warnings: change.warnings.clone(),
         revision: change.revision,
         config: change.new.to_value(),
+        backup: change.backup.clone(),
     }
 }
 

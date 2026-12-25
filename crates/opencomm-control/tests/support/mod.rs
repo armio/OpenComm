@@ -19,7 +19,7 @@ use opencomm_core::{
     levels::{Level, Meters},
     model::{ChannelIndex, UtteranceId},
     paths::AppPaths,
-    status::{CaptureState, CaptureStatus, ModelState, PermissionState, Status},
+    status::{CaptureState, CaptureStatus, ModelState, PermissionState, QueueStatus, Status},
     traits::{
         AlertTone, AppWindow, AudioDevices, AudioError, CaptureControl, CaptureRequest,
         EngineControl, EngineSettings, EngineSnapshot, KeepAwake, ModelCatalog, ModelError,
@@ -116,6 +116,16 @@ impl FakeCapture {
         self.set(CaptureStatus::default());
     }
 
+    /// The audio driver does not answer any more.
+    pub fn get_stuck(&self) {
+        let status = self.status();
+        self.set(CaptureStatus {
+            state: CaptureState::Reconnecting,
+            driver_stuck: true,
+            ..status
+        });
+    }
+
     pub fn send(&self, event: CaptureEvent) {
         (self.events)(event);
     }
@@ -129,9 +139,8 @@ impl CaptureControl for FakeCapture {
     fn start(&self, request: CaptureRequest) {
         lock(&self.calls).push(format!("start {}", request.device));
         let list = FakeDevices.list().unwrap_or_default();
-        let device = Some(request.device.clone());
         let since = Some(Utc::now());
-        match list.find_input(&request.device) {
+        match list.find_input_device(&request.device, request.device_name.as_deref()) {
             Ok(found) => {
                 self.meters.begin(found.channels);
                 for c in &request.channels {
@@ -144,17 +153,18 @@ impl CaptureControl for FakeCapture {
                 }
                 self.set(CaptureStatus {
                     state: CaptureState::Running,
-                    device,
+                    device: Some(found.id.clone()),
                     device_name: Some(found.name.clone()),
                     sample_rate_hz: Some(found.sample_rate_hz),
                     device_channels: Some(found.channels),
                     since,
                     reason: None,
+                    driver_stuck: false,
                 });
             }
             Err(e) => self.set(CaptureStatus {
                 state: CaptureState::Reconnecting,
-                device,
+                device: Some(request.device),
                 since,
                 reason: Some(e.message),
                 ..Default::default()
@@ -188,6 +198,9 @@ pub struct FakeEngine {
     next: AtomicU64,
     loaded: Mutex<Option<String>>,
     pub calls: Mutex<Vec<String>>,
+    pub queue: Mutex<QueueStatus>,
+    /// Speech that waits: `shutdown` reports it as not transcribed.
+    pub waiting: Mutex<Vec<(ChannelIndex, u32)>>,
 }
 
 impl FakeEngine {
@@ -241,6 +254,10 @@ impl FakeEngine {
     }
 
     pub fn drop_speech(&self, channel: ChannelIndex, reason: DropReason) {
+        self.drop_for(channel, reason, 900);
+    }
+
+    fn drop_for(&self, channel: ChannelIndex, reason: DropReason, duration_ms: u32) {
         let utterance = UtteranceId(self.next.fetch_add(1, SeqCst));
         let started_at = Utc::now();
         (self.events)(EngineEvent::SpeechStarted {
@@ -252,7 +269,7 @@ impl FakeEngine {
             utterance,
             channel,
             started_at,
-            duration_ms: 900,
+            duration_ms,
             reason,
             detail: None,
         });
@@ -292,11 +309,15 @@ impl EngineControl for FakeEngine {
     fn snapshot(&self) -> EngineSnapshot {
         EngineSnapshot {
             loaded_model: lock(&self.loaded).clone(),
+            queue: *lock(&self.queue),
             ..Default::default()
         }
     }
     fn shutdown(&self, _timeout: Duration) {
         lock(&self.calls).push("shutdown".into());
+        for (channel, duration_ms) in std::mem::take(&mut *lock(&self.waiting)) {
+            self.drop_for(channel, DropReason::Shutdown, duration_ms);
+        }
     }
 }
 
@@ -379,11 +400,14 @@ pub enum Call {
     Tone(AlertTone),
     OpenFolder(PathBuf),
     AskMicrophone,
+    AskNotifications,
+    CancelAttention,
 }
 
 pub struct FakePlatform {
     pub calls: Mutex<Vec<Call>>,
     pub microphone: Mutex<PermissionState>,
+    pub notifications: Mutex<PermissionState>,
     /// What the user answers to the system question.
     pub microphone_answer: Mutex<PermissionState>,
     pub tone_error: Mutex<Option<PlatformError>>,
@@ -394,6 +418,7 @@ impl Default for FakePlatform {
         Self {
             calls: Mutex::default(),
             microphone: Mutex::new(PermissionState::Granted),
+            notifications: Mutex::new(PermissionState::Granted),
             microphone_answer: Mutex::new(PermissionState::Granted),
             tone_error: Mutex::default(),
         }
@@ -415,6 +440,9 @@ impl Platform for FakePlatform {
     }
     fn request_attention(&self, level: AlertLevel) {
         self.record(Call::Attention(level));
+    }
+    fn cancel_attention(&self) {
+        self.record(Call::CancelAttention);
     }
     fn set_badge(&self, unread: u32) {
         self.record(Call::Badge(unread));
@@ -438,9 +466,12 @@ impl Platform for FakePlatform {
         done(answer);
     }
     fn notification_permission(&self) -> PermissionState {
-        PermissionState::Granted
+        *lock(&self.notifications)
     }
-    fn request_notification_permission(&self) {}
+    fn request_notification_permission(&self) {
+        self.record(Call::AskNotifications);
+        *lock(&self.notifications) = PermissionState::Granted;
+    }
     fn open_settings(&self, pane: SettingsPane) {
         self.record(Call::Settings(pane));
     }
@@ -529,6 +560,8 @@ impl App {
             next: AtomicU64::new(1),
             loaded: Mutex::default(),
             calls: Mutex::default(),
+            queue: Mutex::default(),
+            waiting: Mutex::default(),
         });
         let downloaded = downloaded.iter().map(ToString::to_string).collect();
         let models = Arc::new(FakeCatalog {
@@ -568,6 +601,7 @@ impl App {
             app.handle.clone(),
             &app.paths,
             listener,
+            None,
         )?);
         app.watcher = Some(ConfigWatcher::spawn(app.handle.clone(), &app.paths)?);
         Ok(app)

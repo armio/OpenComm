@@ -1,11 +1,12 @@
 //! Client of the Unix socket, for the command line, the MCP bridge and a second app start.
 
 use crate::{
+    choice,
     protocol::{self, Call, MAX_ANSWER_BYTES, Origin},
     replies,
 };
 use opencomm_core::{
-    api::{ApiError, ApiResult, ConfigSchemaReply, ErrorCode, Request, Response},
+    api::{ApiError, ApiResult, ConfigSchemaReply, ErrorCode, Request, Response, UpdateConfig},
     config::{self, ConfigStore},
     paths::AppPaths,
     traits::AudioDevices,
@@ -14,13 +15,18 @@ use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Shorter than [`protocol::FIRST_REQUEST_TIMEOUT`], after which the app closes the connection.
+const FRESH: Duration = Duration::from_secs(5);
 
 pub struct Client {
     socket: PathBuf,
     /// `None` after a failed call: a late answer must not be taken for the next one.
     stream: Option<UnixStream>,
+    last_call: Instant,
     origin: Origin,
 }
 
@@ -73,6 +79,7 @@ impl Client {
         Ok(Self {
             socket,
             stream: Some(stream),
+            last_call: Instant::now(),
             origin,
         })
     }
@@ -83,6 +90,10 @@ impl Client {
             client: self.origin,
             request: request.clone(),
         })?;
+        // The app closes connections that nobody uses.
+        if self.last_call.elapsed() >= FRESH {
+            self.stream = None;
+        }
         let mut stream = match self.stream.take() {
             Some(stream) => stream,
             None => UnixStream::connect(&self.socket).map_err(|e| connect_error(&e))?,
@@ -90,6 +101,7 @@ impl Client {
         let answer = exchange(&mut stream, &line, timeout).map_err(|e| lost(&e))?;
         if !answer.is_empty() {
             self.stream = Some(stream);
+            self.last_call = Instant::now();
         }
         protocol::decode_answer(&answer)
     }
@@ -128,7 +140,7 @@ fn exchange(stream: &mut UnixStream, line: &[u8], timeout: Duration) -> io::Resu
 /// What works while the app is closed: the configuration and the list of devices.
 pub(crate) fn offline(
     paths: &AppPaths,
-    devices: &dyn AudioDevices,
+    devices: Arc<dyn AudioDevices>,
     origin: Origin,
     request: &Request,
 ) -> ApiResult {
@@ -146,13 +158,27 @@ pub(crate) fn offline(
             schema: config::json_schema(),
         })),
         Request::GetConfig => Ok(replies::config(&open()?)),
-        Request::UpdateConfig(update) => {
-            let change = open()?.update(update)?;
-            Ok(Response::Update(replies::update(&change)))
-        }
-        Request::SetInput(input) => {
-            let change = open()?.set_input(input)?;
-            Ok(Response::Update(replies::update(&change)))
+        Request::UpdateConfig(_) | Request::SetInput(_) => {
+            let (mut store, mut request) = (open()?, request.clone());
+            let list = choice::needs_devices(&request, store.active())
+                .then(|| choice::list(devices))
+                .flatten();
+            let warnings = choice::check(&mut request, store.active(), list.as_ref(), false)?;
+            let change = match &request {
+                Request::SetInput(input) => store.set_input(input)?,
+                Request::UpdateConfig(update) => {
+                    let trial = UpdateConfig {
+                        dry_run: true,
+                        ..update.clone()
+                    };
+                    protocol::agent_settings(origin, &store.update(&trial)?)?;
+                    store.update(update)?
+                }
+                _ => return Err(ApiError::new(ErrorCode::Internal, "not a change")),
+            };
+            let mut reply = replies::update(&change);
+            reply.warnings.extend(warnings);
+            Ok(Response::Update(reply))
         }
         Request::SetAlertsMuted(mute) => {
             let change = open()?.update(&replies::mute_patch(mute.muted))?;

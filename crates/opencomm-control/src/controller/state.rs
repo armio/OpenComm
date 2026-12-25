@@ -1,26 +1,35 @@
 //! What the controller thread owns, and what it does with each input.
 
 use super::{
-    ControllerError, ControllerParts, Inbox, InboxSender, Input, MAX_FILE_THREADS, REQUEST_TIMEOUT,
-    Source, alerts::Throttle, closing,
+    Asked, ControllerParts, Inbox, InboxSender, Input, MAX_FILE_THREADS, REQUEST_TIMEOUT, Source,
+    alerts::Throttle,
+    closing,
+    losses::{self, Losses},
 };
-use crate::replies;
+use crate::{
+    choice,
+    protocol::{self, Origin},
+    replies,
+};
 use chrono::{DateTime, Utc};
 use opencomm_core::{
     APP_NAME, APP_VERSION,
     api::{
         Ack, ApiError, ApiResult, ConfigSchemaReply, DeviceList, ErrorCode, Folder, ModelInfo,
-        ModelList, PermissionKind, Request, Response, SessionList,
+        ModelList, PermissionKind, Request, Response, SessionList, UpdateConfig,
     },
     backend::{EventBus, ReplySender},
-    config::{self, Config, ConfigChange, ConfigStore, ConfigStoreError, ReloadOutcome},
+    config::{self, Config, ConfigChange, ConfigStore, ReloadOutcome},
     events::{Alert, AlertLevel, AppEvent, CaptureEvent, DropReason, EngineEvent, ModelEvent},
-    model::{ChannelIndex, Message, MessageId, MessageKind, NewMessage, SystemMarker, UtteranceId},
+    model::{
+        ChannelIndex, LossCause, Message, MessageId, MessageKind, NewMessage, SystemMarker,
+        UtteranceId,
+    },
     paths::AppPaths,
     session::{SessionLog, SessionLogOptions, SessionReader},
     status::{
-        CaptureState, CaptureStatus, ChannelStatus, McpHttpStatus, ModelState, ModelStatus,
-        PermissionState, Permissions, Status,
+        BehindDetector, CaptureState, CaptureStatus, ChannelStatus, McpHttpStatus, ModelBackend,
+        ModelState, ModelStatus, PermissionState, Permissions, Problem, QueueStatus, Status,
     },
     text::{KeywordMatcher, guess_language},
     traits::{
@@ -29,7 +38,7 @@ use opencomm_core::{
     },
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
@@ -37,19 +46,47 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
 use tokio::sync::watch;
 
 const NOTIFICATION_GROUP: &str = "messages";
 /// Callers that may wait for one device list.
 const MAX_DEVICE_WAITERS: usize = 16;
-/// A computer that is constantly too slow gives one marker in this time, not one per second.
-const OVERRUN_MARKER_GAP: Duration = Duration::from_secs(10);
+const QUEUE_CHECK: Duration = Duration::from_millis(500);
+const LOG_RETRY: Duration = Duration::from_secs(5);
+/// Before the capture is started again after it ended by itself. Doubles up to the maximum.
+const FIRST_RESTART_DELAY: Duration = Duration::from_secs(1);
+const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
+/// A capture that ran this long was healthy, so the next restart comes quickly again.
+const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+/// Without the graphics processor of a Mac, transcription is several times slower. Elsewhere the
+/// processor is the normal place.
+const EXPECTS_GPU: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
-#[derive(Default)]
-struct Overrun {
-    lost_ms: u32,
-    last_marker: Option<Instant>,
+/// A change that waits for the list of devices, or for an earlier one that does.
+struct Waiting {
+    since: Instant,
+    asked: Asked,
+    reply: ReplySender,
+}
+
+/// The time without audio after the capture ended although nobody stopped it.
+struct Outage {
+    since: DateTime<Utc>,
+    /// The audio thread reported a lost device since then, so it also reports the end.
+    device_lost: bool,
+}
+
+struct Restart {
+    at: Option<Instant>,
+    delay: Duration,
+    running_since: Option<Instant>,
+}
+
+/// Speech that the engine could not transcribe any more when the app was closed.
+struct Unfinished {
+    since: DateTime<Utc>,
+    count: u32,
+    total_ms: u32,
 }
 
 pub(super) struct Controller {
@@ -58,32 +95,48 @@ pub(super) struct Controller {
     bus: Arc<EventBus>,
     store: ConfigStore,
     log: SessionLog,
-    /// Holds the log when the sessions folder cannot be used.
-    _temporary_log: Option<TempDir>,
+    /// Messages are only in memory since this time. The marker that ends it is not written yet.
+    log_trouble: Option<DateTime<Utc>>,
+    log_retry: Option<Instant>,
     config_tx: watch::Sender<Arc<Config>>,
     last_id_tx: watch::Sender<MessageId>,
 
     keywords: KeywordMatcher,
     throttle: Throttle,
     unread: u32,
-    problems: Vec<(Source, ApiError)>,
+    /// At most one of each kind.
+    problems: Vec<Problem>,
     mcp_http: McpHttpStatus,
     /// Who waits for the list of devices, and since when.
     device_waiters: Vec<(Instant, ReplySender)>,
     /// A thread asks the audio system for its devices.
     listing_devices: bool,
+    /// In the order in which they came.
+    changes: VecDeque<Waiting>,
     file_threads: Arc<AtomicUsize>,
 
-    /// The user wants capture, whatever the device does.
+    /// The user wants capture, whatever the device does. Only a stop request ends it.
     capture_wanted: bool,
     /// Capture starts when the user has answered the system question.
     waiting_for_permission: bool,
+    /// Ask for notifications after the microphone question, never both at once.
+    ask_notifications: bool,
     /// The audio file starts when the model is loaded.
     start_with_model: bool,
     /// "Capture started" is in the log, "stopped" is not yet.
     capture_announced: bool,
     keep_awake: KeepAwake,
-    overrun: Overrun,
+    losses: Losses,
+    outage: Option<Outage>,
+    restart: Restart,
+    /// Set while the app closes.
+    unfinished: Option<BTreeMap<ChannelIndex, Unfinished>>,
+
+    /// The last one that was published, and when.
+    queue: QueueStatus,
+    queue_published: Option<Instant>,
+    queue_check: Option<Instant>,
+    behind: BehindDetector,
 
     /// Model in memory.
     loaded_model: Option<String>,
@@ -93,28 +146,16 @@ pub(super) struct Controller {
     engine_models: BTreeMap<String, (ModelState, Option<String>)>,
 }
 
-fn open_log(
-    paths: &AppPaths,
-    config: &Config,
-) -> Result<(SessionLog, Option<TempDir>, Option<ApiError>), ControllerError> {
+fn open_log(paths: &AppPaths, config: &Config) -> SessionLog {
     let options = SessionLogOptions {
         formats: config.logging.formats.clone(),
         ..Default::default()
     };
-    let error = match SessionLog::open(paths, options.clone(), Utc::now()) {
-        Ok(log) => return Ok((log, None, None)),
-        Err(error) => ApiError::from(error),
-    };
-    tracing::error!("the session log cannot be used: {error}");
-    let error = error.hint(
-        "messages are lost when the app closes: free some disk space or repair the folder, then restart",
-    );
-    let fallback = tempfile::tempdir()?;
-    let paths = AppPaths::under(fallback.path());
-    paths.create()?;
-    let log = SessionLog::open(&paths, options, Utc::now())
-        .map_err(|e| ControllerError::NoLog(e.into()))?;
-    Ok((log, Some(fallback), Some(error)))
+    let now = Utc::now();
+    SessionLog::open(paths, options.clone(), now).unwrap_or_else(|error| {
+        tracing::error!("the session log cannot be used: {error}");
+        SessionLog::open_in_memory(paths, options, now, &error)
+    })
 }
 
 fn ack(message: impl Into<String>) -> ApiResult {
@@ -122,18 +163,14 @@ fn ack(message: impl Into<String>) -> ApiResult {
 }
 
 impl Controller {
-    pub fn new(
-        parts: ControllerParts,
-        inbox: InboxSender,
-        bus: Arc<EventBus>,
-    ) -> Result<Self, ControllerError> {
+    pub fn new(parts: ControllerParts, inbox: InboxSender, bus: Arc<EventBus>) -> Self {
         if let Err(e) = parts.paths.create() {
             tracing::error!("cannot create the folders: {e}");
         }
         let store = ConfigStore::open(&parts.paths);
-        let (log, temporary_log, error) = open_log(&parts.paths, store.active())?;
+        let log = open_log(&parts.paths, store.active());
         let config = store.active().clone();
-        Ok(Self {
+        Self {
             keywords: KeywordMatcher::new(&config.alerts.keywords),
             config_tx: watch::Sender::new(config),
             last_id_tx: watch::Sender::new(log.last_id()),
@@ -142,24 +179,38 @@ impl Controller {
             bus,
             store,
             log,
-            _temporary_log: temporary_log,
+            log_trouble: None,
+            log_retry: None,
             throttle: Throttle::default(),
             unread: 0,
-            problems: error.map(|e| (Source::Log, e)).into_iter().collect(),
+            problems: Vec::new(),
             mcp_http: McpHttpStatus::default(),
             device_waiters: Vec::new(),
             listing_devices: false,
+            changes: VecDeque::new(),
             file_threads: Arc::default(),
             start_with_model: false,
             capture_wanted: false,
             waiting_for_permission: false,
+            ask_notifications: false,
             capture_announced: false,
             keep_awake: KeepAwake::Off,
-            overrun: Overrun::default(),
+            losses: Losses::default(),
+            outage: None,
+            restart: Restart {
+                at: None,
+                delay: FIRST_RESTART_DELAY,
+                running_since: None,
+            },
+            unfinished: None,
+            queue: QueueStatus::default(),
+            queue_published: None,
+            queue_check: None,
+            behind: BehindDetector::default(),
             loaded_model: None,
             requested_model: None,
             engine_models: BTreeMap::new(),
-        })
+        }
     }
 
     pub fn watch_config(&self) -> watch::Receiver<Arc<Config>> {
@@ -199,6 +250,7 @@ impl Controller {
     }
 
     fn begin(&mut self) {
+        self.check_log();
         let config = self.config().clone();
         self.parts.engine.apply(EngineSettings::from(&*config));
         self.load_configured_model();
@@ -212,16 +264,23 @@ impl Controller {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        let overrun = (self.overrun.lost_ms > 0)
-            .then(|| self.overrun.last_marker.map(|t| t + OVERRUN_MARKER_GAP))
-            .flatten();
         // The oldest is the first.
         let devices = self.device_waiters.first();
         let devices = devices.map(|(since, _)| *since + REQUEST_TIMEOUT);
-        [self.throttle.deadline(), overrun, devices]
-            .into_iter()
-            .flatten()
-            .min()
+        let changes = self.changes.front();
+        let changes = changes.map(|change| change.since + choice::LIST_TIMEOUT);
+        [
+            self.throttle.deadline(),
+            self.losses.deadline(),
+            devices,
+            changes,
+            self.queue_check,
+            self.log_retry,
+            self.restart.at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn tick(&mut self) {
@@ -230,24 +289,64 @@ impl Controller {
             self.parts.platform.notify(notification);
         }
         self.give_up_on_devices(now);
-        let due = |t: Instant| now.saturating_duration_since(t) >= OVERRUN_MARKER_GAP;
-        if self.overrun.lost_ms > 0 && self.overrun.last_marker.is_none_or(due) {
-            let lost = std::mem::take(&mut self.overrun.lost_ms);
-            self.overrun.last_marker = Some(now);
-            self.add_marker(
-                SystemMarker::AudioMissed,
-                Utc::now(),
-                lost,
-                None,
-                "Audio was missed: the computer was too busy",
-            );
+        self.continue_changes(None, now);
+        while let Some(loss) = self.losses.due(now) {
+            self.add_lost_audio(loss);
         }
+        if self.queue_check.is_some_and(|at| now >= at) {
+            self.check_queue(now);
+        }
+        if self.log_retry.is_some_and(|at| now >= at) {
+            // The error stays in `trouble`.
+            let _ = self.log.retry();
+            self.log_retry = Some(now + LOG_RETRY);
+            self.check_log();
+        }
+        if self.restart.at.is_some_and(|at| now >= at) {
+            self.restart_capture();
+        }
+    }
+
+    /// Whether the transcription keeps up. Runs while audio comes in or speech waits.
+    fn check_queue(&mut self, now: Instant) {
+        let queue = self.parts.engine.snapshot().queue;
+        let due = |at: Instant| now.saturating_duration_since(at) >= 2 * QUEUE_CHECK;
+        if queue != self.queue && self.queue_published.is_none_or(due) {
+            self.queue = queue;
+            self.queue_published = Some(now);
+            self.publish(AppEvent::QueueChanged(queue));
+        }
+        let behind = self.behind.update(queue.oldest_wait_ms, now);
+        let known = |p: &Problem| p.kind == Source::TranscriptionBehind;
+        if !behind {
+            self.solved(Source::TranscriptionBehind);
+        } else if !self.problems.iter().any(known) {
+            // Without a number: the delay changes all the time, and this text stays.
+            let error = ApiError::new(
+                ErrorCode::Transcription,
+                "the transcription is late; queue.oldest_wait_ms in the status has the delay",
+            )
+            .hint("this computer is too slow for the model or busy with something else: choose a faster model from list_models");
+            self.report(Source::TranscriptionBehind, error);
+        }
+        let waits = queue != self.queue || queue.depth > 0 || queue.oldest_wait_ms > 0;
+        let goes_on = behind || waits || self.parts.capture.status().state.is_active();
+        self.queue_check = goes_on.then(|| now + QUEUE_CHECK);
+    }
+
+    fn watch_queue(&mut self) {
+        self.queue_check
+            .get_or_insert_with(|| Instant::now() + QUEUE_CHECK);
     }
 
     fn finish(&mut self, inbox: &Inbox, timeout: Duration) {
         inbox.close();
         self.capture_wanted = false;
         self.waiting_for_permission = false;
+        self.unfinished = Some(BTreeMap::new());
+        for change in self.changes.drain(..) {
+            change.reply.send(Err(closing()));
+        }
         self.parts.capture.stop();
         self.parts.engine.stop();
         // Leaves time for the rest of this function.
@@ -262,7 +361,18 @@ impl Controller {
                 input => self.handle(input),
             }
         }
-        // An audio driver that hangs does not report the stop in time.
+        self.add_remaining_losses();
+        for (channel, speech) in self.unfinished.take().unwrap_or_default() {
+            let cause = LossCause::Shutdown;
+            let text = match speech.count {
+                1 => losses::text(cause).to_owned(),
+                count => format!("{} ({count} utterances)", losses::text(cause)),
+            };
+            let (marker, cause) = (SystemMarker::AudioMissed, Some(cause));
+            let (since, total) = (speech.since, speech.total_ms);
+            self.add_loss(marker, cause, since, total, Some(channel), &text);
+        }
+        // Also when an audio driver hangs and does not report the stop in time.
         if std::mem::take(&mut self.capture_announced) {
             let marker = SystemMarker::CaptureStopped;
             self.add_marker(marker, Utc::now(), 0, None, "Capture stopped");
@@ -289,25 +399,35 @@ impl Controller {
         if self
             .problems
             .iter()
-            .any(|(s, e)| *s == source && *e == error)
+            .any(|p| p.kind == source && p.error == error)
         {
             return;
         }
         tracing::warn!("{source:?}: {}: {error}", error.code);
-        self.solved(source);
-        self.problems.push((source, error.clone()));
+        let known = self.problems.iter().position(|p| p.kind == source);
+        let since = known.map_or_else(Utc::now, |at| self.problems.remove(at).since);
+        self.problems.push(Problem {
+            kind: source,
+            since,
+            error: error.clone(),
+        });
+        self.publish(AppEvent::ProblemsChanged(self.problems.clone()));
         self.publish(AppEvent::Error(error));
     }
 
     fn solved(&mut self, source: Source) {
-        self.problems.retain(|(s, _)| *s != source);
+        let before = self.problems.len();
+        self.problems.retain(|p| p.kind != source);
+        if self.problems.len() != before {
+            self.publish(AppEvent::ProblemsChanged(self.problems.clone()));
+        }
     }
 
     // ---------- inputs ----------
 
     fn handle(&mut self, input: Input) {
         match input {
-            Input::Request(request, reply) => self.request(request, reply),
+            Input::Request(asked, reply) => self.request(asked, reply),
             Input::Capture(event) => self.capture_event(event),
             Input::Engine(event) => self.engine_event(event),
             Input::Model(event) => self.model_event(event),
@@ -326,7 +446,63 @@ impl Controller {
         }
     }
 
-    fn request(&mut self, request: Request, reply: ReplySender) {
+    fn request(&mut self, asked: Asked, reply: ReplySender) {
+        let needs_devices = choice::needs_devices(&asked.request, self.config());
+        // These must not overtake each other: a new device, then "start".
+        let in_order = matches!(
+            asked.request,
+            Request::UpdateConfig(_) | Request::SetInput(_) | Request::StartCapture
+        );
+        if !needs_devices && !(in_order && !self.changes.is_empty()) {
+            return self.run_request(asked, reply, None);
+        }
+        if self.changes.len() >= MAX_DEVICE_WAITERS {
+            reply.send(Err(ApiError::new(
+                ErrorCode::Busy,
+                "the audio system does not answer",
+            )));
+            return;
+        }
+        self.changes.push_back(Waiting {
+            since: Instant::now(),
+            asked,
+            reply,
+        });
+        if needs_devices {
+            self.ask_for_devices();
+        }
+    }
+
+    /// `devices` is the answer of the audio system, `None` while there is none.
+    fn continue_changes(&mut self, devices: Option<&Result<DeviceList, AudioError>>, now: Instant) {
+        while let Some(first) = self.changes.front() {
+            let late = now.saturating_duration_since(first.since) >= choice::LIST_TIMEOUT;
+            let needs_devices = choice::needs_devices(&first.asked.request, self.config());
+            if needs_devices && devices.is_none() && !late {
+                return;
+            }
+            let Some(change) = self.changes.pop_front() else {
+                return;
+            };
+            let list = devices.and_then(|result| result.as_ref().ok());
+            self.guarded(|c| c.run_request(change.asked, change.reply, list));
+        }
+    }
+
+    fn run_request(&mut self, asked: Asked, reply: ReplySender, devices: Option<&DeviceList>) {
+        if asked.is_too_late() {
+            reply.send(Err(ApiError::new(
+                ErrorCode::Timeout,
+                "the app was busy for too long, so this request was given up and nothing was changed",
+            )
+            .hint("try it again")));
+            return;
+        }
+        let Asked {
+            request,
+            from_agent,
+            ..
+        } = asked;
         // These are answered later.
         let result = match request {
             Request::ListAudioDevices => return self.list_devices(reply),
@@ -351,6 +527,25 @@ impl Controller {
                     Ok(Response::Export(reader.export(session, export.format)?))
                 });
             }
+            Request::GetTranscript(query) => {
+                let config = self.config();
+                let resolve = |name: &str| {
+                    let name = name.to_lowercase();
+                    let mut channels = config.channels.iter();
+                    channels
+                        .find(|c| c.name.to_lowercase() == name)
+                        .map(|c| c.index)
+                };
+                let job = self.log.prepare_query(&query, resolve);
+                if job.needs_disk() {
+                    return self
+                        .on_file_thread(reply, move |_| Ok(Response::Transcript(job.run())));
+                }
+                Ok(Response::Transcript(job.run()))
+            }
+            request @ (Request::UpdateConfig(_) | Request::SetInput(_)) => {
+                self.edit(request, from_agent, devices)
+            }
             request => self.answer(request),
         };
         reply.send(result);
@@ -363,10 +558,9 @@ impl Controller {
             Request::GetConfigSchema => Ok(Response::ConfigSchema(ConfigSchemaReply {
                 schema: config::json_schema(),
             })),
-            Request::UpdateConfig(update) => self.edit(|store| store.update(&update)),
-            Request::SetInput(input) => self.edit(|store| store.set_input(&input)),
             Request::SetAlertsMuted(mute) => {
-                self.edit(|store| store.update(&replies::mute_patch(mute.muted)))
+                let request = Request::UpdateConfig(replies::mute_patch(mute.muted));
+                self.edit(request, false, None)
             }
             Request::ReloadConfig => {
                 self.reload();
@@ -378,23 +572,14 @@ impl Controller {
                     self.waiting_for_permission || self.parts.capture.status().state.is_active();
                 if !self.capture_wanted || !active {
                     self.start_capture()?;
+                    // The user is here now. Later, in the show, the question would be in the way.
+                    self.ask_for_notifications();
                 }
                 Ok(self.status())
             }
             Request::StopCapture => {
                 self.stop_capture();
                 Ok(self.status())
-            }
-            Request::GetTranscript(query) => {
-                let config = self.config();
-                let resolve = |name: &str| {
-                    let name = name.to_lowercase();
-                    let mut channels = config.channels.iter();
-                    channels
-                        .find(|c| c.name.to_lowercase() == name)
-                        .map(|c| c.index)
-                };
-                Ok(Response::Transcript(self.log.query(&query, resolve)?))
             }
             Request::NewSession(new) => {
                 let title = new
@@ -418,6 +603,7 @@ impl Controller {
             }
             Request::ClearUnread => {
                 self.throttle.forget_waiting();
+                self.parts.platform.cancel_attention();
                 self.set_unread(0);
                 ack("no unread messages")
             }
@@ -456,6 +642,9 @@ impl Controller {
             }
             Request::RequestPermission(request) => self.request_permission(request.permission),
             Request::WaitForMessages(_)
+            | Request::GetTranscript(_)
+            | Request::UpdateConfig(_)
+            | Request::SetInput(_)
             | Request::ListAudioDevices
             | Request::TestAlert(_)
             | Request::ListSessions
@@ -476,7 +665,7 @@ impl Controller {
             self.file_threads.fetch_sub(1, SeqCst);
             reply.send(Err(ApiError::new(
                 ErrorCode::Busy,
-                "too many exports run at the same time",
+                "too many old session files are read at the same time",
             )
             .hint("wait a moment and try again")));
             return;
@@ -503,16 +692,36 @@ impl Controller {
 
     // ---------- configuration ----------
 
+    /// For `UpdateConfig` and `SetInput`.
     fn edit(
         &mut self,
-        edit: impl FnOnce(&mut ConfigStore) -> Result<ConfigChange, ConfigStoreError>,
+        mut request: Request,
+        from_agent: bool,
+        devices: Option<&DeviceList>,
     ) -> ApiResult {
         let had_issues = !self.store.issues().is_empty();
-        let change = edit(&mut self.store)?;
+        // A file takes the place of the device.
+        let running = self.capture_wanted && self.parts.file_input.is_none();
+        let warnings = choice::check(&mut request, self.store.active(), devices, running)?;
+        let change = match &request {
+            Request::UpdateConfig(update) => {
+                if from_agent {
+                    let trial = UpdateConfig {
+                        dry_run: true,
+                        ..update.clone()
+                    };
+                    protocol::agent_settings(Origin::Mcp, &self.store.update(&trial)?)?;
+                }
+                self.store.update(update)?
+            }
+            Request::SetInput(input) => self.store.set_input(input)?,
+            _ => return Err(ApiError::new(ErrorCode::Internal, "not a change")),
+        };
         if had_issues && self.store.issues().is_empty() {
             self.publish(AppEvent::ConfigInvalid(Vec::new()));
         }
         let mut reply = replies::update(&change);
+        reply.warnings.extend(warnings);
         if change.old.transcription.model != change.new.transcription.model {
             let model = &change.new.transcription.model;
             match self.parts.models.ready_path(model) {
@@ -536,7 +745,7 @@ impl Controller {
             ));
         }
         if change.applied {
-            self.apply(change);
+            self.apply(change, false);
         }
         Ok(Response::Update(reply))
     }
@@ -551,7 +760,7 @@ impl Controller {
                 if had_issues {
                     self.publish(AppEvent::ConfigInvalid(Vec::new()));
                 }
-                self.apply(change);
+                self.apply(change, false);
             }
             ReloadOutcome::Invalid(issues) => {
                 let list: Vec<_> = issues.iter().map(ToString::to_string).collect();
@@ -561,8 +770,9 @@ impl Controller {
         }
     }
 
-    /// Hands a new configuration to everyone who works with it.
-    fn apply(&mut self, change: ConfigChange) {
+    /// Hands a new configuration to everyone who works with it. `same_device` when the capture found
+    /// its device under another id: then nothing has to be opened again.
+    fn apply(&mut self, change: ConfigChange, same_device: bool) {
         let (old, new) = (&change.old, &change.new);
         self.config_tx.send_replace(new.clone());
 
@@ -571,6 +781,9 @@ impl Controller {
         }
         if new.alerts.muted || !new.alerts.notification {
             self.throttle.forget_waiting();
+        }
+        if new.alerts.muted && !old.alerts.muted {
+            self.parts.platform.cancel_attention();
         }
         if old.alerts.sound != new.alerts.sound {
             self.solved(Source::Sound);
@@ -595,13 +808,21 @@ impl Controller {
         if self.capture_wanted {
             let request = self.capture_request(new);
             match (self.capture_request(old), request) {
-                (_, None) => self.stop_capture(),
-                (Some(old), Some(new)) if old.device == new.device => {
+                // The user still wants to hear something: the next device starts at once.
+                (Some(_), None) => self.stop_stream(),
+                (None, None) => {}
+                (Some(old), Some(new)) if same_device || old.device == new.device => {
                     if old.channels != new.channels {
                         self.parts.capture.set_channels(new.channels);
                     }
                 }
-                (_, Some(new)) if !self.waiting_for_permission => self.parts.capture.start(new),
+                // The microphone permission may still be open.
+                (None, Some(_)) => {
+                    if let Err(error) = self.start_capture() {
+                        self.report(Source::Capture, error);
+                    }
+                }
+                (_, Some(new)) if !self.waiting_for_permission => self.start_stream(new),
                 _ => {}
             }
         }
@@ -624,6 +845,7 @@ impl Controller {
         match &self.parts.file_input {
             Some(name) => Some(CaptureRequest {
                 device: name.clone(),
+                device_name: None,
                 channels: config.enabled_channels().map(|c| c.index).collect(),
             }),
             None => CaptureRequest::from_config(config),
@@ -659,17 +881,153 @@ impl Controller {
         }
         self.solved(Source::Capture);
         self.capture_wanted = true;
+        self.start_stream(request);
+        Ok(())
+    }
+
+    fn start_stream(&mut self, request: CaptureRequest) {
+        // It belonged to the device before.
+        self.solved(Source::InputDevice);
+        self.restart.at = None;
         self.parts.engine.start();
         self.parts.capture.start(request);
-        Ok(())
+    }
+
+    /// Without another word of the user the next device does not start: see `capture_wanted`.
+    fn stop_stream(&mut self) {
+        if std::mem::take(&mut self.waiting_for_permission) {
+            self.publish(AppEvent::CaptureChanged(self.capture_status()));
+            return;
+        }
+        self.restart.at = None;
+        self.restart.delay = FIRST_RESTART_DELAY;
+        self.outage = None;
+        self.solved(Source::Capture);
+        self.solved(Source::InputDevice);
+        // In this order the last words still reach the engine.
+        self.parts.capture.stop();
+        self.parts.engine.stop();
+    }
+
+    /// The capture ended although the user wants it, for example because of a bug in a driver.
+    fn capture_gave_up(&mut self, status: &CaptureStatus) {
+        let now = Instant::now();
+        let healthy = |since: Instant| now.saturating_duration_since(since) >= HEALTHY_AFTER;
+        if self.restart.running_since.take().is_some_and(healthy) {
+            self.restart.delay = FIRST_RESTART_DELAY;
+        }
+        self.restart.at = Some(now + self.restart.delay);
+        self.restart.delay = (2 * self.restart.delay).min(MAX_RESTART_DELAY);
+
+        let reason = status.reason.as_deref().unwrap_or("unknown reason");
+        let error = ApiError::new(
+            ErrorCode::Audio,
+            format!("the audio capture ended by itself: {reason}"),
+        )
+        .hint("it is started again automatically. If this goes on, restart OpenComm");
+        self.report(Source::Capture, error);
+        if self.outage.is_some() {
+            return;
+        }
+        let since = Utc::now();
+        self.outage = Some(Outage {
+            since,
+            device_lost: false,
+        });
+        let config = self.config();
+        let input = &config.input;
+        let name = status.device_name.as_ref().or(input.device_name.as_ref());
+        let device_name = name.or(input.device.as_ref()).cloned().unwrap_or_default();
+        self.publish(AppEvent::DeviceLost {
+            device_name: device_name.clone(),
+            at: since,
+        });
+        let text = format!("The capture of {device_name} ended by itself. Starting it again");
+        self.add_marker(SystemMarker::DeviceLost, since, 0, None, &text);
+        self.alert_device_lost(text);
+    }
+
+    fn restart_capture(&mut self) {
+        self.restart.at = None;
+        if !self.capture_wanted || self.parts.capture.status().state.is_active() {
+            return;
+        }
+        if let Some(request) = self.capture_request(self.config()) {
+            self.parts.engine.start();
+            self.parts.capture.start(request);
+        }
+    }
+
+    /// The audio thread found the device, perhaps under a new id. Saves what it opened.
+    fn device_opened(&mut self, status: &CaptureStatus) {
+        self.restart.running_since.get_or_insert_with(Instant::now);
+        self.solved(Source::Capture);
+        self.solved(Source::InputDevice);
+        if let Some(outage) = self.outage.take_if(|outage| !outage.device_lost) {
+            self.add_recovered(outage.since, 0, status.device_name.clone());
+        }
+        // A late report of the device before must not undo a new choice.
+        if self.parts.file_input.is_some() || self.parts.capture.status().device != status.device {
+            return;
+        }
+        let (Some(id), Some(name)) = (&status.device, &status.device_name) else {
+            return;
+        };
+        match self.store.remember_device(id, name) {
+            Ok(Some(change)) if change.applied => self.apply(change, true),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("the input device cannot be saved: {e}"),
+        }
+    }
+
+    fn add_recovered(&mut self, since: DateTime<Utc>, missed_ms: u64, name: Option<String>) {
+        let now = Utc::now();
+        let gone = u64::try_from((now - since).num_milliseconds()).unwrap_or(0);
+        let (missed_ms, device_name) = (missed_ms.max(gone), name.unwrap_or_default());
+        let text = format!("{device_name} is connected again");
+        self.publish(AppEvent::DeviceRecovered {
+            device_name,
+            missed_ms,
+        });
+        let missed = u32::try_from(missed_ms).unwrap_or(u32::MAX);
+        self.add_marker(SystemMarker::DeviceRecovered, now, missed, None, &text);
+    }
+
+    fn add_lost_audio(&mut self, loss: losses::Loss) {
+        let (marker, text) = (SystemMarker::AudioMissed, losses::text(loss.cause));
+        self.add_loss(marker, Some(loss.cause), loss.at, loss.lost_ms, None, text);
+    }
+
+    fn add_remaining_losses(&mut self) {
+        for loss in self.losses.rest() {
+            self.add_lost_audio(loss);
+        }
+    }
+
+    /// Once, and only when the user starts something.
+    fn ask_for_notifications(&mut self) {
+        let platform = &self.parts.platform;
+        if !self.config().alerts.notification
+            || platform.notification_permission() != PermissionState::NotDetermined
+        {
+            return;
+        }
+        self.ask_notifications = self.waiting_for_permission;
+        if !self.waiting_for_permission {
+            platform.request_notification_permission();
+        }
     }
 
     fn microphone_answered(&mut self, state: PermissionState) {
         if !std::mem::take(&mut self.waiting_for_permission) {
             return;
         }
+        let ask_notifications = std::mem::take(&mut self.ask_notifications);
         self.capture_wanted = false;
         let result = if state.allows_use() {
+            if ask_notifications {
+                self.ask_for_notifications();
+            }
             self.start_capture()
         } else {
             Err(AudioError::PermissionDenied.into())
@@ -682,16 +1040,9 @@ impl Controller {
 
     fn stop_capture(&mut self) {
         self.start_with_model = false;
-        if std::mem::take(&mut self.waiting_for_permission) {
-            self.capture_wanted = false;
-            self.publish(AppEvent::CaptureChanged(self.capture_status()));
-            return;
-        }
+        self.ask_notifications = false;
         self.capture_wanted = false;
-        self.solved(Source::Capture);
-        // In this order the last words still reach the engine.
-        self.parts.capture.stop();
-        self.parts.engine.stop();
+        self.stop_stream();
     }
 
     fn capture_status(&self) -> CaptureStatus {
@@ -700,6 +1051,9 @@ impl Controller {
             status.state = CaptureState::Starting;
             status.device = self.config().input.device.clone();
             status.reason = Some("waiting for the microphone permission".into());
+        } else if self.restart.at.is_some() && !status.state.is_active() {
+            // It starts again by itself in a moment.
+            status.state = CaptureState::Reconnecting;
         }
         // Before the first start the capture does not know it.
         if status.device.is_none() {
@@ -718,36 +1072,30 @@ impl Controller {
     fn capture_event(&mut self, event: CaptureEvent) {
         let now = Utc::now();
         match event {
-            CaptureEvent::State(status) => {
-                self.set_keep_awake(if status.state.is_active() {
-                    KeepAwake::SystemAndDisplay
-                } else {
-                    KeepAwake::Off
-                });
-                let state = status.state;
-                let name = status.device_name.clone().or_else(|| status.device.clone());
-                let name = name.unwrap_or_default();
-                self.publish(AppEvent::CaptureChanged(status));
-                if state == CaptureState::Running && !self.capture_announced {
-                    self.capture_announced = true;
-                    let text = format!("Capture started on {name}");
-                    self.add_marker(SystemMarker::CaptureStarted, now, 0, None, &text);
-                } else if state == CaptureState::Stopped
-                    && self.capture_announced
-                    // A file ends by itself.
-                    && (!self.capture_wanted || self.parts.file_input.is_some())
-                {
-                    self.capture_announced = false;
-                    let marker = SystemMarker::CaptureStopped;
-                    self.add_marker(marker, now, 0, None, "Capture stopped");
-                }
-            }
+            CaptureEvent::State(status) => self.capture_changed(status),
             CaptureEvent::DeviceLost { device_name } => {
+                let text = if self.capture_announced {
+                    format!("{device_name} was disconnected. Waiting for it")
+                } else {
+                    format!("{device_name} is not connected. Waiting for it")
+                };
+                if self.capture_wanted {
+                    let error = ApiError::new(
+                        ErrorCode::DeviceNotFound,
+                        format!("{device_name} is not connected; nothing is heard until it is"),
+                    )
+                    .hint("connect it, or choose another one from list_audio_devices");
+                    self.report(Source::InputDevice, error);
+                }
+                // The marker and the alert were there when the capture ended by itself.
+                if let Some(outage) = &mut self.outage {
+                    outage.device_lost = true;
+                    return;
+                }
                 self.publish(AppEvent::DeviceLost {
-                    device_name: device_name.clone(),
+                    device_name,
                     at: now,
                 });
-                let text = format!("{device_name} was disconnected. Waiting for it");
                 self.add_marker(SystemMarker::DeviceLost, now, 0, None, &text);
                 self.alert_device_lost(text);
             }
@@ -755,13 +1103,8 @@ impl Controller {
                 device_name,
                 missed_ms,
             } => {
-                let text = format!("{device_name} is connected again");
-                let missed = u32::try_from(missed_ms).unwrap_or(u32::MAX);
-                self.publish(AppEvent::DeviceRecovered {
-                    device_name,
-                    missed_ms,
-                });
-                self.add_marker(SystemMarker::DeviceRecovered, now, missed, None, &text);
+                let outage = self.outage.take().map_or(now, |outage| outage.since);
+                self.add_recovered(outage, missed_ms, Some(device_name));
             }
             CaptureEvent::FormatChanged {
                 sample_rate_hz,
@@ -771,9 +1114,68 @@ impl Controller {
                 self.add_marker(SystemMarker::DeviceFormatChanged, now, 0, None, &text);
             }
             // The marker follows in `tick`.
-            CaptureEvent::Overrun { lost_ms } => {
-                self.overrun.lost_ms = self.overrun.lost_ms.saturating_add(lost_ms);
+            CaptureEvent::AudioLost { cause, lost_ms, at } => self.losses.add(cause, lost_ms, at),
+        }
+    }
+
+    fn capture_changed(&mut self, status: CaptureStatus) {
+        let now = Utc::now();
+        let state = status.state;
+        // The status of now, because a stop and a start may have followed each other quickly.
+        let gave_up = state == CaptureState::Stopped
+            && self.capture_wanted
+            && !self.waiting_for_permission
+            && self.parts.file_input.is_none()
+            && self.config().input.device.is_some()
+            && !self.parts.capture.status().state.is_active();
+        if gave_up {
+            self.capture_gave_up(&status);
+        }
+        self.set_keep_awake(if state.is_active() || gave_up {
+            KeepAwake::SystemAndDisplay
+        } else {
+            KeepAwake::Off
+        });
+        if status.driver_stuck {
+            let error = ApiError::new(ErrorCode::Audio, "the audio driver does not answer")
+                .hint("disconnect the device and connect it again, or restart the computer");
+            self.report(Source::AudioDriver, error);
+        } else {
+            self.solved(Source::AudioDriver);
+        }
+        let mut shown = status.clone();
+        if gave_up {
+            shown.state = CaptureState::Reconnecting;
+        }
+        self.publish(AppEvent::CaptureChanged(shown));
+        self.watch_queue();
+        match state {
+            CaptureState::Running => {
+                if !std::mem::replace(&mut self.capture_announced, true) {
+                    let name = status.device_name.as_ref().or(status.device.as_ref());
+                    let name = name.map_or("", String::as_str);
+                    let text = format!("Capture started on {name}");
+                    self.add_marker(SystemMarker::CaptureStarted, now, 0, None, &text);
+                }
+                self.device_opened(&status);
             }
+            CaptureState::Stopped => {
+                self.restart.running_since = None;
+                // `finish` writes them after the last words.
+                if self.unfinished.is_some() {
+                    return;
+                }
+                self.add_remaining_losses();
+                // A file ends by itself, and without a device there is nothing to wait for.
+                let ended = !self.capture_wanted
+                    || self.parts.file_input.is_some()
+                    || self.config().input.device.is_none();
+                if ended && std::mem::take(&mut self.capture_announced) {
+                    let marker = SystemMarker::CaptureStopped;
+                    self.add_marker(marker, now, 0, None, "Capture stopped");
+                }
+            }
+            CaptureState::Starting | CaptureState::Reconnecting => {}
         }
     }
 
@@ -786,6 +1188,10 @@ impl Controller {
             return;
         }
         self.device_waiters.push((Instant::now(), reply));
+        self.ask_for_devices();
+    }
+
+    fn ask_for_devices(&mut self) {
         if std::mem::replace(&mut self.listing_devices, true) {
             return;
         }
@@ -805,6 +1211,7 @@ impl Controller {
 
     fn devices_listed(&mut self, result: Result<DeviceList, AudioError>) {
         self.listing_devices = false;
+        self.continue_changes(Some(&result), Instant::now());
         let result = result.map(Response::Devices).map_err(ApiError::from);
         for (_, reply) in self.device_waiters.drain(..) {
             reply.send(result.clone());
@@ -836,11 +1243,14 @@ impl Controller {
                 utterance,
                 channel,
                 started_at,
-            } => self.publish(AppEvent::SpeechStarted {
-                utterance,
-                channel,
-                started_at,
-            }),
+            } => {
+                self.watch_queue();
+                self.publish(AppEvent::SpeechStarted {
+                    utterance,
+                    channel,
+                    started_at,
+                });
+            }
             EngineEvent::SpeechEnded {
                 utterance,
                 channel,
@@ -853,12 +1263,14 @@ impl Controller {
             EngineEvent::Transcribing { utterance, channel } => {
                 self.publish(AppEvent::Transcribing { utterance, channel });
             }
+            // The text can be empty: somebody spoke, and the model understood nothing.
             EngineEvent::Transcribed(speech) => {
                 let text = speech.transcript.text;
                 let new = NewMessage {
                     time: speech.started_at,
                     kind: MessageKind::Speech,
                     marker: None,
+                    loss: None,
                     channel: Some(speech.channel),
                     sender: self.sender(speech.channel),
                     language: guess_language(&text),
@@ -914,27 +1326,31 @@ impl Controller {
         duration_ms: u32,
         reason: DropReason,
     ) {
-        if !reason.is_loss() {
+        let Some(cause) = reason.loss_cause() else {
+            return;
+        };
+        if cause == LossCause::Shutdown
+            && let Some(unfinished) = &mut self.unfinished
+        {
+            let speech = unfinished.entry(channel).or_insert(Unfinished {
+                since: started_at,
+                count: 0,
+                total_ms: 0,
+            });
+            speech.since = speech.since.min(started_at);
+            speech.count += 1;
+            speech.total_ms = speech.total_ms.saturating_add(duration_ms);
             return;
         }
-        let (marker, text) = match reason {
-            DropReason::EngineError => (
-                SystemMarker::TranscriptionFailed,
-                "Speech was heard, but the transcription failed",
-            ),
-            DropReason::NoModel => (
-                SystemMarker::AudioMissed,
-                "Speech was missed: no speech model is loaded",
-            ),
-            _ => (
-                SystemMarker::AudioMissed,
-                "Speech was missed: the transcription is too slow",
-            ),
+        let marker = if cause == LossCause::EngineError {
+            SystemMarker::TranscriptionFailed
+        } else {
+            SystemMarker::AudioMissed
         };
-        self.add_marker(marker, started_at, duration_ms, Some(channel), text);
+        let (cause, text) = (Some(cause), losses::text(cause));
+        self.add_loss(marker, cause, started_at, duration_ms, Some(channel), text);
         // A failed load already gave a better explanation.
-        if reason == DropReason::NoModel && !self.problems.iter().any(|(s, _)| *s == Source::Model)
-        {
+        if reason == DropReason::NoModel && !self.problems.iter().any(|p| p.kind == Source::Model) {
             let model = &self.config().transcription.model;
             let error = ApiError::new(
                 ErrorCode::ModelNotDownloaded,
@@ -960,7 +1376,20 @@ impl Controller {
         channel: Option<ChannelIndex>,
         text: &str,
     ) {
+        self.add_loss(marker, None, time, duration_ms, channel, text);
+    }
+
+    fn add_loss(
+        &mut self,
+        marker: SystemMarker,
+        cause: Option<LossCause>,
+        time: DateTime<Utc>,
+        duration_ms: u32,
+        channel: Option<ChannelIndex>,
+        text: &str,
+    ) {
         let mut new = NewMessage::system(marker, time, text);
+        new.loss = cause;
         new.duration_ms = duration_ms;
         if let Some(channel) = channel {
             new.channel = Some(channel);
@@ -971,6 +1400,7 @@ impl Controller {
 
     /// Saves the message, then shows it.
     fn add_message(&mut self, new: NewMessage, utterance: Option<UtteranceId>) -> Arc<Message> {
+        let restored = new.marker == Some(SystemMarker::LogRestored);
         let appended = self.log.append(new);
         let message = Arc::new(appended.message);
         self.last_id_tx.send_replace(message.id);
@@ -978,13 +1408,52 @@ impl Controller {
             message: message.clone(),
             utterance,
         });
-        match appended.saved {
-            // The log in a temporary folder works, but the problem stays.
-            Ok(()) if self._temporary_log.is_none() => self.solved(Source::Log),
-            Ok(()) => {}
-            Err(e) => self.report(Source::Log, e.into()),
+        if let Err(e) = &appended.saved {
+            tracing::debug!("message {} is only in memory: {e}", message.id);
+        }
+        // The marker itself must not lead to the next one.
+        if !self.check_log() && appended.recreated && !restored {
+            let text = format!(
+                "The log file had been moved or deleted. A new one was made in {}",
+                self.parts.paths.sessions.display()
+            );
+            let text = match appended.not_restored {
+                0 => text,
+                missing => format!("{text}, without {missing} older messages"),
+            };
+            self.add_marker(SystemMarker::LogRestored, Utc::now(), 0, None, &text);
         }
         message
+    }
+
+    /// Reports whether messages are saved. Returns true when it added the marker that they are
+    /// saved again.
+    fn check_log(&mut self) -> bool {
+        if let Some(trouble) = self.log.trouble() {
+            self.log_trouble.get_or_insert(trouble.since);
+            self.log_retry
+                .get_or_insert_with(|| Instant::now() + LOG_RETRY);
+            let sessions = self.parts.paths.sessions.display();
+            let error = trouble.error.hint(format!(
+                "messages are only in memory and are lost when the app closes. Free some disk space or repair the folder {sessions}; the app tries again every {} s",
+                LOG_RETRY.as_secs()
+            ));
+            self.report(Source::Log, error);
+            return false;
+        }
+        self.log_retry = None;
+        let Some(since) = self.log_trouble.take() else {
+            return false;
+        };
+        self.solved(Source::Log);
+        let now = Utc::now();
+        let length = u32::try_from((now - since).num_milliseconds()).unwrap_or(0);
+        let text = format!(
+            "Messages are saved again in {}",
+            self.parts.paths.sessions.display()
+        );
+        self.add_marker(SystemMarker::LogRestored, now, length, None, &text);
+        true
     }
 
     // ---------- alerts ----------
@@ -1026,10 +1495,7 @@ impl Controller {
         if config.alerts.notification {
             // A mention has its own tag, so the next normal message does not replace it.
             let (tag, subtitle) = match level {
-                AlertLevel::Normal => {
-                    let unclear = message.unclear.then(|| "unclear".to_owned());
-                    (format!("channel-{channel}"), unclear)
-                }
+                AlertLevel::Normal => (format!("channel-{channel}"), None),
                 AlertLevel::Keyword => {
                     let mut words: Vec<_> = message
                         .keywords
@@ -1045,7 +1511,7 @@ impl Controller {
                 group: NOTIFICATION_GROUP.into(),
                 title: message.sender.clone(),
                 subtitle,
-                body: message.text.clone(),
+                body: message.readable_text().to_owned(),
             };
             match level {
                 AlertLevel::Normal => self.throttle.queue(channel, notification),
@@ -1126,10 +1592,12 @@ impl Controller {
                 body: "Test / Prueba".into(),
             });
             done.push(
-                if self.parts.platform.notification_permission().allows_use() {
-                    "notification"
-                } else {
-                    "notification (not allowed in System Settings)"
+                match self.parts.platform.notification_permission() {
+                    state if state.allows_use() => "notification",
+                    PermissionState::NotDetermined => {
+                        "no notification (macOS has not asked for the permission yet: allow it in the alert settings, or start capture)"
+                    }
+                    _ => "no notification (not allowed in System Settings)",
                 },
             );
         }
@@ -1180,6 +1648,12 @@ impl Controller {
                 }));
                 return ack("the system asks the user now");
             }
+            (PermissionState::NotDetermined, PermissionKind::Notifications)
+                if self.waiting_for_permission =>
+            {
+                self.ask_notifications = true;
+                return ack("the system asks the user after the microphone question");
+            }
             (PermissionState::NotDetermined, PermissionKind::Notifications) => {
                 platform.request_notification_permission();
                 return ack("the system asks the user now");
@@ -1221,6 +1695,7 @@ impl Controller {
                 self.engine_models.remove(&id);
                 self.loaded_model = Some(id.clone());
                 self.solved(Source::Model);
+                self.check_backend(&id, error);
                 if self.start_with_model
                     && let Err(error) = self.start_capture()
                 {
@@ -1247,10 +1722,27 @@ impl Controller {
                 self.engine_models.remove(&id);
                 if self.loaded_model.as_ref() == Some(&id) {
                     self.loaded_model = None;
+                    self.solved(Source::ModelOnProcessor);
                 }
             }
         }
         self.publish_model(&id);
+    }
+
+    /// `error` is why the engine did not use the graphics processor.
+    fn check_backend(&mut self, id: &str, error: Option<String>) {
+        let on_processor =
+            self.parts.engine.snapshot().backend == Some(ModelBackend::Processor) && EXPECTS_GPU;
+        if error.is_none() && !on_processor {
+            return self.solved(Source::ModelOnProcessor);
+        }
+        let reason = error.map(|e| format!(": {e}")).unwrap_or_default();
+        let error = ApiError::new(
+            ErrorCode::Transcription,
+            format!("model {id:?} runs on the processor, which is slow{reason}"),
+        )
+        .hint("restart OpenComm when no show is running, or choose a smaller model");
+        self.report(Source::ModelOnProcessor, error);
     }
 
     fn model_event(&mut self, event: ModelEvent) {
@@ -1319,6 +1811,7 @@ impl Controller {
     fn model_status(&self) -> ModelStatus {
         let id = self.config().transcription.model.clone();
         let loaded_id = self.loaded_model.clone();
+        let backend = self.parts.engine.snapshot().backend;
         match self.model_info(&id) {
             Ok(info) => ModelStatus {
                 id,
@@ -1328,6 +1821,7 @@ impl Controller {
                     .filter(|_| info.state == ModelState::Downloading),
                 error: info.error,
                 loaded_id,
+                backend,
             },
             Err(e) => ModelStatus {
                 id,
@@ -1335,6 +1829,7 @@ impl Controller {
                 progress: None,
                 error: Some(e.message),
                 loaded_id,
+                backend,
             },
         }
     }
@@ -1369,7 +1864,8 @@ impl Controller {
                 microphone: self.parts.platform.microphone_permission(),
                 notifications: self.parts.platform.notification_permission(),
             },
-            last_error: self.problems.last().map(|(_, e)| e.clone()),
+            last_error: self.problems.last().map(|p| p.error.clone()),
+            problems: self.problems.clone(),
         }))
     }
 }

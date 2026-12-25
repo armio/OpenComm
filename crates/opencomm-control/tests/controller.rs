@@ -5,16 +5,18 @@ mod support;
 use opencomm_core::{
     DEFAULT_MODEL_ID,
     api::{
-        Ack, ConfigReply, DeviceList, ErrorCode, ExportFormat, ExportReply, ExportSession,
-        FlagMessage, ModelInfo, ModelRef, NewSession, PermissionKind, Request, RequestPermission,
-        SetAlertsMuted, TestAlert, TranscriptQuery, TranscriptReply, UpdateReply, WaitQuery,
-        WaitReply,
+        Ack, ApiResult, ConfigReply, DeviceList, ErrorCode, ExportFormat, ExportReply,
+        ExportSession, FlagMessage, ModelInfo, ModelRef, NewSession, PermissionKind, Request,
+        RequestPermission, SetAlertsMuted, SetInput, TestAlert, TranscriptQuery, TranscriptReply,
+        UpdateReply, WaitQuery, WaitReply,
     },
     backend::AppBackend,
     events::{AlertLevel, AppEvent, CaptureEvent, DropReason, EngineEvent},
-    model::{Language, Message, MessageKind, SessionMeta, SystemMarker},
+    model::{Language, LossCause, Message, MessageKind, SessionMeta, SystemMarker},
     paths::AppPaths,
-    status::{CaptureState, ModelState, PermissionState},
+    status::{
+        CaptureState, ModelBackend, ModelState, PermissionState, Problem, ProblemKind, QueueStatus,
+    },
     traits::{AppWindow, KeepAwake, PlatformError},
 };
 use serde_json::json;
@@ -37,6 +39,28 @@ fn speech(app: &App) -> Vec<Message> {
     let mut messages = all_messages(app);
     messages.retain(|m| m.kind == MessageKind::Speech);
     messages
+}
+
+fn kinds(app: &App) -> Vec<ProblemKind> {
+    app.status().problems.iter().map(|p| p.kind).collect()
+}
+
+/// What was lost: marker, cause, length, channel.
+fn losses(app: &App) -> Vec<(SystemMarker, LossCause, u32, Option<u16>)> {
+    let all = all_messages(app);
+    let lost = all.iter().filter_map(|m| {
+        let channel = m.channel.map(|c| c.number());
+        Some((m.marker?, m.loss?, m.duration_ms, channel))
+    });
+    lost.collect()
+}
+
+fn set_device(app: &App, device: &str, force: bool) -> ApiResult {
+    app.ask(Request::SetInput(SetInput {
+        device: Some(device.into()),
+        force,
+        ..Default::default()
+    }))
 }
 
 fn drain(events: &async_channel::Receiver<AppEvent>) -> Vec<AppEvent> {
@@ -169,7 +193,11 @@ fn capture_starts_stops_and_leaves_markers() {
         missed_ms: 4200,
     });
     for lost_ms in [100, 200, 300] {
-        app.capture.send(CaptureEvent::Overrun { lost_ms });
+        app.capture.send(CaptureEvent::AudioLost {
+            cause: LossCause::Overrun,
+            lost_ms,
+            at: chrono::Utc::now(),
+        });
     }
     app.ask(Request::StopCapture).unwrap();
     app.status();
@@ -181,8 +209,9 @@ fn capture_starts_stops_and_leaves_markers() {
         (SystemMarker::CaptureStarted, 0),
         (SystemMarker::DeviceLost, 0),
         (SystemMarker::DeviceRecovered, 4200),
-        // The first one at once, the others together ten seconds later.
+        // The first one at once, the others together, at the latest when the capture stops.
         (SystemMarker::AudioMissed, 100),
+        (SystemMarker::AudioMissed, 500),
         (SystemMarker::CaptureStopped, 0),
     ];
     assert_eq!(markers, expected);
@@ -531,11 +560,17 @@ fn unclear_speech_is_shown_but_never_a_keyword_alert() {
     let calls = app.platform.take_calls();
     assert!(calls.contains(&Call::Attention(AlertLevel::Normal)));
     assert!(!calls.contains(&Call::Raise(AppWindow::Main)));
-    let subtitle = calls.iter().find_map(|c| match c {
-        Call::Notify(n) => n.subtitle.as_deref(),
-        _ => None,
+    // Speech that the model did not understand at all is not hidden.
+    app.platform.take_calls();
+    app.engine.say_unclear(channel(2), "");
+    until("the empty message", || speech(&app).len() == 2);
+    let message = speech(&app).remove(1);
+    assert!(message.unclear && message.text.is_empty() && message.keywords.is_empty());
+    // Two banners in one second would be too many, so it may come a little later.
+    until("the banner", || {
+        let is = |c: &Call| matches!(c, Call::Notify(n) if n.body == message.readable_text());
+        app.platform.take_calls().iter().any(is)
     });
-    assert_eq!(subtitle, Some("unclear"));
     app.stop();
 }
 
@@ -560,17 +595,50 @@ fn a_hung_audio_driver_gives_errors_and_not_a_hang() {
 }
 
 #[test]
-fn a_capture_that_gave_up_can_be_started_again() {
+fn a_capture_that_ends_by_itself_starts_again() {
     let home = tempfile::tempdir().unwrap();
     let app = App::controller(home.path());
     app.set_up();
     app.ask(Request::StartCapture).unwrap();
-    app.capture.give_up();
-    assert_eq!(app.status().capture.state, CaptureState::Stopped);
+    app.status();
     app.capture.take_calls();
-    app.ask(Request::StartCapture).unwrap();
-    assert_eq!(app.status().capture.state, CaptureState::Running);
+    app.platform.take_calls();
+    app.capture.give_up();
+    let status = app.status();
+    assert_eq!(status.capture.state, CaptureState::Reconnecting);
+    assert_eq!(kinds(&app), [ProblemKind::Capture]);
+    let banner = |c: &Call| matches!(c, Call::Notify(_));
+    assert!(app.platform.take_calls().iter().any(banner));
+    let running = || app.status().capture.state == CaptureState::Running;
+    let waited = until("the capture runs again", running);
+    assert!(waited > Duration::from_millis(700), "{waited:?}");
     assert_eq!(app.capture.take_calls(), [format!("start {DANTE}")]);
+    assert!(kinds(&app).is_empty());
+
+    // The second time it waits longer, but the user does not have to.
+    app.capture.give_up();
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(app.capture.take_calls().is_empty());
+    app.ask(Request::StartCapture).unwrap();
+    assert!(running());
+    app.capture.give_up();
+    app.ask(Request::StopCapture).unwrap();
+    app.capture.take_calls();
+    assert_eq!(app.status().capture.state, CaptureState::Stopped);
+    let markers: Vec<_> = all_messages(&app).iter().filter_map(|m| m.marker).collect();
+    let (lost, found) = (SystemMarker::DeviceLost, SystemMarker::DeviceRecovered);
+    let expected = [
+        SystemMarker::CaptureStarted,
+        lost,
+        found,
+        lost,
+        found,
+        lost,
+        SystemMarker::CaptureStopped,
+    ];
+    assert_eq!(markers, expected);
+    let gap = all_messages(&app)[2].duration_ms;
+    assert!((800..3000).contains(&gap), "{gap}");
     app.stop();
 }
 
@@ -709,14 +777,86 @@ fn the_ui_can_wait_for_messages_too() {
 }
 
 #[test]
-fn the_app_works_without_a_usable_log_folder() {
+fn messages_return_to_the_real_folder_when_it_works_again() {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("sessions"), "not a folder").unwrap();
+    let sessions = home.path().join("sessions");
+    std::fs::write(&sessions, "not a folder").unwrap();
     let app = App::controller(home.path());
-    assert_eq!(app.status().last_error.unwrap().code, ErrorCode::Io);
+    let problem = app.status().problems.remove(0);
+    assert_eq!(problem.kind, ProblemKind::Log);
+    assert!(problem.error.message.contains("sessions"), "{problem:?}");
+    assert!(problem.error.hint.unwrap().contains("only in memory"));
     app.engine.say(channel(1), "still here");
     until("the message", || speech(&app).len() == 1);
-    assert!(app.status().last_error.is_some(), "the problem stays");
+    assert_eq!(kinds(&app), [ProblemKind::Log], "the problem stays");
+
+    let events = app.handle.subscribe();
+    std::fs::remove_file(&sessions).unwrap();
+    let waited = until("the folder is used", || kinds(&app).is_empty());
+    assert!(waited < Duration::from_secs(7), "{waited:?}");
+    let last = all_messages(&app).pop().unwrap();
+    assert_eq!(last.marker, Some(SystemMarker::LogRestored));
+    assert!(last.duration_ms > 0);
+    let changed = |e: &AppEvent| matches!(e, AppEvent::ProblemsChanged(p) if p.is_empty());
+    assert!(drain(&events).iter().any(changed));
+    let file = sessions.join(format!("{}.jsonl", app.status().session.id));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("still here") && text.contains("log_restored"));
+
+    // The folder disappears while the file is open.
+    std::fs::remove_dir_all(&sessions).unwrap();
+    app.engine.say(channel(1), "after that");
+    let restored = || {
+        let all = all_messages(&app);
+        let markers = all
+            .iter()
+            .filter(|m| m.marker == Some(SystemMarker::LogRestored));
+        markers.count() == 2
+    };
+    until("the second marker", restored);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("still here") && text.contains("after that"));
+    app.stop();
+}
+
+#[test]
+fn an_agent_with_the_id_of_another_log_is_told_at_once() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.engine.say(channel(1), "one");
+    until("the message", || speech(&app).len() == 1);
+    let start = Instant::now();
+    let reply: WaitReply = app.get(Request::WaitForMessages(WaitQuery {
+        since_id: Some(5000),
+        timeout_s: Some(20),
+        ..Default::default()
+    }));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(reply.ids_restarted && !reply.timed_out);
+    assert_eq!(reply.next_since_id, 1);
+    app.stop();
+}
+
+/// A file with more messages than fit into memory.
+#[test]
+fn old_messages_are_read_on_another_thread() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    for i in 0..2300 {
+        app.engine.say(channel(1), &format!("message {i}"));
+    }
+    until("all messages", || app.status().last_message_id == 2300);
+    let page = |since_id| -> TranscriptReply {
+        app.get(Request::GetTranscript(TranscriptQuery {
+            since_id: Some(since_id),
+            limit: Some(3),
+            ..Default::default()
+        }))
+    };
+    let ids = |reply: &TranscriptReply| reply.messages.iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(ids(&page(0)), [1, 2, 3]);
+    assert_eq!(ids(&page(2200)), [2201, 2202, 2203]);
     app.stop();
 }
 
@@ -753,5 +893,356 @@ fn a_config_reply_names_the_file() {
     let devices: DeviceList = app.get(Request::ListAudioDevices);
     assert_eq!(devices.inputs[0].id, DANTE);
     let _: Arc<_> = app.handle.meters();
+    app.stop();
+}
+
+#[test]
+fn every_loss_gives_one_marker_with_its_cause_and_length() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.ask(Request::StartCapture).unwrap();
+    let missed = SystemMarker::AudioMissed;
+    let at = chrono::Utc::now() - chrono::Duration::seconds(90);
+    let mut expected = Vec::new();
+    for (cause, lost_ms) in [
+        (LossCause::Overrun, 100),
+        (LossCause::EngineBusy, 200),
+        (LossCause::Paused, 60_000),
+        (LossCause::Reopened, 700),
+    ] {
+        app.capture
+            .send(CaptureEvent::AudioLost { cause, lost_ms, at });
+        expected.push((missed, cause, lost_ms, None));
+    }
+    // More of the same waits for the marker of the next ten seconds, or for the end.
+    for lost_ms in [30, 5] {
+        let cause = LossCause::Overrun;
+        app.capture
+            .send(CaptureEvent::AudioLost { cause, lost_ms, at });
+    }
+    for (reason, cause) in [
+        (DropReason::QueueFull, LossCause::QueueFull),
+        (DropReason::TooLate, LossCause::TooLate),
+        (DropReason::NoModel, LossCause::NoModel),
+        (DropReason::EngineError, LossCause::EngineError),
+        (DropReason::Shutdown, LossCause::Shutdown),
+    ] {
+        assert_eq!(reason.loss_cause(), Some(cause));
+        app.engine.drop_speech(channel(2), reason);
+        let marker = match cause {
+            LossCause::EngineError => SystemMarker::TranscriptionFailed,
+            _ => missed,
+        };
+        expected.push((marker, cause, 900, Some(2)));
+    }
+    for reason in [
+        DropReason::NotSpeech,
+        DropReason::Filtered,
+        DropReason::Cancelled,
+    ] {
+        assert_eq!(reason.loss_cause(), None);
+        app.engine.drop_speech(channel(2), reason);
+    }
+    until("the markers", || losses(&app).len() == expected.len());
+    assert_eq!(losses(&app), expected);
+    app.ask(Request::StopCapture).unwrap();
+    app.status();
+    expected.push((missed, LossCause::Overrun, 35, None));
+    assert_eq!(losses(&app), expected);
+    let overrun = all_messages(&app)
+        .into_iter()
+        .find(|m| m.loss == Some(LossCause::Overrun));
+    assert_eq!(
+        overrun.unwrap().time.timestamp_millis(),
+        at.timestamp_millis()
+    );
+    app.stop();
+}
+
+#[test]
+fn closing_the_app_says_what_was_not_transcribed() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.ask(Request::StartCapture).unwrap();
+    *app.engine.waiting.lock().unwrap() =
+        vec![(channel(1), 1000), (channel(2), 400), (channel(1), 2000)];
+    let session = app.status().session.id;
+    let file = app.paths.sessions.join(format!("{session}.jsonl"));
+    app.stop();
+    let text = std::fs::read_to_string(file).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [.., first, second, stopped, end] = lines.as_slice() else {
+        panic!("{text}");
+    };
+    for (line, index, length) in [(first, 1, 3000), (second, 2, 400)] {
+        assert_eq!(line["loss"], "shutdown", "{text}");
+        assert_eq!(line["channel"], index);
+        assert_eq!(line["duration_ms"], length);
+    }
+    assert!(first["text"].as_str().unwrap().contains("2 utterances"));
+    assert_eq!(stopped["marker"], "capture_stopped");
+    assert!(end.to_string().contains("end"));
+}
+
+#[test]
+fn slow_transcription_is_a_problem_until_it_catches_up() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.ask(Request::StartCapture).unwrap();
+    let events = app.handle.subscribe();
+    let queue = |depth, oldest_wait_ms| QueueStatus {
+        depth,
+        oldest_wait_ms,
+        dropped: 0,
+    };
+    let set = |status| *app.engine.queue.lock().unwrap() = status;
+    set(queue(3, 5000));
+    let behind = || kinds(&app) == [ProblemKind::TranscriptionBehind];
+    let waited = until("the delay is reported", behind);
+    assert!((1500..4000).contains(&waited.as_millis()), "{waited:?}");
+    for wait in [6100, 7200, 8300] {
+        set(queue(3, wait));
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    set(queue(0, 0));
+    until("the problem goes away", || kinds(&app).is_empty());
+    let events = drain(&events);
+    let errors = events.iter().filter(|e| matches!(e, AppEvent::Error(_)));
+    assert_eq!(errors.count(), 1, "the text does not change every second");
+    let shown = |status| {
+        let is = |e: &AppEvent| matches!(e, AppEvent::QueueChanged(q) if *q == status);
+        events.iter().any(is)
+    };
+    assert!(shown(queue(3, 5000)) && shown(queue(0, 0)));
+    app.stop();
+}
+
+#[test]
+fn problems_appear_and_go_away_with_their_cause() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.ask(Request::StartCapture).unwrap();
+    app.status();
+    let events = app.handle.subscribe();
+    let shown = |kind: ProblemKind| {
+        until("the problem", || kinds(&app) == [kind]);
+        let is = |p: &Vec<Problem>| p.len() == 1 && p[0].kind == kind;
+        let event = |e: &AppEvent| matches!(e, AppEvent::ProblemsChanged(p) if is(p));
+        assert!(drain(&events).iter().any(event), "{kind:?}");
+    };
+    let gone = || {
+        until("no problem", || kinds(&app).is_empty());
+        let event = |e: &AppEvent| matches!(e, AppEvent::ProblemsChanged(p) if p.is_empty());
+        assert!(drain(&events).iter().any(event));
+    };
+    let restart = || {
+        app.ask(Request::StopCapture).unwrap();
+        app.ask(Request::StartCapture).unwrap();
+    };
+
+    let device_name = "Dante".to_owned();
+    app.capture.send(CaptureEvent::DeviceLost { device_name });
+    shown(ProblemKind::InputDevice);
+    restart();
+    gone();
+    app.capture.get_stuck();
+    shown(ProblemKind::AudioDriver);
+    restart();
+    gone();
+    let ready = |error: Option<&str>| {
+        app.engine.send(EngineEvent::Model {
+            id: DEFAULT_MODEL_ID.into(),
+            state: ModelState::Ready,
+            error: error.map(Into::into),
+        });
+    };
+    ready(Some("the graphics processor failed"));
+    shown(ProblemKind::ModelOnProcessor);
+    ready(None);
+    gone();
+    // The processor alone is normal here.
+    assert_ne!(app.status().model.backend, Some(ModelBackend::Processor));
+    app.stop();
+}
+
+#[test]
+fn a_device_that_is_not_connected_cannot_silence_a_running_show() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    assert_eq!(
+        app.handle.config().input.device_name.as_deref(),
+        Some("Dante Virtual Soundcard")
+    );
+    // Stopped: a warning, and the choice counts.
+    let reply = UpdateReply::try_from(set_device(&app, "Dante VSC", false).unwrap()).unwrap();
+    assert!(reply.applied);
+    let warned = |r: &UpdateReply| r.warnings.iter().any(|w| w.contains("Dante VSC"));
+    assert!(warned(&reply), "{:?}", reply.warnings);
+    set_device(&app, DANTE, false).unwrap();
+
+    app.ask(Request::StartCapture).unwrap();
+    app.capture.take_calls();
+    let error = set_device(&app, "Dante VSC", false).unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeviceNotFound);
+    assert!(error.hint.unwrap().contains("force"));
+    let patch = json!({ "input": { "device": "Dante VSC" } });
+    let error = app.patch(patch).unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeviceNotFound);
+    assert!(error.hint.unwrap().contains("set_input"));
+    assert!(app.capture.take_calls().is_empty());
+    assert_eq!(app.status().capture.state, CaptureState::Running);
+
+    let patch = json!({ "alerts": { "sound": { "device": "Dante VSC" } } });
+    let reply = UpdateReply::try_from(app.patch(patch).unwrap()).unwrap();
+    assert!(reply.applied && warned(&reply), "{:?}", reply.warnings);
+
+    set_device(&app, "Dante VSC", true).unwrap();
+    assert_eq!(app.capture.take_calls(), ["start Dante VSC"]);
+    assert_eq!(app.status().capture.state, CaptureState::Reconnecting);
+    app.stop();
+}
+
+#[test]
+fn a_new_device_and_a_start_keep_their_order() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.capture.take_calls();
+    let change = app.handle.request(Request::SetInput(SetInput {
+        device: Some("coreaudio:BuiltInMic".into()),
+        ..Default::default()
+    }));
+    let start = app.handle.request(Request::StartCapture);
+    change.wait_blocking().unwrap();
+    start.wait_blocking().unwrap();
+    assert_eq!(app.capture.take_calls(), ["start coreaudio:BuiltInMic"]);
+    app.stop();
+}
+
+#[test]
+fn a_removed_device_does_not_end_the_wish_to_listen() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.ask(Request::StartCapture).unwrap();
+    app.capture.take_calls();
+    app.patch(json!({ "input": { "device": null } })).unwrap();
+    assert_eq!(app.capture.take_calls(), ["stop"]);
+    assert_eq!(app.status().capture.state, CaptureState::Stopped);
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(app.capture.take_calls().is_empty(), "nothing to start");
+    app.set_up();
+    assert_eq!(app.capture.take_calls(), [format!("start {DANTE}")]);
+    assert_eq!(app.status().capture.state, CaptureState::Running);
+
+    app.ask(Request::StopCapture).unwrap();
+    app.patch(json!({ "input": { "device": null } })).unwrap();
+    app.capture.take_calls();
+    app.set_up();
+    assert!(app.capture.take_calls().is_empty(), "the user stopped it");
+    app.stop();
+}
+
+#[test]
+fn a_device_with_a_new_id_is_remembered_without_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::under(home.path());
+    paths.create().unwrap();
+    let text = "[input]\ndevice = \"coreaudio:old\"\ndevice_name = \"Dante Virtual Soundcard\"\n";
+    std::fs::write(paths.config_file(), text).unwrap();
+    let app = App::controller(home.path());
+    app.ask(Request::StartCapture).unwrap();
+    let known = || app.handle.config().input.device.as_deref() == Some(DANTE);
+    until("the new id is saved", known);
+    app.status();
+    assert_eq!(app.capture.take_calls(), ["start coreaudio:old"]);
+    let text = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(text.contains(DANTE), "{text}");
+    app.stop();
+}
+
+#[test]
+fn the_notification_question_comes_at_the_first_start_and_never_at_a_message() {
+    let home = tempfile::tempdir().unwrap();
+    let platform = FakePlatform {
+        microphone: Mutex::new(PermissionState::NotDetermined),
+        notifications: Mutex::new(PermissionState::NotDetermined),
+        ..FakePlatform::default()
+    };
+    let app = App::controller_with(home.path(), platform, &[DEFAULT_MODEL_ID]);
+    app.set_up();
+    app.engine.say(channel(1), "FOH, copy?");
+    until("the message", || speech(&app).len() == 1);
+    let test = Request::TestAlert(TestAlert { keyword: false });
+    let ack: Ack = app.get(test.clone());
+    assert!(ack.message.contains("has not asked"), "{}", ack.message);
+    let questions = |app: &App| {
+        let mut calls = app.platform.take_calls();
+        calls.retain(|c| matches!(c, Call::AskMicrophone | Call::AskNotifications));
+        calls
+    };
+    assert_eq!(questions(&app), []);
+    for _ in 0..2 {
+        app.ask(Request::StartCapture).unwrap();
+        app.ask(Request::StopCapture).unwrap();
+        app.status();
+    }
+    app.ask(Request::StartCapture).unwrap();
+    until("both questions", || {
+        app.status().permissions.notifications == PermissionState::Granted
+    });
+    assert_eq!(
+        questions(&app),
+        [Call::AskMicrophone, Call::AskNotifications]
+    );
+    *app.platform.notifications.lock().unwrap() = PermissionState::Denied;
+    let ack: Ack = app.get(test);
+    assert!(ack.message.contains("not allowed"), "{}", ack.message);
+    app.stop();
+}
+
+#[test]
+fn the_dock_stops_bouncing_when_the_messages_are_seen() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    let cancelled = || app.platform.take_calls().contains(&Call::CancelAttention);
+    app.engine.say(channel(1), "FOH?");
+    until("the message", || speech(&app).len() == 1);
+    assert!(!cancelled());
+    app.ask(Request::ClearUnread).unwrap();
+    assert!(cancelled());
+    app.ask(Request::SetAlertsMuted(SetAlertsMuted { muted: true }))
+        .unwrap();
+    assert!(cancelled());
+    app.stop();
+}
+
+#[test]
+fn a_change_that_nobody_waits_for_any_more_is_not_made() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.status();
+    let blocked = app.capture.calls.lock().unwrap();
+    let start = app.handle.request(Request::StartCapture);
+    let mute = app
+        .handle
+        .request(Request::SetAlertsMuted(SetAlertsMuted { muted: true }));
+    std::thread::sleep(Duration::from_secs(11));
+    drop(blocked);
+    start.wait_blocking().unwrap();
+    let error = mute.wait_blocking().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert!(error.message.contains("nothing was changed"));
+    assert!(!app.handle.config().alerts.muted);
     app.stop();
 }

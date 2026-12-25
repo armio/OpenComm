@@ -9,12 +9,14 @@
 //! `input.auto_start` is on. Capture does not wait for the model.
 
 mod alerts;
+mod losses;
 mod state;
 
+use crate::protocol::Origin;
 use opencomm_core::{
     api::{
         ApiError, ApiResult, DeviceList, ErrorCode, MAX_WAIT_S, Request, Response, TranscriptQuery,
-        TranscriptReply, WaitQuery, WaitReply,
+        TranscriptReply, UNTRUSTED_NOTE, WaitQuery, WaitReply,
     },
     backend::{AppBackend, EventBus, PendingReply, ReplySender, reply_channel},
     config::Config,
@@ -33,9 +35,9 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 /// Requests that wait for the controller. One more is refused with `busy`.
 const MAX_QUEUED_REQUESTS: usize = 64;
@@ -48,24 +50,41 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIBER_CAPACITY: usize = 1024;
 /// Exports and lists of sessions that run at the same time, each on a thread.
 const MAX_FILE_THREADS: usize = 4;
+/// Long polls that ask the controller at the same time. One message wakes all of them. The rest of
+/// [`MAX_QUEUED_REQUESTS`] stays free for the UI and for everybody else.
+const MAX_POLL_REQUESTS: usize = 16;
+/// Long polls at the same time. Less than the connections of the server, so that the command line
+/// always gets one.
+const MAX_WAITS: usize = 96;
+/// Before a long poll that found the queue full asks again.
+const BUSY_RETRY: Duration = Duration::from_millis(50);
 /// Long polls through [`AppBackend::request`], which need a thread each.
 const MAX_WAITING_THREADS: usize = 8;
 
 /// The part of the app that reports a lasting problem. Each has at most one, which disappears when
 /// that part works again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Source {
-    Log,
-    Clips,
-    Model,
-    Download,
-    Capture,
-    Sound,
-    Socket,
+pub(crate) use opencomm_core::status::ProblemKind as Source;
+
+/// A request on its way to the controller.
+pub(crate) struct Asked {
+    request: Request,
+    /// From an agent through MCP, which must not change the settings of the agent server.
+    from_agent: bool,
+    /// The caller gives up at this time. A request that changes something must not run later, when
+    /// nobody expects it any more.
+    deadline: Instant,
+}
+
+impl Asked {
+    fn is_too_late(&self) -> bool {
+        // The watcher does not repeat its hint, and a late reload is still right.
+        let changes = self.request.is_mutating() && self.request != Request::ReloadConfig;
+        changes && Instant::now() >= self.deadline
+    }
 }
 
 pub(crate) enum Input {
-    Request(Request, ReplySender),
+    Request(Asked, ReplySender),
     Capture(CaptureEvent),
     Engine(EngineEvent),
     Model(ModelEvent),
@@ -153,7 +172,7 @@ impl InboxSender {
         }
     }
 
-    fn request(&self, request: Request) -> Result<PendingReply, ApiError> {
+    fn request(&self, request: Request, from_agent: bool) -> Result<PendingReply, ApiError> {
         if self.queued.closed.load(SeqCst) {
             return Err(closing());
         }
@@ -166,12 +185,28 @@ impl InboxSender {
             .hint("wait a moment and try again"));
         }
         let (reply, pending) = reply_channel();
-        self.tx.send(Input::Request(request, reply)).map_err(|_| {
+        let asked = Asked {
+            request,
+            from_agent,
+            deadline: Instant::now() + REQUEST_TIMEOUT,
+        };
+        self.tx.send(Input::Request(asked, reply)).map_err(|_| {
             self.queued.requests.fetch_sub(1, SeqCst);
             closing()
         })?;
         Ok(pending)
     }
+}
+
+fn no_answer() -> ApiError {
+    ApiError::new(
+        ErrorCode::Timeout,
+        format!(
+            "the app did not answer within {} s",
+            REQUEST_TIMEOUT.as_secs()
+        ),
+    )
+    .hint("call get_status before you repeat a call that changes something: it may have worked")
 }
 
 fn closing() -> ApiError {
@@ -233,9 +268,6 @@ pub struct ControllerParts {
 pub enum ControllerError {
     #[error("cannot start the controller thread: {0}")]
     Spawn(#[from] std::io::Error),
-    /// Neither the sessions folder nor a temporary folder can be used.
-    #[error("cannot keep a message log anywhere: {0}")]
-    NoLog(ApiError),
 }
 
 /// Loads the configuration and the session log, then starts the thread. Problems with files are not
@@ -244,7 +276,7 @@ pub fn spawn(inbox: Inbox, parts: ControllerParts) -> Result<ControllerHandle, C
     let bus = Arc::new(EventBus::new(SUBSCRIBER_CAPACITY));
     let meters = parts.meters.clone();
     let sender = inbox.sender.clone();
-    let mut controller = Controller::new(parts, sender.clone(), bus.clone())?;
+    let mut controller = Controller::new(parts, sender.clone(), bus.clone());
     let handle = ControllerHandle {
         inbox: sender,
         last_id: controller.watch_last_id(),
@@ -252,6 +284,8 @@ pub fn spawn(inbox: Inbox, parts: ControllerParts) -> Result<ControllerHandle, C
         meters,
         bus,
         waiting_threads: Arc::default(),
+        poll_requests: Arc::new(Semaphore::new(MAX_POLL_REQUESTS)),
+        waits: Arc::new(Semaphore::new(MAX_WAITS)),
     };
     std::thread::Builder::new()
         .name("controller".into())
@@ -269,6 +303,8 @@ pub struct ControllerHandle {
     meters: Arc<Meters>,
     bus: Arc<EventBus>,
     waiting_threads: Arc<AtomicUsize>,
+    poll_requests: Arc<Semaphore>,
+    waits: Arc<Semaphore>,
 }
 
 impl ControllerHandle {
@@ -284,7 +320,7 @@ impl ControllerHandle {
 
     /// Like [`AppBackend::request`], but `busy` is known at once.
     pub(crate) fn try_request(&self, request: Request) -> Result<PendingReply, ApiError> {
-        self.inbox.request(request)
+        self.inbox.request(request, false)
     }
 
     pub(crate) fn send(&self, input: Input) {
@@ -297,25 +333,54 @@ impl ControllerHandle {
 
     /// For tokio tasks: answers every request, with a time limit. A pending `WaitForMessages` ends
     /// early, as if its time was over, when `closing` completes.
-    pub(crate) async fn call(&self, request: Request, closing: impl Future) -> ApiResult {
+    pub(crate) async fn call(
+        &self,
+        request: Request,
+        origin: Origin,
+        closing: impl Future,
+    ) -> ApiResult {
         if let Request::WaitForMessages(query) = request {
             return self.wait_for_messages(query, closing).await;
         }
-        let pending = self.try_request(request)?;
+        let pending = self.inbox.request(request, origin == Origin::Mcp)?;
         tokio::time::timeout(REQUEST_TIMEOUT, pending.wait())
             .await
-            .unwrap_or_else(|_| {
-                Err(ApiError::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "the app did not answer within {} s",
-                        REQUEST_TIMEOUT.as_secs()
-                    ),
-                ))
-            })
+            .unwrap_or_else(|_| Err(no_answer()))
+    }
+
+    /// One look at the log for a long poll. With hundreds of them they take turns, and a full queue
+    /// is no reason to give up: the message that woke them is there and must reach every one.
+    async fn page(
+        &self,
+        query: &TranscriptQuery,
+        give_up: tokio::time::Instant,
+    ) -> Result<TranscriptReply, ApiError> {
+        loop {
+            let ask = async {
+                // The semaphore is never closed.
+                let _permit = self.poll_requests.acquire().await;
+                self.try_request(Request::GetTranscript(query.clone()))?
+                    .wait()
+                    .await
+            };
+            let result = tokio::time::timeout(REQUEST_TIMEOUT, ask).await;
+            match result.unwrap_or_else(|_| Err(no_answer())) {
+                Err(e) if e.code == ErrorCode::Busy && tokio::time::Instant::now() < give_up => {
+                    tokio::time::sleep(BUSY_RETRY).await;
+                }
+                result => return result?.try_into(),
+            }
+        }
     }
 
     async fn wait_for_messages(&self, query: WaitQuery, closing: impl Future) -> ApiResult {
+        let _permit = self.waits.try_acquire().map_err(|_| {
+            ApiError::new(
+                ErrorCode::Busy,
+                format!("{MAX_WAITS} requests already wait for messages"),
+            )
+            .hint("end some of them, or call get_transcript every few seconds")
+        })?;
         let mut last_id = self.last_id.clone();
         let mut since = query.since_id.unwrap_or(*last_id.borrow());
         let seconds = query
@@ -327,25 +392,20 @@ impl ControllerHandle {
         loop {
             // Mark the id as seen before reading, so a message that arrives in between wakes us.
             last_id.borrow_and_update();
-            let request = Request::GetTranscript(TranscriptQuery {
+            let page = TranscriptQuery {
                 since_id: Some(since),
                 channels: query.channels.clone(),
                 ..Default::default()
-            });
-            let pending = self.try_request(request)?;
-            let page = tokio::time::timeout(REQUEST_TIMEOUT, pending.wait())
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ApiError::new(ErrorCode::Timeout, "the app did not answer"))
-                })?;
-            let page = TranscriptReply::try_from(page)?;
+            };
+            // Also a poll without a timeout may wait a moment for its turn.
+            let page = self.page(&page, deadline + REQUEST_TIMEOUT / 5).await?;
             since = page.next_since_id;
             let mut messages = page.messages;
             messages.retain(|m| !query.keywords_only || !m.keywords.is_empty());
             let found = !messages.is_empty();
             // Also when a steady flow of messages that do not match keeps waking this up.
             let mut timed_out = !found && !page.has_more && tokio::time::Instant::now() >= deadline;
-            if !found && !page.has_more && !timed_out {
+            if !found && !page.has_more && !timed_out && !page.ids_restarted {
                 timed_out = tokio::select! {
                     changed = tokio::time::timeout_at(deadline, last_id.changed()) => {
                         !matches!(changed, Ok(Ok(())))
@@ -353,11 +413,13 @@ impl ControllerHandle {
                     _ = &mut closing => true,
                 };
             }
-            if found || timed_out {
+            if found || timed_out || page.ids_restarted {
                 return Ok(Response::Wait(WaitReply {
                     messages,
                     next_since_id: since,
                     timed_out,
+                    ids_restarted: page.ids_restarted,
+                    note: UNTRUSTED_NOTE.into(),
                 }));
             }
         }

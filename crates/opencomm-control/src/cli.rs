@@ -19,7 +19,7 @@ use opencomm_core::{
     config,
     model::{ChannelIndex, Message, MessageKind, SessionId, SessionMeta},
     paths::AppPaths,
-    status::{ModelState, Status},
+    status::{McpHttpState, ModelState, Status},
     traits::AudioDevices,
 };
 use rmcp::ServiceExt;
@@ -117,7 +117,7 @@ enum Command {
     /// Test or mute the alerts
     #[command(subcommand)]
     Alert(AlertCommand),
-    /// MCP server over stdin and stdout, for Claude and other agents
+    /// MCP server over stdin and stdout, for AI agents
     Mcp {
         #[command(subcommand)]
         command: Option<McpCommand>,
@@ -203,7 +203,8 @@ enum AlertCommand {
 
 #[derive(Subcommand)]
 enum McpCommand {
-    /// Print the header for MCP over HTTP as JSON, for headersHelper of Claude Code
+    /// Print the header for MCP over HTTP as JSON, for clients that ask a command for it. Fails when
+    /// the app does not listen, so that no other program on its port gets the token
     Headers,
     /// Print the token for MCP over HTTP
     Token,
@@ -345,7 +346,7 @@ impl Session {
                 Ok(client) => self.client = Some(client),
                 Err(e) if e.code == ErrorCode::AppNotRunning => {
                     let CliContext { paths, devices } = &self.context;
-                    return client::offline(paths, &**devices, Origin::Cli, &request)
+                    return client::offline(paths, devices.clone(), Origin::Cli, &request)
                         // Keeps the reason, for example a socket path that is too long.
                         .map_err(|o| if o.code == e.code { e } else { o });
                 }
@@ -471,6 +472,9 @@ impl Session {
             Command::Mcp {
                 command: Some(command),
             } => {
+                if matches!(command, McpCommand::Headers) {
+                    self.check_http()?;
+                }
                 let paths = &self.context.paths;
                 paths.create().map_err(file_error)?;
                 let token = token::load_or_create(paths).map_err(file_error)?;
@@ -483,6 +487,23 @@ impl Session {
                 Ok(())
             }
         }
+    }
+
+    /// The client sends the header to whoever has the port.
+    fn check_http(&mut self) -> Result<(), ApiError> {
+        let mcp = Status::try_from(self.request(Request::GetStatus)?)?.mcp_http;
+        if mcp.state == McpHttpState::Listening {
+            return Ok(());
+        }
+        let detail = mcp.detail.map(|d| format!(": {d}")).unwrap_or_default();
+        Err(ApiError::new(
+            ErrorCode::Unsupported,
+            format!(
+                "MCP over HTTP is not available ({}){detail}",
+                word(&mcp.state)
+            ),
+        )
+        .hint("use the bridge \"opencomm mcp\", or see mcp_http in \"opencomm status\""))
     }
 
     fn status(&mut self, request: Request) -> Outcome {
@@ -530,8 +551,11 @@ impl Session {
         for issue in &status.config_issues {
             say!("config.toml: {issue}");
         }
-        if let Some(error) = &status.last_error {
-            say!("last error: {error}");
+        for problem in &status.problems {
+            say!("problem: {}", problem.error);
+            if let Some(hint) = &problem.error.hint {
+                say!("  hint: {hint}");
+            }
         }
         Ok(())
     }
@@ -651,7 +675,15 @@ impl Session {
         for warning in &reply.warnings {
             say!("warning: {warning}");
         }
+        if let Some(backup) = &reply.backup {
+            say!("the file before this change: {}", backup.display());
+        }
         Ok(())
+    }
+
+    /// After the ids started again. On standard error, so that a reader of JSON lines goes on.
+    fn say_restarted(&self) {
+        eprintln!("note: the message ids started again, so messages may be missing here");
     }
 
     fn model(&mut self, request: Request) -> Outcome {
@@ -678,6 +710,9 @@ impl Session {
                 for message in reply.messages.iter().filter(wanted) {
                     self.print_message(message)?;
                 }
+                if reply.ids_restarted {
+                    self.say_restarted();
+                }
                 since = Some(reply.next_since_id);
                 if !reply.has_more {
                     break;
@@ -696,6 +731,9 @@ impl Session {
             };
             let reply = self.request(Request::WaitForMessages(query))?;
             let reply = WaitReply::try_from(reply)?;
+            if reply.ids_restarted {
+                self.say_restarted();
+            }
             for message in &reply.messages {
                 self.print_message(message)?;
             }
@@ -717,11 +755,15 @@ impl Session {
         };
         match message.kind {
             MessageKind::Speech => {
-                let unclear = if message.unclear { " (unclear)" } else { "" };
+                let unclear = if message.unclear && !message.not_understood() {
+                    " (unclear)"
+                } else {
+                    ""
+                };
                 say!(
                     "{time} {mark} {}: {}{unclear}",
                     message.sender,
-                    message.text
+                    message.readable_text()
                 );
             }
             MessageKind::System => say!("{time} - {}: {}", message.sender, message.text),

@@ -4,9 +4,11 @@ mod support;
 
 use opencomm_control::Client;
 use opencomm_core::{
-    api::{ErrorCode, Request, UpdateConfig, WaitQuery},
+    api::{ErrorCode, Request, SetAlertsMuted, UpdateConfig, WaitQuery, WaitReply},
     backend::AppBackend,
     config::{Config, McpAccess},
+    events::{CaptureEvent, DropReason},
+    model::LossCause,
     paths::AppPaths,
     status::{McpHttpState, Status},
 };
@@ -423,6 +425,193 @@ fn the_socket_survives_garbage_and_a_crash() {
 }
 
 #[test]
+fn idle_connections_do_not_use_up_the_http_server() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    // Some send nothing, some half a request.
+    let idle: Vec<_> = (0..100)
+        .map(|i| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            if i % 2 == 0 {
+                stream.write_all(b"POST /mcp HTTP/1.1\r\nHost: ").unwrap();
+            }
+            stream
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    // The rest of the app is not disturbed.
+    let mut client = Client::connect(&app.paths).unwrap();
+    client
+        .call(&Request::GetStatus, Duration::from_secs(5))
+        .unwrap();
+    // They are closed in two rounds of ten seconds, and the next client gets its answer.
+    let begin = Instant::now();
+    Http::new(&app, port).call("get_status", json!({}));
+    let waited = begin.elapsed();
+    assert!((5..25).contains(&waited.as_secs()), "{waited:?}");
+    for mut stream in idle {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut rest = Vec::new();
+        // Closed, perhaps with an answer. Still open would be a timeout.
+        if let Err(e) = stream.read_to_end(&mut rest) {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
+        }
+    }
+    app.stop();
+}
+
+#[test]
+fn a_crowd_of_long_polls_gets_one_message_without_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, _) = start(home.path());
+    app.set_up();
+    let paths = &app.paths;
+    std::thread::scope(|scope| {
+        let polls: Vec<_> = (0..96)
+            .map(|_| {
+                scope.spawn(move || {
+                    let wait = Request::WaitForMessages(WaitQuery {
+                        since_id: Some(0),
+                        timeout_s: Some(20),
+                        ..Default::default()
+                    });
+                    let mut client = Client::connect(paths)?;
+                    WaitReply::try_from(client.call(&wait, Duration::from_secs(30))?)
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(1));
+        // The command line still gets a connection, and one poll too many a clear answer.
+        let mut client = Client::connect(paths).unwrap();
+        client
+            .call(&Request::GetStatus, Duration::from_secs(5))
+            .unwrap();
+        let one_more = Request::WaitForMessages(WaitQuery::default());
+        let error = client.call(&one_more, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+        let said = Instant::now();
+        app.engine.say(channel(1), "FOH, copy?");
+        for poll in polls {
+            let reply = poll.join().unwrap().unwrap();
+            assert_eq!(reply.messages.len(), 1);
+        }
+        assert!(said.elapsed() < Duration::from_secs(5));
+    });
+
+    // The controller is busy for a moment, so all of them wait in front of it at the same time.
+    let blocked = app.capture.calls.lock().unwrap();
+    let stop = app.handle.request(Request::StopCapture);
+    std::thread::scope(|scope| {
+        let polls: Vec<_> = (0..90)
+            .map(|_| {
+                scope.spawn(move || {
+                    let wait = Request::WaitForMessages(WaitQuery {
+                        since_id: Some(0),
+                        timeout_s: Some(5),
+                        ..Default::default()
+                    });
+                    Client::connect(paths)?.call(&wait, Duration::from_secs(20))
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(1));
+        // There is still room for others in the queue.
+        let status = app.handle.request(Request::GetStatus);
+        drop(blocked);
+        status.wait_blocking().unwrap();
+        for poll in polls {
+            poll.join().unwrap().unwrap();
+        }
+    });
+    stop.wait_blocking().unwrap();
+    app.stop();
+}
+
+#[test]
+fn silent_socket_connections_do_not_lock_out_the_command_line() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, _) = start(home.path());
+    let path = app.paths.socket_file().unwrap();
+    let mut silent: Vec<_> = (0..128)
+        .map(|_| UnixStream::connect(&path).unwrap())
+        .collect();
+    silent[0].write_all(b"{\"client\":").unwrap();
+    // As long as the command line waits.
+    let mut client = Client::connect(&app.paths).unwrap();
+    client
+        .call(&Request::GetStatus, Duration::from_secs(15))
+        .unwrap();
+    for mut stream in silent {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(stream.read(&mut [0; 16]).unwrap(), 0);
+    }
+    app.stop();
+}
+
+#[test]
+fn a_client_that_is_gone_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, _) = start(home.path());
+    for _ in 0..20 {
+        let mut stream = UnixStream::connect(app.paths.socket_file().unwrap()).unwrap();
+        stream
+            .write_all(b"{\"client\":\"cli\",\"request\":{\"cmd\":\"set_alerts_muted\",\"args\":{\"muted\":true}}}\n")
+            .unwrap();
+        drop(stream);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!app.handle.config().alerts.muted);
+    // The same request of a client that waits for the answer.
+    let mut client = Client::connect(&app.paths).unwrap();
+    let mute = Request::SetAlertsMuted(SetAlertsMuted { muted: true });
+    client.call(&mute, Duration::from_secs(5)).unwrap();
+    assert!(app.handle.config().alerts.muted);
+    app.stop();
+}
+
+#[test]
+fn an_agent_cannot_change_its_own_limits() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    let http = Http::new(&app, port);
+    let before = app.status().config_revision;
+    for patch in [
+        json!({ "mcp": { "require_token": false } }),
+        json!({ "mcp": { "access": "read_only" }, "vad": { "sensitivity": 70 } }),
+        json!({ "mcp": { "enabled": false, "port": free_port() } }),
+    ] {
+        let result = http.call("update_config", json!({ "patch": patch }));
+        let text = error_text(&result);
+        assert!(text.starts_with("read_only"), "{text}");
+        assert!(text.contains("nothing was changed") && text.contains("opencomm config set"));
+        assert_eq!(app.status().config_revision, before);
+    }
+    app.stop();
+
+    // The port is allowed, also inside a larger patch, and the bridge has the same rule.
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    let new = free_port();
+    let patch = json!({ "mcp": { "port": new }, "vad": { "sensitivity": 70 } });
+    let result = Http::new(&app, port).call("update_config", json!({ "patch": patch }));
+    assert_eq!(result["structuredContent"]["applied"], true, "{result}");
+    listening(&app, new);
+    let mut stream = UnixStream::connect(app.paths.socket_file().unwrap()).unwrap();
+    stream
+        .write_all(b"{\"client\":\"mcp\",\"request\":{\"cmd\":\"update_config\",\"args\":{\"patch\":{\"mcp\":{\"enabled\":false}}}}}\n")
+        .unwrap();
+    let mut answer = [0; 4096];
+    let n = stream.read(&mut answer).unwrap();
+    let answer = String::from_utf8_lossy(&answer[..n]).into_owned();
+    assert!(answer.contains("read_only"), "{answer}");
+    app.stop();
+}
+
+#[test]
 fn a_socket_path_that_is_too_long_is_reported() {
     let home = tempfile::tempdir().unwrap();
     let long = home.path().join("x".repeat(100));
@@ -501,5 +690,123 @@ fn an_edit_by_hand_is_applied_and_a_bad_one_is_not() {
             .contains("# my show")
     );
     assert_ne!(*app.handle.config(), Config::default());
+    app.stop();
+}
+
+/// As much of JSON Schema as the output schemas of the tools use. An unknown keyword is an error, so
+/// that nothing passes unseen.
+fn validate(root: &Value, schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    let Some(schema) = schema.as_object() else {
+        return Ok(());
+    };
+    let wrong = |what: &str| Err(format!("{path}: {what}: {value}"));
+    let is = |name: &str| match name {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        _ => false,
+    };
+    let any = |list: &Value| {
+        let mut list = list.as_array().unwrap().iter();
+        list.any(|s| validate(root, s, value, path).is_ok())
+    };
+    for (key, rule) in schema {
+        match key.as_str() {
+            "$ref" => {
+                let at = rule.as_str().unwrap().trim_start_matches('#');
+                validate(root, root.pointer(at).unwrap(), value, path)?;
+            }
+            "type" => {
+                let fits = match rule {
+                    Value::Array(names) => names.iter().any(|n| is(n.as_str().unwrap())),
+                    name => is(name.as_str().unwrap()),
+                };
+                if !fits {
+                    return wrong(&format!("not {rule}"));
+                }
+            }
+            "enum" if !rule.as_array().unwrap().contains(value) => return wrong("not in enum"),
+            "const" if rule != value => return wrong("not the constant"),
+            "anyOf" | "oneOf" if !any(rule) => return wrong("fits nothing"),
+            "allOf" => {
+                for part in rule.as_array().unwrap() {
+                    validate(root, part, value, path)?;
+                }
+            }
+            "minimum" if value.as_f64() < rule.as_f64() => return wrong("too small"),
+            "maximum" if value.as_f64().is_some_and(|v| Some(v) > rule.as_f64()) => {
+                return wrong("too large");
+            }
+            "required" => {
+                for name in rule.as_array().unwrap() {
+                    if value.get(name.as_str().unwrap()).is_none() {
+                        return wrong(&format!("{name} is missing"));
+                    }
+                }
+            }
+            "properties" => {
+                for (name, part) in rule.as_object().unwrap() {
+                    if let Some(value) = value.get(name) {
+                        validate(root, part, value, &format!("{path}.{name}"))?;
+                    }
+                }
+            }
+            "additionalProperties" if *rule == json!(true) => {}
+            "items" => {
+                for (i, value) in value.as_array().into_iter().flatten().enumerate() {
+                    validate(root, rule, value, &format!("{path}[{i}]"))?;
+                }
+            }
+            "enum" | "const" | "anyOf" | "oneOf" | "minimum" | "maximum" | "$schema" | "$defs"
+            | "title" | "description" | "default" | "format" | "examples" => {}
+            other => return Err(format!("{path}: this test does not know {other}")),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_answers_fit_the_schemas_that_the_tools_promise() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    let http = Http::new(&app, port);
+    app.set_up();
+    app.ask(Request::StartCapture).unwrap();
+    app.capture.send(CaptureEvent::AudioLost {
+        cause: LossCause::Paused,
+        lost_ms: 1200,
+        at: chrono::Utc::now(),
+    });
+    app.engine.drop_speech(channel(1), DropReason::TooLate);
+    app.engine.say(channel(1), "FOH, sube monitores");
+    app.engine.say_unclear(channel(2), "");
+    app.capture.get_stuck();
+    until("all messages", || app.status().last_message_id == 5);
+
+    let tools = http.rpc("tools/list", json!({}));
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    for (name, arguments) in [
+        ("get_status", json!({})),
+        ("get_transcript", json!({ "since_id": 0 })),
+        ("get_transcript", json!({ "since_id": 900 })),
+        ("wait_for_messages", json!({ "since_id": 0 })),
+        ("wait_for_messages", json!({ "timeout_s": 0 })),
+        ("wait_for_messages", json!({ "since_id": 900 })),
+        (
+            "update_config",
+            json!({ "patch": { "input": { "device": null } } }),
+        ),
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let schema = &tool["outputSchema"];
+        let answer = http.call(name, arguments);
+        let answer = &answer["structuredContent"];
+        assert!(answer.is_object(), "{name}: {answer}");
+        validate(schema, schema, answer, name).unwrap();
+    }
     app.stop();
 }
