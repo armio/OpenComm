@@ -3,9 +3,9 @@
 
     scripts/smoke.py BINARY                       without a window, on a tone in a WAV file
     scripts/smoke.py BINARY --window PICTURE      the window with invented messages, 10 s
-    scripts/smoke.py BINARY --model ID --speech WAV [--models DIR]
+    scripts/smoke.py BINARY --model ID --speech WAV [--models DIR] [--expect WORD]
                                                   a real transcription. Downloads the model, or
-                                                  takes the files in DIR
+                                                  takes the files in DIR. WORD must be in the text
 
 Every run has its own temporary OPENCOMM_HOME. Every wait has a limit, and nothing here needs a
 sound card, a permission or a person. When a check fails, the status and the log are printed.
@@ -128,25 +128,29 @@ def tone_checks(app):
     check(status["mcp_http"]["state"] == "listening", "the MCP server listens", status["mcp_http"])
 
 
-def speech_checks(app, model):
+def speech_checks(app, model, words):
     app.wait("the command line gets a status", 60, lambda s: True)
     if not any((app.home / "models").glob("*.gguf")):
         code, answer = app.cli("models", "download", model)
         check(code == 0, "the download starts", answer)
     status = app.wait("the model is loaded", 900, lambda s: s["model"]["state"] == "ready")
     print(f"      model: {json.dumps(status['model'])}")
-    speech, end = [], time.monotonic() + 180
-    while not any(m["text"] for m in speech) and time.monotonic() < end:
+    speech, text, end = [], "", time.monotonic() + 180
+    # The words can be in different messages. A model that hears something else gives a text too.
+    while not (text and all(w.lower() in text for w in words)) and time.monotonic() < end:
         code, answer = app.cli("transcript")
         if code != 0:
             raise Failed(f"the transcript: {answer}")
         # One message per line.
         messages = [json.loads(line) for line in answer.splitlines()]
         speech = [m for m in messages if m["kind"] == "speech"]
+        text = " ".join(m["text"] for m in speech).strip().lower()
         time.sleep(3)
     for message in speech:
         print(f"      {message['latency_ms']} ms: {message['text']}")
-    check(any(m["text"] for m in speech), "speech became text", answer)
+    check(text, "speech became text", answer)
+    for word in words:
+        check(word.lower() in text, f"the text has the word {word}", text)
 
 
 def headless(options):
@@ -164,7 +168,7 @@ def headless(options):
                 (home / "models" / file.name).symlink_to(file.resolve())
         app = App(options.binary, home, Path(wav).resolve(), options.port, options.model)
         if options.model:
-            speech_checks(app, options.model)
+            speech_checks(app, options.model, options.expect)
         else:
             tone_checks(app)
         code = app.stop()
@@ -222,6 +226,7 @@ def main():
     parser.add_argument("--window", type=Path, metavar="PICTURE")
     parser.add_argument("--model", help="model id; needs --speech")
     parser.add_argument("--speech", type=Path, metavar="WAV", help="speech on channel 1")
+    parser.add_argument("--expect", action="append", default=[], metavar="WORD")
     parser.add_argument("--models", type=Path, help="folder with model files")
     parser.add_argument("--port", type=int, default=47933, help="for the MCP server")
     options = parser.parse_args()

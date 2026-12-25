@@ -31,9 +31,10 @@ jobs:
             "Standby lights cue forty two. Audio, please check the wireless microphone. Go."
           afinfo speech.wav
 
-      # Prints the text and the model status, which names the processor or the graphics processor.
+      # Prints the text and the model status, which names the processor or the graphics processor. Two
+      # words of the sentence must be in the text.
       - name: Transcribe it
         timeout-minutes: 30
         run: |
           scripts/smoke.py dist/OpenComm.app/Contents/MacOS/opencomm --model cohere-nano \
-            --speech speech.wav
+            --speech speech.wav --expect lights --expect microphone

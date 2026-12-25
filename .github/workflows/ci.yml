@@ -64,21 +64,19 @@ jobs:
           cargo test --workspace --locked --no-fail-fast -- --show-output 2>&1 | tee test.log
 
       # A skipped test counts as passed. This says which ones they are, for example those that need a
-      # model, and what the tests with a real CoreAudio device did.
+      # model, and what the tests with a real CoreAudio device did. It fails when they had no input or
+      # no output to test, because then nothing shows that the app leaves the settings alone.
       - name: Skipped tests and tests of the audio devices
         run: |
-          {
-            echo "### Skipped tests"
-            grep -h 'skipped:' test.log | sort | uniq -c || true
-            echo "### Tests of macOS audio"
-            grep -hE '^test .*(coreaudio|auhal|macos).* \.\.\. ' test.log || echo "none ran"
-            echo "### Settings of the devices before and after (input, then output)"
-            grep -h '\[read-only input\]' test.log || echo "no input was tested"
-            grep -hE '^coreaudio:.*: ' test.log || echo "no output was tested"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          set -o pipefail
+          scripts/test-evidence.sh test.log --mac | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # The probe also ends well when it finds no input, so look at what it says.
       - name: Probe paths and audio inputs
-        run: cargo run --locked -p opencomm -- --probe
+        run: |
+          set -o pipefail
+          cargo run --locked -p opencomm -- --probe | tee probe.txt
+          grep -qE '^ *[1-9][0-9]* input device' probe.txt
 
       - name: App bundle and disk image
         run: |
@@ -87,7 +85,10 @@ jobs:
           find dist -type f -exec ls -l {} +
 
       - name: Probe from the bundle
-        run: dist/OpenComm.app/Contents/MacOS/opencomm --probe
+        run: |
+          set -o pipefail
+          dist/OpenComm.app/Contents/MacOS/opencomm --probe | tee probe.txt
+          grep -qE '^ *[1-9][0-9]* input device' probe.txt
 
       # Without a window, on a tone in a WAV file: status over the command line, meters, MCP server,
       # clean stop. The script has its own time limits and prints the log.
@@ -194,7 +195,14 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked -- --show-output 2>&1 | tee test.log
+
+      - name: Skipped tests
+        run: |
+          set -o pipefail
+          scripts/test-evidence.sh test.log | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -204,10 +212,16 @@ jobs:
         run: scripts/check-mac.sh clippy
 
       - name: Third-party notices are up to date
-        run: scripts/notices.py --check
+        run: |
+          scripts/test-notices.py
+          scripts/notices.py --check
 
+      # A runner has no sound card. The list must work all the same.
       - name: Probe paths and audio inputs
-        run: cargo run --locked -p opencomm -- --probe
+        run: |
+          set -o pipefail
+          cargo run --locked -p opencomm -- --probe | tee probe.txt
+          grep -qE '^ *[0-9]+ input device' probe.txt
 
       - name: Run the app without a window
         timeout-minutes: 5

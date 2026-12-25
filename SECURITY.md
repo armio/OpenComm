@@ -5,7 +5,7 @@ privately.
 
 ## Report a problem
 
-Open the "Security" tab of the [repository](https://github.com/armio/opencomm/security) and choose
+Open the "Security" tab of the [repository](https://github.com/armio/OpenComm/security) and choose
 "Report a vulnerability". Only the maintainers can read the report.
 
 There is no release yet, so only the newest state of the main branch is supported.

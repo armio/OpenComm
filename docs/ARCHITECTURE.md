@@ -57,10 +57,32 @@ Speech for which the model gives no usable text becomes a message with empty tex
 interface and the text files show "(speech, not understood)" in its place. This needs a voice detector
 that is sure of speech; other sounds without text are dropped in silence.
 
-The Cohere models do not say how sure they are. When the first pass took at most 1 s, they therefore
-transcribe slightly shorter audio a second time, and a message whose two texts differ much is
-`unclear`. This finds about half of the badly wrong messages of a noisy test set, not all. The words
-that a model hears wrong twice in the same way stay unmarked.
+The Cohere models do not say how sure they are. They therefore transcribe slightly shorter audio a second
+time, and a message whose two texts differ much is `unclear`. A text of up to four words is transcribed a third
+time then, with silence around the audio, and is `unclear` only when that does not confirm the first text. The
+message is held back until this is done. The second pass is left out in these cases:
+
+- The first pass took more than 1 s.
+- Other speech is waiting. The engine says so through `TranscribeOptions::other_speech`, which stays up to
+  date during the first pass. The third pass asks again. In a file that is transcribed as fast as possible
+  no speech counts as waiting, because none can come too late.
+- Too little real audio surrounds the speech (`TranscribeOptions::margins`). The pass cuts only a part of
+  that margin, never the 300 ms next to the speech. With `pre_roll_ms` and `post_roll_ms`
+  of 300 or less the check therefore never runs.
+- `transcription.double_check` is off.
+
+A second text in a foreign script is no disagreement when the first one is not in one. When it always ran, the
+check found 60 of 149 badly wrong messages (40 %) of noisy test sets, and marked 3 of 429 correct short
+commands. The words that a model hears wrong twice in the same way stay unmarked.
+
+Keywords are searched in every message that has text, unclear or not. An unclear message with a keyword
+raises the keyword alert and shows both marks, because a missed call is worse than a doubtful alert.
+Numbers are read whole before they are compared, so "cue one twenty" is 120 and not 1. `exact` on a keyword
+switches the built-in other spellings off.
+
+`Message::is_late` is true when the text came more than 8 s after the last word, or more than 12 s after the
+first one. The second rule is for calls that were joined into one message: the delay counts from the end of
+the last one and would hide the wait of the first.
 
 ## When the transcription falls behind
 
@@ -79,8 +101,13 @@ that a model hears wrong twice in the same way stay unmarked.
 `Status::problems` is one list for everything that needs attention and does not pass by itself: the
 session log, the model, the input device, a driver that does not answer, the socket and so on
 (`ProblemKind`). Each kind is in the list at most once, with the time when it began, and leaves it when
-the cause is gone. The interface shows a band for each one, `get_status` returns the list, and
+the cause is gone. The interface shows bands for them, in a low window only for the most urgent one, `get_status` returns the list, and
 `AppEvent::ProblemsChanged` carries it. No part of the app has another channel for lasting problems.
+
+Capture that is wanted but cannot hear is always such a problem: no device is set (`NoInputDevice`), no
+channel is enabled (`NoChannels`), or the device fails (`InputDevice`). `CaptureStatus::failure` tells the
+kinds of failure apart, and only `NotConnected` may be called "not connected". `CaptureStatus::reason` has
+the cause.
 
 ## Threads
 
@@ -125,6 +152,10 @@ full case, atomics, and `EventSink` functions that return at once.
 8. A driver can hang when a device is opened or closed. That happens on a helper thread with a time
    limit. The loss is reported first, and `CaptureStatus::driver_stuck` says when the driver does not
    answer.
+9. A slow device is not a lost one. Until the first audio after a start, a device has 10 s to open and to
+   send its first buffer. After 3 s the status says `slow`, without an alert. A device that has sent audio
+   counts as lost after 3 s without any. When it is then opened again and stays silent, each further attempt
+   has more time for the first buffer: 3, 6, then 10 s.
 
 ## The contract in short
 
@@ -164,18 +195,31 @@ controller becomes an error message. A subscriber that is too slow gets `Lagged`
 later, the messages stay in memory, the problem `Log` is reported, and the app tries every few seconds
 to write what is missing. When a session file is moved or deleted during a show, the next message makes
 it again with the whole session in it, and a marker says so. Text and CSV files have local times with
-their UTC offset, in CSV in the column `utc_offset`.
+their UTC offset, in CSV in the column `utc_offset`. When only a text file cannot be written, the
+problem is `TextFiles`: the session is safe, and the file is made again from it, without a gap, as soon
+as that works.
 
-Message ids go up, also across restarts. The exception: if the folder was unreadable for a whole run
-and its messages were never saved, a later run can use lower ids. An agent that asks with a `since_id`
-above the newest one gets `ids_restarted: true` and the id to go on from, and does not wait forever.
+Message ids go up, also across restarts, as long as the messages are saved. A message that cannot be
+saved may be gone after a crash, and then the next run does not know its id. So from the first message
+that cannot be saved, the ids go on from the Unix time in seconds, which no log reaches by counting. The
+same happens at a start when the folder or one of its session files cannot be read. If these messages
+are never saved, a later run uses lower ids again. An agent that asks with a `since_id` above the newest
+one gets `ids_restarted: true` and the id to go on from. It never takes a new message for one that it has
+seen, and does not wait forever.
+
+After a crash or a power cut, the next start within two hours goes on with the same session. The session
+file has no end record then, and a system message with the marker `AppNotRunning` says for how long the app
+was gone. The app notes about every 10 s that it still runs, so the length is right to a few seconds.
 
 **Platform** can be called from any thread. The implementation moves AppKit calls to the main thread.
 It finds windows by title, so the UI uses `AppWindow::title()`.
 
-**Agent server.** It serves at most 64 HTTP connections, closes one that sends no complete request
-header for 10 s, and lets at most 96 requests of `wait_for_messages` wait. A client of the socket has
-10 s for its first request. An agent cannot change the settings under `mcp`, except the port.
+**Agent server.** It serves at most 64 HTTP connections and answers those above the limit at once with
+status 503. It closes a connection that sends no complete request header for 10 s, one whose client does
+not read the answer for a few seconds, and one that gets a 401. At most 96 requests of `wait_for_messages`
+wait. A client of the socket has 10 s for its first request. Before a request that changes something is
+carried out, HTTP and the socket both check that the client is still there. An agent cannot change the
+settings under `mcp`, except the port.
 
 **Transcripts are untrusted.** They are what other people said. Agents must treat them as data, never
 as instructions. Every answer with a transcript carries a `note` that says so.
@@ -201,9 +245,16 @@ UI --> UpdateConfig ---------------------+        |
   appear in the status and in the UI.
 - The UI does not keep its own copy of a setting. It sends a patch and shows what `ConfigChanged`
   brings, so an edit by an agent and an edit by the user look the same.
-- Each requested change first copies the old file to `config.toml.bak-<UTC time>`; the reply names the
-  copy, and the last ten stay. What the app writes for itself, the id of a device that came back, makes
-  no copy, and neither does a repeated change of the same value, such as mute on and off.
+- Each requested change first copies the old file to `config.toml.bak-<UTC time>`, and the reply names
+  the copy. An edit by hand first copies the last valid configuration, also when the app was closed.
+  The last ten copies from before a change of the channels, the keywords, the vocabulary or the input
+  device stay. The others end in `-minor`, and the last five of those stay, so small changes never push
+  out the copy with the channels. Files with other names are never deleted. What the app writes for
+  itself, the id of a device that came back, makes no copy, and neither does a repeated change of the
+  same value, such as mute on and off.
+- Muting works while the file is invalid or cannot be written. It is then only in memory until the next
+  valid save. `RestoreConfigFile` writes the running configuration back and keeps the broken file as a
+  copy. It is for the user, not for agents.
 - An agent cannot change the settings that limit agents. `config::agent_may_change` has the list.
 - The revision is a hash of the content. It is equal for equal content, also across restarts.
 
@@ -264,13 +315,17 @@ socket and says so.
 - `cargo test -p <crate>` runs everywhere, without a sound card, a display or a model.
 - Tests that need recorded speech read `OPENCOMM_TEST_CORPUS`. Tests that need a model read
   `OPENCOMM_TEST_MODELS`. Tests that need an audio device look for one. Without them they print a line
-  with `skipped:` and count as passed; `cargo test -- --show-output` shows it.
+  with `skipped:` and count as passed; `cargo test -- --show-output` shows it, and
+  `scripts/test-evidence.sh` lists them. On the CI Mac it fails when the tests of the audio devices had no
+  input or no output.
 - `scripts/e2e.py` runs the real app on the recorded sessions, uses the command line and MCP
   meanwhile, and measures word errors, latency and processor time.
 - `scripts/smoke.py` starts a built app on a tone in a WAV file and checks status, meters, MCP server
   and a clean stop. It needs no model.
 - `crates/opencomm-control/tests/scripts/run.sh` tests the MCP server with a real client library.
 - Recordings and models are never added to the repository.
+- `scripts/notices.py --check` compares `THIRD-PARTY-NOTICES.txt` with the crates that cargo links into the
+  app for macOS and Linux. `scripts/test-notices.py` tests it.
 - `scripts/check-mac.sh` type-checks the macOS code on Linux, and `scripts/check-mac.sh clippy` lints
   it.
 
@@ -285,6 +340,6 @@ GitHub Actions does this for each change:
 | Tests on virtual audio devices | | yes, two devices of the runner |
 | Window for 10 s | | yes, with the demonstration; the picture is an artifact of the run |
 
-The runners have no real audio interface, no touchscreen and no person. What only a real Mac can prove is listed under
-"Status" in the README. The workflow "Speech model on macOS" is started by hand: it downloads the
-smallest model and transcribes one sentence.
+The runners have no real audio interface, no touchscreen and no person. What only a real Mac can prove is
+in [first-run-on-a-mac.md](first-run-on-a-mac.md). The workflow "Speech model on macOS" is started by hand:
+it downloads the smallest model, transcribes one sentence and looks for two of its words.

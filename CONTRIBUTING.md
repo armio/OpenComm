@@ -25,7 +25,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 scripts/check-mac.sh clippy         # the macOS code, on Linux too
 scripts/test-bundle.sh              # when you change packaging
-scripts/notices.py                  # when Cargo.lock changes; commit the new file
+scripts/notices.py                  # when Cargo.lock or a feature changes; commit the new file
 ```
 
 - Fix a bug together with a test that fails without the fix.
@@ -36,6 +36,8 @@ scripts/notices.py                  # when Cargo.lock changes; commit the new fi
 - The interface works with a finger: targets of at least 44 by 44 px, 8 px apart, and nothing that
   needs a keyboard, a right click, a double click, hovering or dragging.
 - Say in the pull request what you tried on a real Mac, and what you did not.
+  [docs/first-run-on-a-mac.md](docs/first-run-on-a-mac.md) is a list of checks for it. Nobody has done them
+  yet, and a report of only one helps.
 
 ## Tests with recorded speech and models
 
@@ -73,7 +75,8 @@ When you change a tool, a key of the configuration or an error, change
 There has been no release. CI builds only for Apple Silicon and signs ad hoc, which is good enough for
 testing: other Macs block the app until the user allows it. No step below has been tried.
 
-1. Check on a real Mac what the README lists as unproven, and correct the README.
+1. Do the checks in [docs/first-run-on-a-mac.md](docs/first-run-on-a-mac.md) on a real Mac, and correct the
+   README where it says that something is unproven.
 2. Set the version in `Cargo.toml` under `[workspace.package]`, run `cargo check` so that
    `Cargo.lock` follows, run `scripts/notices.py`, and give the section "Unreleased" in
    [CHANGELOG.md](CHANGELOG.md) its version and date.

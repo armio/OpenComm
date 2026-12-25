@@ -16,12 +16,13 @@ Spanish and English, and shows it as a chat log you can glance at while mixing.
 ## Status
 
 Early development. **Nobody has run it on a real Mac with an audio interface, Dante or a touchscreen
-yet. Do not depend on it in a show.**
+yet. Do not depend on it in a show.** If you are the first one, [this checklist](docs/first-run-on-a-mac.md)
+says what to try, what to expect and what to report.
 
 | Where | What is checked |
 |---|---|
 | Linux | The whole path from a recording to the log with the real speech models, the interface, and all automatic tests |
-| Mac in continuous integration (Apple Silicon, virtual audio devices, no person) | Each change is built and tested. The app bundle starts without a window, plays a WAV file, answers on the command line and stops. Its window opens for 10 seconds with the demonstration. The [CI runs](https://github.com/armio/opencomm/actions/workflows/ci.yml) show whether that passes at the moment |
+| Mac in continuous integration (Apple Silicon, virtual audio devices, no person) | Each pull request and each change of main is built and tested. The app bundle starts without a window, plays a WAV file, answers on the command line and stops. Its window opens for 10 seconds with the demonstration. The [CI runs](https://github.com/armio/OpenComm/actions/workflows/ci.yml) show whether that passes at the moment |
 | A real Mac | Nothing yet: no audio interface, Dante Virtual Soundcard, touchscreen, notifications, or speed of the models |
 | Intel Mac | Nothing. `scripts/bundle-macos.sh --universal` exists, but no Intel build has been tried |
 
@@ -47,10 +48,11 @@ delete them.
 
 ## Download
 
-There is no release yet. Every successful CI run keeps a disk image for 30 days:
+There is no release yet. Every successful CI run of a pull request or of main keeps a disk image for 30
+days. A branch without a pull request has no run.
 
 1. Sign in to GitHub and open the
-   [CI runs](https://github.com/armio/opencomm/actions/workflows/ci.yml). Choose the newest one with a
+   [CI runs](https://github.com/armio/OpenComm/actions/workflows/ci.yml). Choose the newest one with a
    green check mark.
 2. Under "Artifacts", download `OpenComm-macOS-Apple-Silicon-...` and open the zip file. The disk
    image is inside. It needs Apple Silicon and macOS 14.2 or newer.
@@ -100,9 +102,23 @@ cargo run --release -p opencomm -- --help                  # all commands
 a short path, because the control socket is inside.
 
 The first time, choose an input, choose and name the channels, and download a speech model in the
-settings. The configuration is in `~/Library/Application Support/OpenComm/config.toml`. You can edit
-it while the app runs. A change by an agent, the command line or the settings first copies the old
-file; the last ten copies are beside it, as `config.toml.bak-` and the time.
+settings.
+
+### The configuration file
+
+The configuration is in `~/Library/Application Support/OpenComm/config.toml`. You can edit it while the
+app runs, and the app reads it again when you save.
+
+- **Copies.** Before a change by you, an agent, the command line or the settings, the old file is copied
+  to `config.toml.bak-` and the time, in the same folder. The last ten copies from before a change of
+  channels, keywords, vocabulary or the input device stay, and the last five others, which end in `-minor`.
+  To go back, copy one over `config.toml`.
+- **A file with an error** does not stop the app. The last valid settings stay active, and the window shows
+  the line. You can still mute the alerts; that is saved with the next valid file. The notice has a button
+  that writes the running settings back and keeps the broken file as a copy. `opencomm config restore`
+  does the same.
+- **A file that lost its end** can still be valid, and then it counts: channels that are not in it are gone.
+  If none is left while OpenComm should listen, it says so. The copy from before has them.
 
 ### Dante
 
@@ -125,6 +141,17 @@ If more people talk than the computer can transcribe in time, OpenComm says so, 
 waited longer than `transcription.max_wait_s` (12 s), and puts a line in the log for what is missing.
 A faster model helps.
 
+A message has the tag "Late" when its text came more than 8 s after its last word, or more than 12 s after
+its first word. Then it is an old call, not a new one. Several calls in a row on one channel can become one
+message, and the first of them waits for the last.
+
+### When the log cannot be saved
+
+If the disk is full or the folder cannot be written, OpenComm says so, keeps the messages in memory and
+saves them as soon as it can. Until then they are lost if the app closes. From the first such message, the
+message ids go on from a much higher number, so that an agent does not mistake later messages for old ones.
+After a crash the session goes on, with a line that says for how long OpenComm was not running.
+
 ## Speech models
 
 The app downloads a model from [Hugging Face](https://huggingface.co/handy-computer) when you ask for
@@ -144,18 +171,21 @@ Measured with the whole app on Linux (4 processor cores, 2 threads, no GPU), on 
 synthetic voices and a few human ones: 48 utterances in Spanish, English and both, up to three
 people at the same time, on 2, 4 and 16 channels.
 
-| Model | Wrong words | Median delay after the speech | Memory |
-|---|---|---|---|
-| Cohere Transcribe 2.0 | 3.4 % | 2.8 s | 1.4 GB |
-| Parakeet Ultra | 4.4 % | 1.6 s | 1.2 GB |
-| Cohere Transcribe 2.0 Nano | 4.9 % | 2.1 s | 0.6 GB |
+| Model | Wrong words | Delay after the last word of a message, median | Delay after the end of each utterance, median and longest | Memory |
+|---|---|---|---|---|
+| Cohere Transcribe 2.0 | 3.4 % | 2.8 s | 3.2 s, 9.5 s | 1.4 GB |
+| Parakeet Ultra | 4.4 % | 1.5 s | 1.8 s, 7.1 s | 1.2 GB |
+| Cohere Transcribe 2.0 Nano | 4.9 % | 1.9 s | 2.1 s, 6.5 s | 0.6 GB |
 
-The delay includes the 0.7 s of silence that ends a message. There are no measurements on a Mac yet.
+The delays include the 0.7 s of silence that ends a message. The second one is longer because several calls
+in a row can become one message, and the first call then waits until the last one ends. There are no
+measurements on a Mac yet.
 
-These recordings are clean, and a show is not. On a separate set of 546 clips with loud music, crowd,
-other voices and an intercom sound, the models got this many words wrong, as the average of eight
-kinds of noise. For the first model the 2.4 GB file was used; the 1.4 GB file that the app downloads
-was half a point worse in a smaller test.
+These recordings are clean, and a show is not. A separate set has 546 clips: 99 clean ones, and 447 with
+loud music, crowd, other voices or an intercom sound. The table gives the wrong words as the average of
+eight kinds of noise. The values of the first model are from its 2.4 GB file. The 1.4 GB file that the app
+downloads had 13.4 % wrong words in the same test, against 13.2 %. Before rounding, the difference is 0.1
+points (95 % interval from -0.4 to +0.7), so the test shows no difference between the two files.
 
 | Model | All | Sentences that mix both languages | Short commands exactly right |
 |---|---|---|---|
@@ -164,10 +194,19 @@ was half a point worse in a smaller test.
 | Cohere Transcribe 2.0 Nano | 19 % | 39 % | 57 % |
 
 Next to a crowd as loud as the voice, about half of the words are wrong, and the text can still look
-like a good sentence. OpenComm marks doubtful text as unclear. In tests with noisy clips that found
-about half of the badly wrong messages, and fewer on a slow computer, because it needs a second
-transcription. Short words are the hardest: "Go" can become "Yeah" without a mark. Confirm anything
-that matters on comms.
+like a good sentence. OpenComm marks doubtful text as unclear. The Cohere models do not say how sure they
+are, so for them the app transcribes a message a second time, with slightly shorter audio, and compares the
+two texts. When the texts of a message of up to four words differ, a third transcription decides. The message
+appears after this check. The check is left out when other speech is waiting, when the computer is slow, and
+when `vad.advanced` leaves too little audio around the speech. `transcription.double_check = false`, or the
+switch "Check doubtful text twice" under Speech in the settings, turns it off: messages come sooner, and fewer
+wrong ones are marked.
+
+In tests with 1256 clips, most of them noisy, the check found 60 of 149 badly wrong messages (40 %) when it
+always ran. On a slow or busy computer it finds fewer. By mistake it marked 3 of 429 correct short commands.
+Short words are the hardest: "Go" can become "Yeah" without a mark. Keywords raise their alert in
+unclear messages too, because a missed call is worse than a doubtful alert. Confirm anything that matters
+on comms.
 
 ## Development
 
