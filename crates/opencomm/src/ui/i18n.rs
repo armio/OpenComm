@@ -90,7 +90,7 @@ strings! {
     state_no_channel: "No channel on", "Sin canales";
     state_late_by: "Text is late: {} s", "Con retraso: {} s";
     state_slow: "Still opening", "Sigue abriendo";
-    slow_help: "Some devices take up to 10 s", "Hay equipos que tardan hasta 10 s";
+    slow_help: "Can take a while", "Puede tardar";
     state_reconnecting: "Reconnecting", "Reconectando";
     no_input_device: "No input chosen", "Sin entrada elegida";
     device_format: "{} · {} ch", "{} · {} can.";
@@ -194,6 +194,8 @@ strings! {
     open_system_settings: "Open System Settings", "Abrir Ajustes del Sistema";
     device_gone_title: "{} is not connected", "{} no está conectada";
     device_gone_now: "Connect it again. The app finds it by itself.", "Conéctala de nuevo. La app la encuentra sola.";
+    // The same port keeps the id, which is all that tells the two apart.
+    device_twin_now: "Two inputs have this name. Use the same port, or choose the input.", "Dos entradas tienen este nombre. Usa el mismo puerto o elige la entrada.";
     device_closed_title: "{} does not open", "{} no abre";
     device_closed_now: "OpenComm keeps trying. You can choose the input again.", "OpenComm sigue intentando. Puedes elegir la entrada de nuevo.";
     device_ambiguous_title: "Two inputs are named {}", "Dos entradas se llaman {}";
@@ -210,6 +212,7 @@ strings! {
     the_input: "The input", "La entrada";
     config_invalid_title: "config.toml has an error", "config.toml tiene un error";
     config_invalid_line: "Line {}: {}.", "Línea {}: {}.";
+    config_invalid_at: "Line {}.", "Línea {}.";
     config_invalid_key: "Setting {}.", "Ajuste {}.";
     config_invalid_more: "And {} more.", "Y {} más.";
     config_invalid_body: "The last valid settings stay active.", "Siguen activos los últimos ajustes válidos.";
@@ -775,6 +778,21 @@ mod tests {
         assert_eq!(cause(error, Work::Download, &EN), None);
         let error = ApiError::new(ErrorCode::DownloadFailed, "dns error: no such name");
         assert!(explain(&error, &EN).starts_with(EN.cause_network));
+    }
+
+    #[test]
+    fn an_error_in_the_whole_file_names_no_path() {
+        let told = |path: &str, line| {
+            let mut issue = opencomm_core::config::ConfigIssue::new(path, "TOML syntax: extra `=`");
+            issue.line = line;
+            let error = ApiError::new(ErrorCode::ConfigFileInvalid, "the file is not valid");
+            explain(&error.issues(vec![issue]), &EN)
+        };
+        assert_eq!(told(".", Some(19)), "line 19: TOML syntax: extra `=`");
+        assert_eq!(told(".", None), "TOML syntax: extra `=`");
+        // A path that says something stays.
+        let named = told("mcp.port", Some(4));
+        assert_eq!(named, "line 4: mcp.port: TOML syntax: extra `=`");
     }
 
     #[test]

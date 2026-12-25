@@ -77,9 +77,11 @@ fn hundredths(value: f64) -> f64 {
 pub fn missing_input(state: &AppState, s: &'static Strings) -> Option<(String, &'static str)> {
     let input = &state.config.input;
     let wanted = input.device.as_deref()?;
-    let found = state
-        .devices
-        .find_input_device(wanted, input.device_name.as_deref());
+    let found = state.devices.find_input_device(
+        wanted,
+        input.device_name.as_deref(),
+        input.device_name_shared,
+    );
     let why = match found {
         Ok(_) => return None,
         Err(error) if error.code == ErrorCode::DeviceAmbiguous => s.device_ambiguous,
@@ -662,8 +664,9 @@ impl SettingsView {
         let chosen = wanted
             .as_deref()
             .and_then(|wanted| {
-                let name = config.input.device_name.as_deref();
-                state.devices.find_input_device(wanted, name).ok()
+                let input = &config.input;
+                let (name, shared) = (input.device_name.as_deref(), input.device_name_shared);
+                state.devices.find_input_device(wanted, name, shared).ok()
             })
             .map(|d| d.id.clone());
         let running = state.capture.state.is_active();
@@ -687,7 +690,10 @@ impl SettingsView {
             );
             // Nothing else tells two of the same name apart.
             let inputs = state.devices.inputs.iter();
-            if inputs.filter(|d| d.name == device.name).count() > 1 {
+            // One of two may be the only one left, under the name of the one that is gone.
+            let twin = config.input.device_name_shared
+                && config.input.device_name.as_ref() == Some(&device.name);
+            if twin || inputs.filter(|d| d.name == device.name).count() > 1 {
                 details += &format!(" · {}", device.id);
             }
             let tapped = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
@@ -717,6 +723,13 @@ impl SettingsView {
         }
         let nothing = devices.is_empty();
         if let Some((name, why)) = missing_input(state, s) {
+            // The other one with this name can be in the list below.
+            let why = match &wanted {
+                Some(id) if config.input.device_name_shared && why == s.device_missing => {
+                    format!("{why} · {id}")
+                }
+                _ => why.into(),
+            };
             devices.insert(
                 0,
                 row()
@@ -1758,8 +1771,9 @@ impl ChannelGrid {
             .device
             .as_deref()
             .and_then(|id| {
-                let name = state.config.input.device_name.as_deref();
-                state.devices.find_input_device(id, name).ok()
+                let input = &state.config.input;
+                let (name, shared) = (input.device_name.as_deref(), input.device_name_shared);
+                state.devices.find_input_device(id, name, shared).ok()
             })
             .map(|d| d.channels);
         listed

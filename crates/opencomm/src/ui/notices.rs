@@ -92,7 +92,9 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
                 &[s.config_defaults_body]
             };
             for more in more {
-                body.push(' ');
+                if !body.is_empty() {
+                    body.push(' ');
+                }
                 body += more;
             }
             let now = if restorable {
@@ -184,6 +186,9 @@ fn content(notice: Notice, state: &AppState, cx: &App) -> Content {
             // Only one of them is about a cable, so the others must not send anybody to look for it.
             // And only one of them is about another program: the system said so.
             let (title, now, more) = match state.capture.failure {
+                Some(DeviceFailure::NotConnected) if state.config.input.device_name_shared => {
+                    (s.device_gone_title, s.device_twin_now, s.device_lost_body)
+                }
                 Some(DeviceFailure::NotConnected) => {
                     (s.device_gone_title, s.device_gone_now, s.device_lost_body)
                 }
@@ -350,15 +355,18 @@ fn issues_in_words(issues: &[ConfigIssue], s: &Strings) -> String {
     let Some(first) = issues.first() else {
         return String::new();
     };
-    let mut words = match first.line {
-        Some(line) => fill(
-            s.config_invalid_line,
-            &[&line.to_string(), first.path.as_str()],
-        ),
-        None => fill(s.config_invalid_key, &[first.path.as_str()]),
+    // "." is the whole document, for example after a syntax error. That is no place to look at.
+    let path = Some(first.path.as_str()).filter(|path| *path != ".");
+    let mut words = match (first.line, path) {
+        (Some(line), Some(path)) => fill(s.config_invalid_line, &[&line.to_string(), path]),
+        (Some(line), None) => fill(s.config_invalid_at, &[&line.to_string()]),
+        (None, Some(path)) => fill(s.config_invalid_key, &[path]),
+        (None, None) => String::new(),
     };
     if issues.len() > 1 {
-        words.push(' ');
+        if !words.is_empty() {
+            words.push(' ');
+        }
         words += &fill(s.config_invalid_more, &[&(issues.len() - 1).to_string()]);
     }
     words
@@ -566,7 +574,13 @@ pub fn headline(state: &AppState, short: bool, cx: &App) -> Headline {
             .filter(|_| short)
             .map_or(c.title, Into::into);
         return Headline {
-            tint: c.tint,
+            // A next step of the setup is green. Here it means that no text comes, and from a
+            // distance green looks like "Listening".
+            tint: if c.tint == theme::ACCENT {
+                theme::WARNING
+            } else {
+                c.tint
+            },
             text,
             wrong: true,
             mark: None,

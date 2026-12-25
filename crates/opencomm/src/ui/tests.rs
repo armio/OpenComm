@@ -6,7 +6,7 @@ use super::{
     log::tests::{channel, message, said, started},
     main_view::MainView,
     notices::Headline,
-    overlay::Overlay,
+    overlay::{self, Overlay},
     state::{AppState, CONFIRM_WINDOW, Confirm, Notice, Sheet, Tab, Toast, Weight},
     theme::Look,
 };
@@ -23,7 +23,7 @@ use opencomm_core::{
     events::{AlertLevel, AppEvent},
     model::{LossCause, MessageKind, SystemMarker},
     paths::AppPaths,
-    status::{CaptureState, DeviceFailure, ProblemKind, QueueStatus},
+    status::{CaptureState, DeviceFailure, ModelState, ProblemKind, QueueStatus},
 };
 use serde_json::{Value, json};
 use std::{
@@ -775,6 +775,28 @@ fn a_marker_with_a_channel_is_no_speech(cx: &mut TestAppContext) {
     });
     ui.cx.run_until_parked();
     assert_eq!(ui.missed(), 0);
+}
+
+/// A lost sentence with its cause is long, and both of its ends say something.
+#[gpui::test]
+fn a_long_marker_wraps_in_the_smallest_window(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    let mut lost = message(5000, None, "Audio was lost");
+    lost.kind = MessageKind::System;
+    lost.marker = Some(SystemMarker::AudioMissed);
+    lost.loss = Some(LossCause::Overrun);
+    lost.duration_ms = 5_604_200;
+    ui.backend.publish(AppEvent::Message {
+        message: Arc::new(lost),
+        utterance: None,
+    });
+    for (scale, width, height) in [(1.6, 760., 520.), (1.0, 1440., 900.)] {
+        ui.look("es", scale, size(px(width), px(height)));
+        ui.targets();
+        let marker = ui.cx.debug_bounds("marker").unwrap();
+        assert!(marker.left() >= px(0.), "{scale}: {marker:?}");
+        assert!(marker.right() <= px(width), "{scale}: {marker:?}");
+    }
 }
 
 #[gpui::test]
@@ -1798,6 +1820,11 @@ fn a_slow_start_of_the_input_looks_calm(cx: &mut TestAppContext) {
     assert_ne!(tint, super::theme::WARNING);
     assert_ne!(tint, super::theme::DANGER);
     assert_eq!((label, notices), ("Still opening", 0));
+    // How long it takes is not known, so no number may stand there.
+    for language in [super::i18n::Lang::En, super::i18n::Lang::Es] {
+        let hint = language.strings().slow_help;
+        assert!(!hint.contains(|c: char| c.is_ascii_digit()), "{hint}");
+    }
 }
 
 #[gpui::test]
@@ -2000,6 +2027,214 @@ fn two_inputs_with_one_name_can_be_told_apart(cx: &mut TestAppContext) {
         super::settings::missing_input(state, super::i18n::t(cx))
     });
     assert_eq!(texts.unwrap().1, "Not connected");
+}
+
+/// Two inputs had the name, the saved one is gone and the other one is there: the name must not pass
+/// for the input that was chosen.
+#[gpui::test]
+fn the_other_input_with_the_name_is_offered_and_not_chosen(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::DeviceLost, cx);
+    ui.backend
+        .capture(|capture| capture.failure = Some(DeviceFailure::NotConnected));
+    let words = |ui: &mut Ui| {
+        ui.cx.run_until_parked();
+        ui.cx
+            .read(|cx| super::notices::words(Notice::DeviceLost, ui.state.read(cx), cx))
+    };
+    let alone = words(&mut ui);
+    assert!(alone.contains("The app finds it by itself."), "{alone}");
+    let missing = |ui: &Ui| {
+        ui.cx.read(|cx| {
+            super::settings::missing_input(ui.state.read(cx), super::i18n::t(cx)).map(|m| m.1)
+        })
+    };
+    // As the app writes it: the id of the one that is gone, and the mark.
+    let saved = |ui: &mut Ui, shared: bool| {
+        ui.state.update(&mut ui.cx, |state, cx| {
+            let config = Arc::make_mut(&mut state.config);
+            config.input.device = Some("demo:gone".into());
+            config.input.device_name = Some("Dante Virtual Soundcard".into());
+            config.input.device_name_shared = shared;
+            cx.notify();
+        });
+        ui.cx.run_until_parked();
+    };
+    // Without the mark the name still finds it: the same interface on another port.
+    saved(&mut ui, false);
+    assert_eq!(missing(&ui), None);
+    saved(&mut ui, true);
+    assert_eq!(missing(&ui), Some("Not connected"));
+    let twin = words(&mut ui);
+    assert!(twin.contains("Two inputs have this name."), "{twin}");
+    assert!(!twin.contains("finds it by itself"), "{twin}");
+    assert_eq!(
+        ui.headline().text,
+        "Dante Virtual Soundcard is not connected"
+    );
+    // The way to the list, where the one that is left can be tapped, which nothing chosen can.
+    ui.tap("notice-DeviceLost");
+    ui.tap("device-0");
+    ui.wait(Duration::from_millis(500));
+    ui.tap("device-0");
+    let input = ui.backend.config().input.clone();
+    assert_eq!(input.device.as_deref(), Some("demo:dvs"));
+}
+
+/// The state of the capture is never cut in the floating window, also without a mark beside it.
+#[gpui::test]
+fn every_state_is_whole_in_the_smallest_floating_window(cx: &mut TestAppContext) {
+    let (backend, state) = start(Scene::Live, cx);
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Overlay::new(state.clone(), cx));
+        Root::new(view, window, cx)
+    });
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let states = [
+        (CaptureState::Stopped, false, 0),
+        (CaptureState::Starting, false, 0),
+        (CaptureState::Starting, true, 0),
+        (CaptureState::Running, false, 0),
+        (CaptureState::Running, false, 6_000),
+        (CaptureState::Running, false, 59_000),
+    ];
+    for (language, scale) in [("en", 1.0), ("es", 1.0), ("en", 1.6), ("es", 1.6)] {
+        configure(
+            &backend,
+            json!({ "ui": { "language": language, "font_scale": scale } }),
+        );
+        for (capture_state, slow, oldest_wait_ms) in states {
+            backend.capture(|capture| {
+                capture.state = capture_state;
+                capture.slow = slow;
+            });
+            backend.publish(AppEvent::QueueChanged(QueueStatus {
+                depth: 1,
+                oldest_wait_ms,
+                dropped: 0,
+            }));
+            for extent in [size(px(380.), px(180.)), size(px(520.), px(260.))] {
+                cx.simulate_resize(extent);
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+                let small = extent.width < px(400.);
+                let (headline, text_size) = cx.read(|cx| {
+                    (
+                        super::notices::headline(state.read(cx), small, cx),
+                        overlay::state_size(extent.width, cx),
+                    )
+                });
+                assert_eq!((headline.wrong, headline.mark), (false, None));
+                let text = headline.text;
+                let place = format!("{text:?} {extent:?} {scale}");
+                let shown = cx.debug_bounds("overlay-state").unwrap().size;
+                // Bold letters are up to 0.66 of their size wide on average.
+                let width = |text: &str| text_size * (text.chars().count() as f32 * 0.66);
+                let word = text.split(' ').map(width).fold(px(0.), Pixels::max);
+                assert!(word <= shown.width, "{place}: {word:?} in {shown:?}");
+                let lines = (shown.height / (text_size * 1.2)).round();
+                assert!(lines <= 2., "{place}: {shown:?}");
+                // The letters of the test are narrower, and the text breaks by their width.
+                let em = cx.update(|window, _| {
+                    let run = window.text_style().to_run(1);
+                    let line = window.text_system();
+                    line.shape_line("m".into(), text_size, &[run], None).width
+                });
+                let one_line = em * text.chars().count() as f32 <= shown.width;
+                assert_eq!(lines > 1., !one_line, "{place}: {shown:?}");
+            }
+        }
+    }
+}
+
+/// Green means that all is well. Without a model no text comes.
+#[gpui::test]
+fn a_missing_model_does_not_look_like_listening(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Downloading, cx);
+    for state in [ModelState::Downloading, ModelState::NotDownloaded] {
+        ui.state.update(&mut ui.cx, |app, _| {
+            app.model.as_mut().unwrap().state = state;
+        });
+        let headline = ui.headline();
+        assert!(headline.wrong, "{}", headline.text);
+        assert_eq!(headline.tint, super::theme::WARNING, "{}", headline.text);
+    }
+    // An older one still works, so all is well.
+    ui.state.update(&mut ui.cx, |app, _| {
+        app.model.as_mut().unwrap().loaded_id = Some("cohere-nano".into());
+    });
+    assert_eq!(ui.headline().tint, super::theme::ACCENT);
+    ui.state.update(&mut ui.cx, |app, _| {
+        let model = app.model.as_mut().unwrap();
+        (model.loaded_id, model.state) = (None, ModelState::Failed);
+    });
+    assert_eq!(ui.headline().tint, super::theme::DANGER);
+}
+
+#[gpui::test]
+fn the_empty_log_says_listening_only_while_it_listens(cx: &mut TestAppContext) {
+    let ui = open(Scene::Live, cx);
+    let hint = |state: CaptureState, slow: bool| {
+        ui.backend.capture(|capture| {
+            capture.state = state;
+            capture.slow = slow;
+        });
+        ui.cx.run_until_parked();
+        let drawn = ui.chat.read_with(&ui.cx, |chat, _| chat.renders);
+        let text = ui
+            .cx
+            .read(|cx| super::chat::empty_hint(ui.state.read(cx), super::i18n::t(cx)));
+        (text, drawn)
+    };
+    let mut drawn = hint(CaptureState::Running, false).1;
+    let expected = [
+        (
+            CaptureState::Stopped,
+            false,
+            "Ready. Press Start to listen.",
+        ),
+        (CaptureState::Starting, false, "Opening the input"),
+        (CaptureState::Starting, true, "Still opening"),
+        (CaptureState::Reconnecting, false, "Reconnecting"),
+        (
+            CaptureState::Running,
+            false,
+            "Listening. Messages will appear here.",
+        ),
+    ];
+    for (state, slow, text) in expected {
+        let (said, now) = hint(state, slow);
+        assert_eq!(said, text);
+        // The right words are of no use while the window still shows the old ones.
+        assert!(now > drawn, "the log was not drawn again for {text:?}");
+        drawn = now;
+    }
+}
+
+/// "." is the whole document. It is no place that anybody can look for.
+#[gpui::test]
+fn a_syntax_error_has_its_line_and_no_path(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::ConfigError, cx);
+    let told = |ui: &mut Ui, path: &str, line: Option<u32>| {
+        let mut issue = ConfigIssue::new(path, "TOML syntax: expected a value");
+        issue.line = line;
+        ui.backend.publish(AppEvent::ConfigInvalid(vec![issue]));
+        ui.cx.run_until_parked();
+        ui.cx
+            .read(|cx| super::notices::words(Notice::ConfigInvalid, ui.state.read(cx), cx))
+    };
+    let syntax = told(&mut ui, ".", Some(18));
+    assert!(syntax.contains(" Line 18. The last valid"), "{syntax}");
+    assert!(
+        syntax.ends_with("TOML syntax: expected a value"),
+        "{syntax}"
+    );
+    let whole = told(&mut ui, ".", None);
+    assert!(!whole.contains("Setting"), "{whole}");
+    assert!(!whole.contains("  "), "{whole}");
+    let value = told(&mut ui, "ui.font_scale", Some(18));
+    assert!(value.contains(" Line 18: ui.font_scale. "), "{value}");
+    let no_line = told(&mut ui, "ui.font_scale", None);
+    assert!(no_line.contains(" Setting ui.font_scale. "), "{no_line}");
 }
 
 /// The status can tell about a new session before the event does, or the event is lost.

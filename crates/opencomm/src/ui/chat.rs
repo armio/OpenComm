@@ -4,6 +4,7 @@ use super::{
     i18n::{self, Strings, fill, t},
     kit::{self, Btn, Tone, icon, row},
     log::{Change, ChatLog, Phase, Row},
+    notices,
     pan::{PanState, pannable},
     state::{AppState, UiEvent},
     theme::{self, Look, channel_color, color},
@@ -19,6 +20,7 @@ use gpui_kit_assets::IconName;
 use opencomm_core::{
     config::Config,
     model::{ChannelIndex, KeywordHit, Language, Message, MessageId, MessageKind, SystemMarker},
+    status::CaptureState,
 };
 use std::{
     collections::HashMap,
@@ -36,6 +38,23 @@ const TINT: f32 = 0.13;
 /// Below this width, for text of normal size, time and name go above the text.
 const WIDE: f32 = 860.;
 
+/// What stands in the place of the log while it is empty. Only an open input is "Listening".
+pub fn empty_hint(state: &AppState, s: &'static Strings) -> &'static str {
+    if state.is_deaf() {
+        return s.no_channel_title;
+    }
+    match state.capture.state {
+        CaptureState::Running => s.empty_running,
+        CaptureState::Stopped => s.empty_stopped,
+        CaptureState::Starting | CaptureState::Reconnecting => notices::capture_state(state, s).2,
+    }
+}
+
+/// Nothing before the first status: until then the app does not know what is true.
+fn shown_hint(state: &AppState, s: &'static Strings) -> Option<&'static str> {
+    state.ready.then(|| empty_hint(state, s))
+}
+
 pub struct ChatView {
     state: Entity<AppState>,
     log: Entity<ChatLog>,
@@ -48,6 +67,8 @@ pub struct ChatView {
     missed_keyword: bool,
     arrivals: HashMap<MessageId, Instant>,
     look: Look,
+    /// What the empty log said when it was last looked at.
+    hint: Option<&'static str>,
     wide: bool,
     /// How often this view was drawn: levels must never add to it.
     #[cfg(test)]
@@ -91,7 +112,13 @@ impl ChatView {
                     cx.notify();
                 }
             }),
-            cx.observe_in(&state, window, |this, _, window, cx| {
+            cx.observe_in(&state, window, |this, state, window, cx| {
+                // The levels change the state many times in a second, so only a new text draws.
+                let hint = shown_hint(state.read(cx), t(cx));
+                if this.hint != hint {
+                    this.hint = hint;
+                    cx.notify();
+                }
                 this.acknowledge(window, cx)
             }),
             cx.observe_in(&scroller, window, |this, scroller, window, cx| {
@@ -107,6 +134,7 @@ impl ChatView {
             }),
         ];
         Self {
+            hint: shown_hint(state.read(cx), t(cx)),
             log,
             state,
             scroller,
@@ -348,15 +376,7 @@ impl Render for ChatView {
         .jump_button(false);
 
         let empty = self.log.read(cx).len() == 0;
-        let state = self.state.read(cx);
-        let hint = if state.is_deaf() {
-            t(cx).no_channel_title
-        } else if state.capture.state.is_active() {
-            t(cx).empty_running
-        } else {
-            t(cx).empty_stopped
-        };
-        let ready = state.ready;
+        let hint = shown_hint(self.state.read(cx), t(cx));
         let scrolled_up = self.scroller.read(cx).is_scrolled_up();
         kit::column()
             .size_full()
@@ -376,7 +396,7 @@ impl Render for ChatView {
                                 .text_center()
                                 .text_size(look.log_text(20.))
                                 .text_color(color(theme::MUTED_TEXT))
-                                .when(ready, |el| el.child(hint))
+                                .children(hint)
                         } else {
                             el.child(pannable(&self.pan, scroller))
                         }
@@ -626,10 +646,16 @@ fn marker_row(message: &Message, context: &RowContext) -> AnyElement {
         .when(problem, |el| {
             el.child(icon(IconName::TriangleAlert, 20., tint))
         })
-        .child(format!(
-            "{}  {text}",
-            i18n::clock(message.time, context.look.time)
-        ))
+        // Narrower than the row, so that a long line wraps in place of being cut on both sides.
+        .child(
+            div()
+                .debug_selector(|| "marker".into())
+                .min_w_0()
+                .child(format!(
+                    "{}  {text}",
+                    i18n::clock(message.time, context.look.time)
+                )),
+        )
         .into_any_element()
 }
 

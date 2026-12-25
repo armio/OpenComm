@@ -184,6 +184,17 @@ impl Overlay {
     }
 }
 
+/// Size of the capture state. The longest single word, "Escuchando", must fit beside the buttons in the
+/// narrowest window.
+pub fn state_size(window: Pixels, cx: &App) -> Pixels {
+    let size = text(16., cx);
+    if window < px(420.) {
+        size.min(px(17.))
+    } else {
+        size
+    }
+}
+
 /// Something is wrong that does not stop the text.
 fn warning_mark(size: f32) -> impl IntoElement {
     div()
@@ -357,15 +368,16 @@ impl Render for Overlay {
                                     })
                                     .flex_1()
                                     .min_w_0()
+                                    // Two lines fit into the bar, so that no state is cut.
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .line_height(relative(1.2))
                                     .map(|el| {
                                         if wrong || tight {
-                                            el.line_clamp(2)
-                                                .text_ellipsis()
-                                                .text_size(text(if tight { 14. } else { 15. }, cx))
-                                                .line_height(relative(1.2))
+                                            el.text_size(text(if tight { 14. } else { 15. }, cx))
                                                 .text_color(color(tint))
                                         } else {
-                                            el.truncate().text_size(text(16., cx))
+                                            el.text_size(state_size(size.width, cx))
                                         }
                                     })
                                     .font_weight(FontWeight::SEMIBOLD)
