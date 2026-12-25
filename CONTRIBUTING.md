@@ -25,6 +25,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 scripts/check-mac.sh clippy         # the macOS code, on Linux too
 scripts/test-bundle.sh              # when you change packaging
+scripts/test-checks.py              # when you change test-evidence.sh or smoke.py
 scripts/notices.py                  # when Cargo.lock or a feature changes; commit the new file
 ```
 

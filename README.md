@@ -116,7 +116,13 @@ app runs, and the app reads it again when you save.
 - **A file with an error** does not stop the app. The last valid settings stay active, and the window shows
   the line. You can still mute the alerts; that is saved with the next valid file. The notice has a button
   that writes the running settings back and keeps the broken file as a copy. `opencomm config restore`
-  does the same.
+  does the same. An agent cannot do it.
+- **A file with an error and no valid copy** leaves only the built-in settings, without your channels. Then
+  nothing can be restored, and OpenComm does not write over your file. Correct the line that it names, or
+  delete the file.
+- **A file from an older version** can have more than a newer limit allows: 20 other spellings for a keyword,
+  60 characters for a word. It stays valid. OpenComm uses what is within the limit and names the rest. The
+  next change removes the rest from the file, and the copy from before keeps it.
 - **A file that lost its end** can still be valid, and then it counts: channels that are not in it are gone.
   If none is left while OpenComm should listen, it says so. The copy from before has them.
 
@@ -135,6 +141,28 @@ product of Audinate with its own licence. Nobody has tried this combination yet.
 5. Ask somebody to talk and look at the meters. If a meter does not move, check the route in Dante
    Controller, then the permission in System Settings, Privacy & Security, Microphone.
 
+### Keywords with numbers
+
+A keyword such as `Q42` also finds "cue 42", "cue forty two", "cue four two", "cue number 42" and "pie cuarenta
+y dos". Several numbers in a row can mean different things, so these rules decide:
+
+- **One number stays whole.** "Cue 42" and "cue forty two" never raise `Q4`, and "cue 42.5" does not raise `Q42`.
+- **Separate numbers:** the longest beginning that is one of your keywords counts. "Cue four two" is `Q42`,
+  or `Q4` when you have no `Q42`.
+- **A countdown** at the end does not belong to the cue: "cue five, three, two, one" is `Q5`.
+  A model can also write both as one number, "Q5321". From four digits on that is `Q5` too, unless `Q5321` is a
+  keyword of yours.
+- **A time** at the end does not either: "cue three two minutes" is `Q3`.
+- **A count is no call:** "cue 42 seconds", "cue one more time" and "cue two of them" raise nothing.
+
+In doubt OpenComm raises the alert, because a missed call is worse than a false one. A keyword with
+`exact = true` has none of these other spellings.
+
+### The order of the messages
+
+A new message always appears at the bottom of the log, in the order in which the texts are ready. The time on
+it is when its speech began. So a long call can stand below a short one that somebody else said later.
+
 ### When it falls behind
 
 If more people talk than the computer can transcribe in time, OpenComm says so, drops speech that has
@@ -143,13 +171,22 @@ A faster model helps.
 
 A message has the tag "Late" when its text came more than 8 s after its last word, or more than 12 s after
 its first word. Then it is an old call, not a new one. Several calls in a row on one channel can become one
-message, and the first of them waits for the last.
+message, and the first of them waits for the last. A long announcement without a pause can have the tag too,
+because its beginning is old by then. Agents and the command line get the same as `late`.
+
+### When nothing is heard
+
+If you start listening and no channel is on, OpenComm warns you, and puts a line in the log when that begins
+and when a channel is on again. When the input does not open, it names the reason if the system gives one,
+and goes on trying. It never opens another input. If two inputs have the same name and it cannot tell
+them apart, it asks you to choose.
 
 ### When the log cannot be saved
 
 If the disk is full or the folder cannot be written, OpenComm says so, keeps the messages in memory and
 saves them as soon as it can. Until then they are lost if the app closes. From the first such message, the
 message ids go on from a much higher number, so that an agent does not mistake later messages for old ones.
+When only a text file cannot be written, nothing is lost: it is written again, complete, from the session.
 After a crash the session goes on, with a line that says for how long OpenComm was not running.
 
 ## Speech models
@@ -173,13 +210,20 @@ people at the same time, on 2, 4 and 16 channels.
 
 | Model | Wrong words | Delay after the last word of a message, median | Delay after the end of each utterance, median and longest | Memory |
 |---|---|---|---|---|
-| Cohere Transcribe 2.0 | 3.4 % | 2.8 s | 3.2 s, 9.5 s | 1.4 GB |
-| Parakeet Ultra | 4.4 % | 1.5 s | 1.8 s, 7.1 s | 1.2 GB |
-| Cohere Transcribe 2.0 Nano | 4.9 % | 1.9 s | 2.1 s, 6.5 s | 0.6 GB |
+| Cohere Transcribe 2.0 | 3.4 % | 2.2 s | 2.5 s, 7.8 s | 1.5 GB |
+| Parakeet Ultra | 4.4 % | 1.3 s | 1.5 s, 6.4 s | 1.2 GB |
+| Cohere Transcribe 2.0 Nano | 4.9 % | 1.5 s | 1.9 s, 6.9 s | 0.6 GB |
+
+These are the values of a computer that did nothing else. Another run, on a busier computer, gave the same texts
+and longer delays: with the default model 3.1 s, and 3.7 s and 8.7 s.
 
 The delays include the 0.7 s of silence that ends a message. The second one is longer because several calls
 in a row can become one message, and the first call then waits until the last one ends. There are no
 measurements on a Mac yet.
+
+After 10 s of speech a message ends at the next short pause. Shorter limits were tried with these recordings:
+8 s changed nothing. 6 s took 1.3 to 1.5 s off the longest delays (95 % of all are shorter) with the default model,
+but it cut sentences apart, gave 4.1 % wrong words instead of 3.4 %, and lost a "go". So it stayed at 10 s.
 
 These recordings are clean, and a show is not. A separate set has 546 clips: 99 clean ones, and 447 with
 loud music, crowd, other voices or an intercom sound. The table gives the wrong words as the average of
@@ -197,16 +241,36 @@ Next to a crowd as loud as the voice, about half of the words are wrong, and the
 like a good sentence. OpenComm marks doubtful text as unclear. The Cohere models do not say how sure they
 are, so for them the app transcribes a message a second time, with slightly shorter audio, and compares the
 two texts. When the texts of a message of up to four words differ, a third transcription decides. The message
-appears after this check. The check is left out when other speech is waiting, when the computer is slow, and
-when `vad.advanced` leaves too little audio around the speech. `transcription.double_check = false`, or the
-switch "Check doubtful text twice" under Speech in the settings, turns it off: messages come sooner, and fewer
+appears after this check, so a short message can cost three transcriptions.
+
+The check gives way to other speech. It is left out when the first transcription took more than a second,
+when other speech is waiting, and when `vad.advanced` leaves too little audio around the speech. When
+other speech arrives during a check, no further transcription begins and the message appears without the
+mark. The one that is running may still need most of its time, up to about a second.
+`transcription.double_check = false`, or the switch "Check doubtful text twice" under Speech in the settings, turns it off: messages come sooner, and fewer
 wrong ones are marked.
 
-In tests with 1256 clips, most of them noisy, the check found 60 of 149 badly wrong messages (40 %) when it
-always ran. On a slow or busy computer it finds fewer. By mistake it marked 3 of 429 correct short commands.
-Short words are the hardest: "Go" can become "Yeah" without a mark. Keywords raise their alert in
-unclear messages too, because a missed call is worse than a doubtful alert. Confirm anything that matters
-on comms.
+So on a computer that needs more than a second for most messages, mostly short commands are checked. On the
+Linux computer of the first table and with the default model, the check ran for 1 or 2 of 21 messages on four
+busy channels, and for 19 of 21 short commands with silence between them. With the Nano model it was 11 of 21
+and 20 of 20.
+
+Two tests measured the check when it always ran, with the default model and mostly noisy clips of synthetic
+voices:
+
+| | Badly wrong messages that got the mark | Correct short commands marked by mistake |
+|---|---|---|
+| Our own sets, 1256 clips | 60 of 149 (40 %) | 3 of 429 (0.7 %) |
+| The set of an independent checker, 314 clips | 18 of 55 (33 %) | 4 of 148 (2.7 %) |
+
+So more than half of the badly wrong messages have no mark, and on a slow or busy computer more. Short words
+are the hardest: "Go" can become "Yeah" without a mark. Keywords raise their alert in unclear messages too,
+because a missed call is worse than a doubtful alert.
+
+**The word "cue" can be lost, and then no keyword finds the call.** "Cue cinco" often becomes "Pues cinco". Of
+24 clips of a cue with a countdown in synthetic voices, such as "cue five, three, two, one, go", the default
+model raised the alert in 10 of 12 in English, but only in 3 of 12 in Spanish. Parakeet Ultra had 11 and 2.
+Confirm anything that matters on comms.
 
 ## Development
 

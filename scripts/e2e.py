@@ -438,6 +438,7 @@ def score(result, session, lines):
                 "text": message["text"],
                 "latency_ms": message["latency_ms"],
                 "unclear": message.get("unclear", False),
+                "late": message.get("late", False),
                 "sender": message["sender"],
                 "keywords": [hit["keyword"] for hit in message.get("keywords", [])],
             }
@@ -524,11 +525,12 @@ def report(result, duration):
         f"WER {100 * result['errors'] / result['words']:.1f} % "
         f"({result['errors']}/{result['words']}), latency {spread(latencies)}, "
         f"on screen after the end of each utterance {spread(result['on_screen_ms'])}, "
+        f"{sum(m['late'] for m in result['messages'])} marked late, "
         f"CPU {load:.0f} % of one core, "
         f"{result['memory_mb']} MB, ready after {result['seconds_to_start']} s"
     )
     for message in result["messages"]:
-        mark = " (unclear)" if message["unclear"] else ""
+        mark = "".join(f" ({tag})" for tag in ("unclear", "late") if message[tag])
         print(
             f"    {message['start']:7.2f}  {message['channel']:2}  "
             f"{message['latency_ms']:5} ms  {message['text']}{mark}"
@@ -656,12 +658,14 @@ def main():
             latencies = [ms for r in total for ms in r["latencies_ms"]]
             shown = [ms for r in total for ms in r["on_screen_ms"]]
             joined = sum(r["joined_messages"] for r in total)
+            late = sum(m["late"] for r in total for m in r["messages"])
             rate = 100 * wrong / spoken
             print(
                 f"  TOTAL {model} {rolls or 'default'}: WER {rate:.1f} % ({wrong}/{spoken}), "
                 f"{sum(r['utterances'] - len(r['missed']) for r in total)}"
                 f"/{sum(r['utterances'] for r in total)} utterances in {len(latencies)} messages "
-                f"({joined} with several), latency {spread(latencies)}, on screen {spread(shown)}"
+                f"({joined} with several), latency {spread(latencies)}, on screen {spread(shown)}, "
+                f"{late} marked late"
             )
             if rate > options.max_wer:
                 print(f"    PROBLEM  the word error rate is above {options.max_wer} %")

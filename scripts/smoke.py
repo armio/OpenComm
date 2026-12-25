@@ -2,7 +2,8 @@
 """Starts a built app, checks that it works, and stops it. CI runs this on the macOS bundle.
 
     scripts/smoke.py BINARY                       without a window, on a tone in a WAV file
-    scripts/smoke.py BINARY --window PICTURE      the window with invented messages, 10 s
+    scripts/smoke.py BINARY --window PICTURE      the window with invented messages, 10 s. On a Mac
+                                                  the system must list it. PICTURE is for people
     scripts/smoke.py BINARY --model ID --speech WAV [--models DIR] [--expect WORD]
                                                   a real transcription. Downloads the model, or
                                                   takes the files in DIR. WORD must be in the text
@@ -193,6 +194,33 @@ def headless(options):
         shutil.rmtree(home, ignore_errors=True)
 
 
+# JavaScript for osascript. The sizes of the windows of one process that are on the screen. Reading
+# them needs no permission; only the titles would.
+WINDOWS = """
+ObjC.import("CoreGraphics");
+function run(argv) {
+    // 1: only windows on the screen. 0: relative to no other window.
+    const list = $.CGWindowListCopyWindowInfo(1, 0);
+    return JSON.stringify(ObjC.deepUnwrap(ObjC.castRefToObject(list))
+        .filter(w => w.kCGWindowOwnerPID == Number(argv[0]))
+        .map(w => [w.kCGWindowBounds.Width, w.kCGWindowBounds.Height]));
+}
+"""
+
+
+def windows_on_screen(pid):
+    """[width, height] of each window of a process, as the window system of the Mac lists them."""
+    command = ["osascript", "-l", "JavaScript", "-e", WINDOWS, str(pid)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Failed(f"the list of windows cannot be read, so nothing is proven: {error}")
+    if result.returncode != 0:
+        detail = result.stderr.strip()
+        raise Failed(f"the list of windows cannot be read, so nothing is proven: {detail}")
+    return json.loads(result.stdout)
+
+
 def window(options):
     with tempfile.TemporaryDirectory(prefix="oc-", dir="/tmp") as home:
         process = subprocess.Popen(
@@ -215,6 +243,14 @@ def window(options):
                 print(f"      picture: {options.window}")
             except (OSError, subprocess.SubprocessError) as error:
                 print(f"      no picture: {error}")
+            if sys.platform == "darwin":
+                sizes = windows_on_screen(process.pid)
+                # The smallest window that the app allows is 760 by 520.
+                large = [size for size in sizes if size[0] >= 700 and size[1] >= 450]
+                check(large, "the window is on the screen", sizes)
+                print(f"      windows: {sizes}")
+            else:
+                print("      not checked on this system: whether a window is on the screen")
         finally:
             process.kill()
             process.wait()

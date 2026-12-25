@@ -49,9 +49,21 @@ One utterance gives these events, in this order:
 3. Exactly one of `Message` (replaces the bubble) or `SegmentDropped` (removes it).
 
 This also holds when capture stops, when the device is lost and when a thread fails. When real speech
-was lost, a system message with the marker `AudioMissed` or `TranscriptionFailed` follows, so that a
-gap is always visible in the log. Its `loss` field names the cause (`LossCause`), and its length is
-exact.
+was lost, a system message with the marker `AudioMissed` or `TranscriptionFailed` follows. Its `loss` field
+names the cause (`LossCause`), and its length is exact.
+
+So the log shows each of these gaps:
+
+| Gap | Marker |
+|---|---|
+| Audio or detected speech was lost | `AudioMissed`, `TranscriptionFailed` |
+| The device failed, and came back | `DeviceLost`, `DeviceRecovered` |
+| Capture was stopped, also because the input was removed from the configuration | `CaptureStopped`, `CaptureStarted` |
+| Capture is wanted and no channel is on: one at the beginning, one when a channel is on again. A stop in between ends it with `CaptureStopped` | `NoChannelOn`, `ChannelOn` |
+| The app was gone after a crash, within two hours | `AppNotRunning` |
+
+It does not show speech that the voice detector did not take for speech, a single channel that is off, or
+messages that could not be saved before a crash. For those see "Session log" below.
 
 Speech for which the model gives no usable text becomes a message with empty text and `unclear`. The
 interface and the text files show "(speech, not understood)" in its place. This needs a voice detector
@@ -64,25 +76,49 @@ message is held back until this is done. The second pass is left out in these ca
 
 - The first pass took more than 1 s.
 - Other speech is waiting. The engine says so through `TranscribeOptions::other_speech`, which stays up to
-  date during the first pass. The third pass asks again. In a file that is transcribed as fast as possible
+  date. When other speech begins to wait during the check, no further pass begins and the running one is told to
+  stop. The library looks for that only before it takes in the audio and between the words that it writes.
+  Taking in the audio is about 85 % of a pass on a processor, so most of a running pass still goes on.
+  In a file that is transcribed as fast as possible
   no speech counts as waiting, because none can come too late.
 - Too little real audio surrounds the speech (`TranscribeOptions::margins`). The pass cuts only a part of
   that margin, never the 300 ms next to the speech. With `pre_roll_ms` and `post_roll_ms`
   of 300 or less the check therefore never runs.
 - `transcription.double_check` is off.
 
+A pass that was stopped counts as no answer: the message has its first text, without the mark, as if the
+check had been left out. When more than 2 s have passed after the second pass, there is no third one and the
+second one decides. So where the first pass takes more than a second, mostly short commands are checked.
+
 A second text in a foreign script is no disagreement when the first one is not in one. When it always ran, the
-check found 60 of 149 badly wrong messages (40 %) of noisy test sets, and marked 3 of 429 correct short
-commands. The words that a model hears wrong twice in the same way stay unmarked.
+check marked 60 of 149 badly wrong messages (40 %) and 3 of 429 correct short commands of our own sets, and
+18 of 55 (33 %) and 4 of 148 of the set of an independent checker. The words that a model hears wrong twice
+in the same way stay unmarked.
 
 Keywords are searched in every message that has text, unclear or not. An unclear message with a keyword
 raises the keyword alert and shows both marks, because a missed call is worse than a doubtful alert.
-Numbers are read whole before they are compared, so "cue one twenty" is 120 and not 1. `exact` on a keyword
-switches the built-in other spellings off.
+`exact` on a keyword switches the built-in other spellings off. Numbers after the word of a keyword follow
+these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of the test):
+
+- A number that is one unit by writing or grammar is never split: "cue 42" and "cue forty two" are no Q4, and
+  "cue 42.5" is no Q42.
+- Of separate numbers in a row, the longest beginning that is a configured keyword counts: "cue four two" is
+  Q42 when that is a keyword, otherwise Q4.
+- A countdown to one at the end is taken off: "cue five three two one" is Q5. When only the number with the
+  countdown fits a keyword, that one is reported ("cue three two one" is Q321 without a Q3).
+- Some models write the cue and the countdown as one number, "Q5321 go". From four digits on, and only after a cue,
+  the part before the countdown counts when no other keyword is found there.
+- Before a unit the last number belongs to the unit: "cue three two minutes" is Q3.
+- One number that is a count is no call: "cue 42 seconds", "one more time", "1 of 3". But "cue 42 of the second
+  act" and "cue 42 more light" are calls.
 
 `Message::is_late` is true when the text came more than 8 s after the last word, or more than 12 s after the
 first one. The second rule is for calls that were joined into one message: the delay counts from the end of
-the last one and would hide the wait of the first.
+the last one and would hide the wait of the first. `Message::late` holds the same answer for agents and the
+command line. It is computed again whenever a session file is read.
+
+Messages are in the order in which their text was ready, and `time` is when their speech began. So a long
+message can come after a short one that was spoken later.
 
 ## When the transcription falls behind
 
@@ -105,9 +141,11 @@ the cause is gone. The interface shows bands for them, in a low window only for 
 `AppEvent::ProblemsChanged` carries it. No part of the app has another channel for lasting problems.
 
 Capture that is wanted but cannot hear is always such a problem: no device is set (`NoInputDevice`), no
-channel is enabled (`NoChannels`), or the device fails (`InputDevice`). `CaptureStatus::failure` tells the
-kinds of failure apart, and only `NotConnected` may be called "not connected". `CaptureStatus::reason` has
-the cause.
+channel is enabled (`NoChannels`), or the device fails (`InputDevice`). `CaptureStatus::failure` tells the kinds of
+failure apart. Only `NotConnected` may be called "not connected": the system does not list the device.
+`Ambiguous` means that several inputs have its name and none has its id. Only `InUse`, which the system must
+have reported, may speak of another program. Every other device that does not open is `CannotOpen`.
+`CaptureStatus::reason` has the cause in words.
 
 ## Threads
 
@@ -145,7 +183,8 @@ full case, atomics, and `EventSink` functions that return at once.
 6. OpenComm opens only the device that the user chose. When it is missing, the app waits for it. It
    never opens another input. The configuration keeps the id and the name of the device
    (`input.device`, `input.device_name`). Some interfaces come back with another id: then the only
-   input with exactly that name is the same device. Two inputs with the name are an error.
+   input with exactly that name is the same device. When several inputs have the name and none has the id,
+   the app opens none of them and the user must choose (`DeviceFailure::Ambiguous`).
 7. Alert tones play only on the output that the user chose. `auto` means the internal speakers of the
    Mac. When the output is missing there is no sound. Nothing plays on the system default output,
    which may feed the PA.
@@ -153,9 +192,12 @@ full case, atomics, and `EventSink` functions that return at once.
    limit. The loss is reported first, and `CaptureStatus::driver_stuck` says when the driver does not
    answer.
 9. A slow device is not a lost one. Until the first audio after a start, a device has 10 s to open and to
-   send its first buffer. After 3 s the status says `slow`, without an alert. A device that has sent audio
-   counts as lost after 3 s without any. When it is then opened again and stays silent, each further attempt
-   has more time for the first buffer: 3, 6, then 10 s.
+   send its first buffer. After 3 s the status says `slow`, without an alert, and after 10 s the device is
+   reported as lost, once. The app closes it then and tries again. Each try in a row that ends because this
+   time is over gives the next one more: 10, 20, then always 30 s. So a device that always needs longer than
+   10 s runs in the end. A device that has sent audio counts as lost after 3 s without any, and its tries have
+   3, 6, 10, 20, then 30 s. The first audio, a stop and start, or another device sets the time back. A try that ends with an
+   error of the system does not make the next one longer.
 
 ## The contract in short
 
@@ -185,6 +227,8 @@ controller combines both into `ModelStatus` and `ModelInfo`.
 `Response` or an `ApiError` with a stable `ErrorCode`. The controller answers quickly and starts slow
 work elsewhere: devices, alert tones, and everything that reads whole session files (`SessionReader`)
 run on their own threads. `WaitForMessages` is answered in the task of the caller, never on the controller.
+`GetSessionMessages` is for the window: the newest messages of the current session, at most 20,000, in one
+answer that reads the session file once.
 
 **AppBackend** is all that the UI sees: `request`, `subscribe`, `meters`, `config`. None of them
 blocks. A caller that awaits a `PendingReply` uses `wait_or` with a timer, so that a hanging
@@ -197,15 +241,24 @@ to write what is missing. When a session file is moved or deleted during a show,
 it again with the whole session in it, and a marker says so. Text and CSV files have local times with
 their UTC offset, in CSV in the column `utc_offset`. When only a text file cannot be written, the
 problem is `TextFiles`: the session is safe, and the file is made again from it, without a gap, as soon
-as that works.
+as that works. A text file that is new or empty although its session has messages, for example after a crash,
+is made from the session too.
 
-Message ids go up, also across restarts, as long as the messages are saved. A message that cannot be
-saved may be gone after a crash, and then the next run does not know its id. So from the first message
-that cannot be saved, the ids go on from the Unix time in seconds, which no log reaches by counting. The
-same happens at a start when the folder or one of its session files cannot be read. If these messages
-are never saved, a later run uses lower ids again. An agent that asks with a `since_id` above the newest
-one gets `ids_restarted: true` and the id to go on from. It never takes a new message for one that it has
-seen, and does not wait forever.
+Message ids go up, also across restarts, as long as messages are saved. A message that cannot be saved may be
+gone after a crash, and then the next run does not know its id. So after messages that could not be saved,
+the ids go on from the Unix time in seconds, which no log reaches by counting. The same happens at a start
+when the folder or one of its session files cannot be read. If those messages are lost, a later run gives out
+lower ids again, or jumps to the time itself.
+
+The log knows which ids it jumped over, in this run and in the session files. A client that asks with the id
+of a lost message gets `ids_restarted: true`, no messages, and the id to go on from. That holds when its
+`since_id` is above the newest id, and also when the newest id is higher by now. There are two limits:
+
+- A later run can give an id out again after the clock of the computer was set back, or when it cannot save
+  either and fewer seconds have passed since the first loss than messages were lost. Then a client may miss
+  a message.
+- The ids of a session file that was deleted count as never given out only when they came from the time. A
+  deleted file with small ids leaves a gap that is not reported.
 
 After a crash or a power cut, the next start within two hours goes on with the same session. The session
 file has no end record then, and a system message with the marker `AppNotRunning` says for how long the app
@@ -254,7 +307,15 @@ UI --> UpdateConfig ---------------------+        |
   same value, such as mute on and off.
 - Muting works while the file is invalid or cannot be written. It is then only in memory until the next
   valid save. `RestoreConfigFile` writes the running configuration back and keeps the broken file as a
-  copy. It is for the user, not for agents.
+  copy. It is for the user, not for agents: over MCP this request and `replace_invalid_file` are always
+  refused.
+- When neither the file nor the last valid copy can be read, the running settings are only the built-in
+  defaults (`Status::config_only_defaults`). Then nothing may write them over the file of the user:
+  restoring is refused, and the messages name the line to correct.
+- A limit that a later version adds never makes an existing file invalid. `config::read_toml` keeps the first
+  20 aliases of a keyword and leaves out words above 60 characters. `Status::config_unused` names what is
+  not used. The file is only written again by the next requested change, after its copy. A change that
+  itself goes above a limit is refused.
 - An agent cannot change the settings that limit agents. `config::agent_may_change` has the list.
 - The revision is a hash of the content. It is equal for equal content, also across restarts.
 
@@ -316,8 +377,9 @@ socket and says so.
 - Tests that need recorded speech read `OPENCOMM_TEST_CORPUS`. Tests that need a model read
   `OPENCOMM_TEST_MODELS`. Tests that need an audio device look for one. Without them they print a line
   with `skipped:` and count as passed; `cargo test -- --show-output` shows it, and
-  `scripts/test-evidence.sh` lists them. On the CI Mac it fails when the tests of the audio devices had no
-  input or no output.
+  `scripts/test-evidence.sh` lists them. It fails when no test passed at all, and on the CI Mac also when the
+  tests of the audio devices opened no input, read no buffer limit or played on no output.
+  `scripts/test-checks.py` tests this.
 - `scripts/e2e.py` runs the real app on the recorded sessions, uses the command line and MCP
   meanwhile, and measures word errors, latency and processor time.
 - `scripts/smoke.py` starts a built app on a tone in a WAV file and checks status, meters, MCP server
@@ -338,7 +400,7 @@ GitHub Actions does this for each change:
 | `scripts/smoke.py` | debug build | the app bundle |
 | Disk image, kept for download | | yes |
 | Tests on virtual audio devices | | yes, two devices of the runner |
-| Window for 10 s | | yes, with the demonstration; the picture is an artifact of the run |
+| Window for 10 s | | yes, with the demonstration. macOS must list the window. Nothing checks what it shows: the picture is an artifact of the run, for people |
 
 The runners have no real audio interface, no touchscreen and no person. What only a real Mac can prove is
 in [first-run-on-a-mac.md](first-run-on-a-mac.md). The workflow "Speech model on macOS" is started by hand:

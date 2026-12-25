@@ -11,7 +11,14 @@ The first version, 0.1.0:
 - Chat log with one sender per channel, alerts for messages and stronger ones for keywords, a compact
   overlay window, large touch targets.
 - Shows lost audio, late or missed speech, and lasting problems.
-- Marks doubtful text as unclear and old calls as late. Keywords raise their alert in unclear text too.
+- Marks doubtful text as unclear and old calls as late. Keywords raise their alert in unclear text too, and
+  a cue is found also before a countdown or a time.
+- Says in the window and in the log when nothing is heard, also when no channel is on, and gives the true
+  reason when an input does not open: two inputs with one name, another app that uses it, or neither.
+- The overlay window shows whether OpenComm listens. Only a problem that stops the text takes that place.
+- Opens a session of 100,000 messages in about two seconds.
+- Names the parts of the configuration that it does not use, and says when agents must be set up again
+  because the port changed.
 - Copies of the configuration before each change, and a button and a command that repair a broken file.
 - Session logs as JSON lines, text, CSV and SRT.
 - Control through a configuration file, a command line and an MCP server.

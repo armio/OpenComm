@@ -39,10 +39,11 @@ jobs:
       - name: CMake
         run: command -v cmake || brew install cmake
 
+      # The job and the disk image are named after the processor, so it is checked.
       - name: Toolchain versions
         run: |
           sw_vers
-          uname -m
+          uname -m | grep -x arm64
           rustc -V
           cargo -V
           cmake --version | head -1
@@ -65,7 +66,8 @@ jobs:
 
       # A skipped test counts as passed. This says which ones they are, for example those that need a
       # model, and what the tests with a real CoreAudio device did. It fails when they had no input or
-      # no output to test, because then nothing shows that the app leaves the settings alone.
+      # no output to test, because then nothing shows that the app leaves the settings alone and takes
+      # large buffers.
       - name: Skipped tests and tests of the audio devices
         run: |
           set -o pipefail
@@ -119,12 +121,15 @@ jobs:
           retention-days: 30
           compression-level: 0
 
-      # The runner has a display with Metal. The window shows the demonstration, not real audio.
+      # The runner has a display with Metal. The window shows the demonstration, not real audio. The
+      # step fails when macOS lists no window of the app. What is in it is for people to look at: the
+      # picture proves nothing by itself, so it may be missing.
       - name: Open the window for 10 s
         timeout-minutes: 3
         run: scripts/smoke.py dist/OpenComm.app/Contents/MacOS/opencomm --window window.png
 
       - name: Upload the picture of the window
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
@@ -234,6 +239,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/mcp"
           "$RUNNER_TEMP/mcp/bin/pip" install --quiet mcp==2.4.0
           crates/opencomm-control/tests/scripts/run.sh "$RUNNER_TEMP/mcp/bin/python"
+
+      # That the checks of this file fail when they have proven nothing.
+      - name: Test the checks
+        run: scripts/test-checks.py
 
       - name: Test the bundle script
         run: scripts/test-bundle.sh

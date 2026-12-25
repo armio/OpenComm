@@ -2,8 +2,9 @@
 
 Nobody has run OpenComm on a real Mac with an audio interface, Dante or a touchscreen. This list is for
 the first person who does. **Do it on a system that is not in a show, and with the PA off.** The checks
-that protect a show come first. If one of the checks 1 to 9 fails, stop there and report it. You need
-not do the whole list: every single result helps.
+that protect a show come first. If one of the checks 1 to 10 fails, stop there and report it. You need
+not do the whole list: every single result helps. Checks 1 to 20 are meant for one sitting: 2 to 9 and 11
+need the audio devices, 12 to 20 one input with speech on it. Check 21 takes a whole show day.
 
 ## Prepare
 
@@ -25,7 +26,8 @@ formats and buffer size before, during and after. macOS asks for the microphone 
 cargo test -p opencomm-audio opening_an_input_changes_nothing -- --nocapture
 ```
 
-It must end with "N of N inputs opened and unchanged". Send the whole output.
+It must end with "N of N inputs opened and unchanged", and say "0 change notifications" for each. Send
+the whole output.
 
 ## How to report
 
@@ -52,16 +54,23 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
   it. Start OpenComm on the interface, listen for a minute, stop, and quit.
 - **Expect:** sample rate, format and buffer size are the same before, during and after. The other
   software goes on without a click or a gap.
+- **Then:** set the buffer of the interface to 4096 frames or more in its control panel, and start again.
+  Text and meters must come as before, without the message "sends no audio".
 - **Report:** the three values at the three moments, and any noise. **A changed value is the most
-  important fault that you can find.**
+  important fault that you can find.** Say it when Audio MIDI Setup shows an integer format, or when the
+  interface has several streams, even when all is well: no such device has been tried.
 
 ### 3. Dante Virtual Soundcard keeps its settings
 
 - **Do:** the same as check 2 with [Dante Virtual Soundcard](../README.md#dante). Look also at the clock
   status and the device view in Dante Controller.
 - **Expect:** no changed rate, latency or format, no clock warning, and no lost subscription.
-- **Report:** the version of Dante Virtual Soundcard, its channel count, and whether the first start took
-  long. After 3 s OpenComm may say that opening takes longer; after 10 s without audio it reports a fault.
+- **Then:** a slow start. Stop Dante Virtual Soundcard, start it again, and press Start in OpenComm as soon
+  as the device is in the list. After 3 s the state must be "Still opening", in a calm colour and without an
+  alert, and then "Listening". After 10 s without audio OpenComm reports a fault. It must go on trying,
+  with more time for each try (10, 20, then 30 s), and run in the end without your help.
+- **Report:** the version of Dante Virtual Soundcard, its channel count, and how many seconds the slow
+  start took.
 
 ### 4. An aggregate device keeps its settings
 
@@ -85,10 +94,11 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
 - **Do:** make the audio interface the default output of macOS, and look at its output meters. In the
   settings under Alerts, switch the sound on with "Internal speakers only", and tap both test buttons.
   Repeat it with headphones in the socket of the Mac. Then choose another output, disconnect it, and test
-  again.
-- **Expect:** the tone comes only from the speakers of the Mac. The output meters of the interface never
-  move. When the chosen output is missing, or the Mac has no speakers, there is **no** sound, and OpenComm
-  says so.
+  again. Last, unplug the interface while alerts arrive.
+- **Expect:** the tone comes only from the speakers of the Mac, never from the headphones: that socket may
+  feed the PA. The output meters of the interface never move. When the chosen output is missing, or the Mac
+  has no speakers, there is **no** sound, and OpenComm says so. After the interface is unplugged, the next
+  tone from the speakers plays normally.
 - **Report:** where you heard the tone in each case. Also whether rate and format of the outputs stayed the
   same.
 
@@ -108,7 +118,14 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
 - **Expect:** within a few seconds there is an alert, a band that names the device, and a line in the log.
   OpenComm does not open another input. When the device is back, it goes on by itself with the same
   channels, and the log says how long it was gone.
-- **Report:** the times, whether you had to do anything, and whether the interface kept its settings.
+- **Then:** if you have two identical interfaces, connect both, choose one, and quit. Move it to another
+  socket and open OpenComm. It finds the same one again, or it says that two inputs have this name and asks
+  you to choose. It must never listen to the other one without a word.
+- **Then:** if you have software that can take an input for itself alone ("exclusive" or "hog" mode), let it
+  take this input, and press Start in OpenComm. OpenComm must say that another app uses the input, must not
+  take it away from that app, and must start by itself when the app gives it back.
+- **Report:** the times, whether you had to do anything, and whether the interface kept its settings. For the
+  last part also the name of the other software.
 
 ### 9. Sleep and wake
 
@@ -119,31 +136,55 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
 - **Report:** the length in that line against the real one, and whether the clock times of later messages
   are right.
 
+### 10. Bluetooth headphones as the input
+
+- **Do:** play music on Bluetooth headphones, and choose their microphone as the input. Start and stop.
+- **Expect:** macOS can switch the headphones to their telephone quality while a microphone is open.
+  OpenComm cannot prevent that. After the stop the music must sound as before.
+- **Report:** whether the music changed, and whether it came back.
+
 ## B. Does it hear the right thing?
 
-### 10. Channel order
+### 11. Channel order
 
 - **Do:** send a tone or your voice to one input at a time: the first, one in the middle and the last. With
   Dante, use the receive channel numbers of Dante Controller. Look at the bars under "Add a channel" in the
   settings, or at `opencomm status`.
-- **Expect:** only the bar with that number moves, and the level is about right. On an aggregate device the
-  channels of the second part follow those of the first.
-- **Report:** each number that you fed and the number that moved. Report more than 32 channels, and a device
-  with several streams, even when all is well.
+- **Expect:** the input list shows all channels of the device. Only the bar with that number moves, and the
+  level is about right. On an aggregate device the channels of the second part follow those of the first.
+- **Report:** each number that you fed and the number that moved. Report more than 32 channels, an integer
+  format, and a device with several streams, even when all is well.
 
-### 11. The speech model on the graphics processor
+### 12. The speed of the speech model
 
-- **Do:** download the model in the settings under Speech. Say 20 short calls in Spanish and English while
-  your usual show software runs. Repeat it with people on several channels at once.
+- **Do:** download the default model in the settings under Speech, and let your usual show software run.
+  Let one person say 20 short calls in Spanish and English on one channel. Do it again with "Check doubtful
+  text twice" switched off, and switch it on again. Then let three people talk normally on three channels
+  for five minutes.
 - **Expect:** the settings say "Runs on the graphics processor (Metal)". The first load can take longer.
-  The other software and the interface stay smooth.
-- **Report:** Mac model, model, "Delay" in the status line for single calls and with several people, wrong
-  texts, and each time that OpenComm said that it is late or runs on the processor. Try it once with "Check
-  doubtful text twice" switched off (`transcription.double_check`), and compare the delay.
+  The text of the 20 calls comes only a little later with the check on. More than about 1 s later is too
+  slow. With three people, some doubtful texts have the tag "Unclear", there is no line "Speech lost", and
+  no single message comes much later than the others. The other software and the interface stay smooth.
+- **Report:** Mac model, "Delay" in the status line for the 20 calls with and without the check, and with
+  three people. Also wrong texts, and each time that OpenComm said that it is late or runs on the processor.
+
+### 13. Calls that are hard
+
+- **Do:** set `Q5` and `Q42` as keywords. Say these with a real voice:
+  1. "Cue five, three, two, one, go" and "Cue forty-two, three, two, one, go".
+  2. "Cue cinco, tres, dos, uno, dale" and "Cue cuarenta y dos, tres, dos, uno, dale".
+  3. An announcement of 12 s, read as you would in a show, without a long pause.
+  4. "Standby para el cue 42" next to loud music, until a message has the tag "Unclear".
+- **Expect:** each countdown raises the strong alert, for the right keyword. The announcement comes soon
+  after its last word, as one message or as several. A part whose first word is more than 12 s old when its
+  text appears has the tag "Late"; no other part has it. The unclear message has the mark of the keyword,
+  the tag "Unclear" and the strong alert together, in the main window, in the overlay and in the notification.
+- **Report:** the text that OpenComm wrote for each countdown, also when the alert was right. For the
+  announcement: the number of messages, their tags, and the seconds from the last word to the text.
 
 ## C. Do you notice it?
 
-### 12. Notifications, Dock icon and flash
+### 14. Notifications, Dock icon and flash
 
 - **Do:** put another app in front. Send a normal message, then a keyword. Do the same with a mixing
   app in full screen and the overlay window open.
@@ -153,7 +194,7 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
   the flash.
 - **Report:** what you saw and what you missed. Try it with a Focus mode of macOS on, too.
 
-### 13. Touchscreen
+### 15. Touchscreen
 
 - **Do:** use only the touchscreen: start, stop, mute, add and rename a channel, add a keyword, scroll the
   log, jump to the latest message, move the overlay, and close a sheet by tapping beside it.
@@ -161,59 +202,82 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
   and nothing needs a right click or a double click. Stop asks for a second tap.
 - **Then:** while OpenComm shows a problem, for example with the input unplugged, tap the top of the overlay:
   the main window opens. Drag the top of the overlay: it moves, and nothing opens.
+- **Then:** put the mixing software in front and the overlay over it, and drag the overlay with a finger. You
+  can read its state and its problem text from a metre away and hit its buttons without a miss. The
+  keyboard focus stays with the mixing software.
 - **Report:** model and driver of the screen, buttons that you missed, and texts that you could not read
   from your place at the desk.
 
-### 14. Closed windows
+### 16. Close, quit and open again
 
-- **Do:** while it listens, close the main window. Bring it back from the overlay, and from the Dock.
-- **Expect:** listening goes on, and the window comes back with the whole log.
-- **Report:** a way that did not work.
+- **Do:** while it listens, close the main window with the red button. Bring it back from the overlay, and
+  from the Dock. Then do this three times, each time with another keyword: type it in the settings and do
+  **not** tap Add. The first time close the window with the red button, the second time press Cmd-Q, and the
+  third time quit from the menu. Open the app again each time.
+- **Expect:** a closed window does not stop the listening, and it comes back with the whole log. Each
+  keyword is there, all messages are there, and no line says that OpenComm was not running.
+- **Then:** run `opencomm --demo`, make its window about 1024 by 768, and look at the top line and the bands
+  with problems. No text is cut off or lies over another one.
+- **Report:** a way that did not work, a missing keyword, and a picture of texts that do not fit.
 
 ## D. What happens when something fails?
 
-### 15. A start that fails
+### 17. A typing error in config.toml
+
+- **Do:** while it listens, open `~/Library/Application Support/OpenComm/config.toml` in your usual editor.
+  Remove a quotation mark and save. Tap "Mute alerts". Then use "Restore" in the notice.
+- **Expect:** within about 2 s a notice names the line, and OpenComm goes on listening with the old settings.
+  Muting works at once. After "Restore" the file is valid again, and the one with the error is beside it as
+  `config.toml.bak-` and the time.
+- **Report:** the editor, and what was different.
+
+### 18. A start that fails
 
 - **Do:** open the app with a folder in which it may not write:
   ```sh
   mkdir -p /tmp/oc-locked && chmod 500 /tmp/oc-locked
   open -n --env OPENCOMM_HOME=/tmp/oc-locked /Applications/OpenComm.app
   ```
-- **Expect:** a window says that OpenComm cannot start, with the folder and the reason.
+- **Expect:** a window says that OpenComm cannot start, with the folder and the reason, "Permission denied".
 - **Report:** a picture of it, or that nothing appeared.
 
-### 16. A second start while the first one hangs
+### 19. A second start while the first one hangs
 
-- **Do:** with OpenComm open, and never in a show: `pkill -STOP -x opencomm`, then
+- **Do:** with OpenComm open, and never in a show: `pkill -STOP -x opencomm`. Double-click the app in the
+  Finder, then click it in the Dock, and wait 10 s each time. Then
   `open -n /Applications/OpenComm.app`, and wait 10 s. After that, `pkill -CONT -x opencomm`.
-- **Expect:** a window says that OpenComm runs but does not answer. After the last command the first one
-  goes on.
-- **Report:** the text, or that nothing appeared.
+- **Expect:** after `open -n`, a window says that OpenComm runs but does not answer. After the last command
+  the first one goes on. For the Finder and the Dock nobody knows: macOS probably only brings the
+  hanging app to the front, and then nothing appears.
+- **Report:** for each of the three ways the text, or that nothing appeared.
 
-### 17. A crash
+### 20. A crash
 
 - **Do:** while it listens and after a few messages: `pkill -KILL -x opencomm`. Wait a minute and open the
   app again.
-- **Expect:** the messages are all there, and a line says for how long OpenComm was not running.
+- **Expect:** the messages are all there, and one line says for how long OpenComm was not running. The length
+  is right, or at most about 10 s too long.
 - **Report:** missing messages, and the length in that line.
 
 ## E. Does it last?
 
-### 18. A long run
+### 21. A long run
 
 - **Do:** listen for at least as long as your longest show day, best with real comms. Write down the memory
   once a minute:
   ```sh
-  while pid=$(pgrep -x opencomm | head -1) && [ -n "$pid" ]; do
-    echo "$(date +%T) $(ps -o rss=,%cpu= -p "$pid")"; sleep 60
+  while pid=$(pgrep -f 'MacOS/opencomm$' | head -1) && [ -n "$pid" ]; do
+    echo "$(date +%T) $(ps -o rss= -o %cpu= -p "$pid")"; sleep 60
   done | tee ~/opencomm-memory.txt
   ```
+  Each line must have the time and two numbers. The command finds the app and not the bridge of an agent
+  (`opencomm mcp`), when the app was opened from the Finder, the Dock or with `opencomm launch`.
 - **Expect:** the first number, the memory in KB, grows in the first minutes and then stays about level.
   OpenComm is as quick at the end as at the start, and the Mac does not become hot or loud.
 - **Report:** the file, the number of messages, and the total length of the "Audio missed" and "Speech lost"
   lines.
 
-### 19. An agent
+### 22. An agent
 
 - **Do:** only if you use one. Connect it as the [guide](agent-guide.md) says, and let it read the status and
   rename a channel. Once, use "Copy MCP configuration" with the app opened directly from the disk image.
