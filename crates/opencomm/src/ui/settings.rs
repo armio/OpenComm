@@ -2,7 +2,7 @@
 //! configuration of the backend.
 
 use super::{
-    i18n::{fill, kilohertz, megabytes, model_note, t},
+    i18n::{self, Strings, fill, kilohertz, megabytes, model_note, t},
     kit::{
         self, Btn, GAP, SliderDrag, Stepper, SwitchRow, Tone, choice, heading, icon, label_block,
         muted, row,
@@ -13,19 +13,19 @@ use super::{
     theme::{self, Look, channel_color, color, text},
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_kit_assets::IconName;
 use opencomm_core::{
-    MAX_CHANNELS,
-    api::{ChannelPatch, ExportFormat, Folder, ModelInfo, Request, SetInput},
+    APP_VERSION, MAX_CHANNELS,
+    api::{ApiError, ChannelPatch, ErrorCode, ExportFormat, Folder, ModelInfo, PermissionKind},
     config::{AUTO_OUTPUT, Keyword, McpAccess, TimeFormat, UiLanguage},
     levels::Meters,
     model::ChannelIndex,
-    status::{McpHttpState, ModelState, PermissionState},
+    status::{McpHttpState, ModelBackend, ModelState, PermissionState},
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
@@ -33,6 +33,11 @@ use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 const VOLUME_STEP: f64 = 0.05;
 /// The lowest and highest port that the configuration accepts.
 const PORTS: (u16, u16) = (1024, 65535);
+/// The same for `transcription.max_wait_s`.
+const WAITS: (u16, u16) = (3, 120);
+/// Settings without a control here.
+const FILE_ONLY: &str =
+    "vad.preset, vad.advanced, transcription.threads, logging.formats, mcp.require_token";
 
 pub struct SettingsView {
     state: Entity<AppState>,
@@ -42,8 +47,13 @@ pub struct SettingsView {
     title: Entity<InputState>,
     volume: SliderDrag,
     sensitivity: SliderDrag,
-    /// Chosen but not applied: applying it disconnects the agents.
-    port: Option<u16>,
+    /// Typed but not applied: applying it disconnects the agents.
+    port: Entity<InputState>,
+    /// The port of the configuration when the field was filled.
+    saved_port: u16,
+    alias: Entity<InputState>,
+    /// The keyword whose other spellings are open.
+    editing: Option<String>,
     levels: Entity<ChannelGrid>,
     _subscriptions: Vec<Subscription>,
 }
@@ -59,6 +69,34 @@ fn hundredths(value: f64) -> f64 {
     (value * 100.).round() / 100.
 }
 
+/// A word that a second tap removes.
+fn chip(id: String, word: &str, armed: bool, s: &'static Strings) -> Btn {
+    Btn::new(id)
+        .icon(if armed { IconName::Trash } else { IconName::X })
+        .label(if armed {
+            fill(s.remove_item_confirm, &[word])
+        } else {
+            word.to_owned()
+        })
+        .name(fill(s.remove_item, &[word]))
+        .tone(if armed { Tone::Danger } else { Tone::Neutral })
+}
+
+/// Small steps where a second matters.
+fn next_wait(wait: u16, up: bool) -> u16 {
+    let step = if wait < 15 || (wait == 15 && !up) {
+        1
+    } else {
+        5
+    };
+    let next = if up {
+        wait.saturating_add(step)
+    } else {
+        wait.saturating_sub(step)
+    };
+    next.clamp(WAITS.0, WAITS.1)
+}
+
 impl SettingsView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let s = t(cx);
@@ -68,8 +106,33 @@ impl SettingsView {
         let vocabulary = field(s.vocabulary_placeholder);
         let keyword = field(s.keyword_placeholder);
         let title = field(s.session_title_placeholder);
+        let alias = field(s.alias_placeholder);
+        let port = field(s.port);
+        let saved_port = state.read(cx).config.mcp.port;
+        port.update(cx, |port, cx| {
+            port.set_value(saved_port.to_string(), window, cx)
+        });
         let subscriptions = vec![
-            cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe_in(&state, window, |this, state, window, cx| {
+                let port = state.read(cx).config.mcp.port;
+                if port != this.saved_port {
+                    this.saved_port = port;
+                    this.port.update(cx, |field, cx| {
+                        field.set_value(port.to_string(), window, cx)
+                    });
+                }
+                cx.notify();
+            }),
+            cx.subscribe(&port, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&alias, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_alias(window, cx);
+                }
+            }),
             cx.subscribe_in(&vocabulary, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.add_word(window, cx);
@@ -91,7 +154,10 @@ impl SettingsView {
             title,
             volume: SliderDrag::default(),
             sensitivity: SliderDrag::default(),
-            port: None,
+            port,
+            saved_port,
+            alias,
+            editing: None,
             levels: cx.new(|cx| ChannelGrid::new(state.clone(), cx)),
             state,
             _subscriptions: subscriptions,
@@ -138,6 +204,156 @@ impl SettingsView {
                 self.act(cx, |state, cx| state.set_keywords(json!(keywords), cx));
             }
         }
+    }
+
+    fn add_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(word) = self.editing.clone() else {
+            return;
+        };
+        if let Some(alias) = Self::take(&self.alias, window, cx) {
+            let mut keywords = self.state.read(cx).config.alerts.keywords.clone();
+            if let Some(keyword) = keywords.iter_mut().find(|k| k.word == word)
+                && !keyword.aliases.contains(&alias)
+            {
+                keyword.aliases.push(alias);
+                self.act(cx, |state, cx| state.set_keywords(json!(keywords), cx));
+            }
+        }
+    }
+
+    /// The typed port when the configuration accepts it.
+    fn typed_port(&self, cx: &Context<Self>) -> Option<u16> {
+        let port = self.port.read(cx).value().trim().parse().ok()?;
+        (PORTS.0..=PORTS.1).contains(&port).then_some(port)
+    }
+
+    /// Fills in a port that no program uses now, for a user without a keyboard.
+    fn find_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr());
+        match free {
+            Ok(address) => self.port.update(cx, |field, cx| {
+                field.set_value(address.port().to_string(), window, cx)
+            }),
+            Err(error) => {
+                let error = ApiError::new(ErrorCode::Io, error.to_string());
+                self.act(cx, |state, cx| state.show_error(&error, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Each keyword with its other spellings, which the model may write instead.
+    fn keywords(&self, keywords: &[Keyword], cx: &mut Context<Self>) -> Div {
+        let s = t(cx);
+        let cards: Vec<_> = keywords
+            .iter()
+            .enumerate()
+            .map(|(ix, keyword)| {
+                let open = self.editing.as_ref() == Some(&keyword.word);
+                let word = keyword.word.clone();
+                let armed = self
+                    .state
+                    .read(cx)
+                    .is_armed(&Confirm::RemoveKeyword(word.clone()));
+                let remove = chip(format!("keyword-{ix}"), &word, armed, s).on_tap(cx.listener({
+                    let word = word.clone();
+                    move |this, _, _, cx| {
+                        this.act(cx, |state, cx| {
+                            if state.confirm(Confirm::RemoveKeyword(word.clone()), cx) {
+                                let mut keywords = state.config.alerts.keywords.clone();
+                                keywords.retain(|k| k.word != word);
+                                state.set_keywords(json!(keywords), cx);
+                            }
+                        });
+                    }
+                }));
+                let others = keyword.aliases.join(", ");
+                let edit = Btn::new(format!("aliases-{ix}"))
+                    .icon(if open {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .label(s.aliases)
+                    .on_tap(cx.listener({
+                        let word = word.clone();
+                        move |this, _, window, cx| {
+                            // A text typed for one word is not meant for another.
+                            Self::take(&this.alias, window, cx);
+                            this.editing = (!open).then(|| word.clone());
+                            cx.notify();
+                        }
+                    }));
+                kit::column()
+                    .w_full()
+                    .p_2()
+                    .gap(GAP)
+                    .rounded(kit::RADIUS)
+                    .bg(color(theme::CARD))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .justify_between()
+                            .gap(GAP)
+                            .child(remove)
+                            .child(edit),
+                    )
+                    .when(!open && !others.is_empty(), |el| {
+                        el.child(muted(fill(s.aliases_list, &[&others]), cx).px_2())
+                    })
+                    .when(open, |el| {
+                        el.child(muted(s.aliases_help, cx).px_2())
+                            .child(self.aliases(keyword, cx))
+                            .child(
+                                row()
+                                    .gap(GAP)
+                                    .child(kit::field(
+                                        "alias-field",
+                                        &self.alias,
+                                        s.alias_placeholder,
+                                    ))
+                                    .child(
+                                        Btn::new("alias-add")
+                                            .icon(IconName::Plus)
+                                            .label(s.add)
+                                            .big()
+                                            .on_tap(cx.listener(|this, _, window, cx| {
+                                                this.add_alias(window, cx)
+                                            })),
+                                    ),
+                            )
+                    })
+            })
+            .collect();
+        kit::column().w_full().gap(GAP).children(cards)
+    }
+
+    fn aliases(&self, keyword: &Keyword, cx: &mut Context<Self>) -> Div {
+        let s = t(cx);
+        let chips: Vec<_> = keyword
+            .aliases
+            .iter()
+            .enumerate()
+            .map(|(ix, alias)| {
+                let action = Confirm::RemoveAlias(keyword.word.clone(), alias.clone());
+                let armed = self.state.read(cx).is_armed(&action);
+                let (word, alias) = (keyword.word.clone(), alias.clone());
+                chip(format!("alias-{ix}"), &alias, armed, s).on_tap(cx.listener(
+                    move |this, _, _, cx| {
+                        this.act(cx, |state, cx| {
+                            if state.confirm(action.clone(), cx) {
+                                let mut keywords = state.config.alerts.keywords.clone();
+                                if let Some(k) = keywords.iter_mut().find(|k| k.word == word) {
+                                    k.aliases.retain(|a| *a != alias);
+                                }
+                                state.set_keywords(json!(keywords), cx);
+                            }
+                        });
+                    },
+                ))
+            })
+            .collect();
+        row().flex_wrap().gap(GAP).children(chips)
     }
 
     /// A row that switches one boolean of the configuration.
@@ -204,22 +420,15 @@ impl SettingsView {
             .enumerate()
             .map(|(ix, word)| {
                 let armed = state.is_armed(&action(word.clone()));
-                Btn::new(format!("{id}-{ix}"))
-                    .icon(if armed { IconName::Trash } else { IconName::X })
-                    .label(if armed {
-                        fill(s.remove_item_confirm, &[&word])
-                    } else {
-                        word.clone()
-                    })
-                    .name(fill(s.remove_item, &[&word]))
-                    .tone(if armed { Tone::Danger } else { Tone::Neutral })
-                    .on_tap(cx.listener(move |this, _, _, cx| {
+                chip(format!("{id}-{ix}"), &word, armed, s).on_tap(cx.listener(
+                    move |this, _, _, cx| {
                         this.act(cx, |state, cx| {
                             if state.confirm(action(word.clone()), cx) {
                                 remove(state, &word, cx);
                             }
                         });
-                    }))
+                    },
+                ))
             })
             .collect();
         row().flex_wrap().gap(GAP).children(chips)
@@ -268,14 +477,19 @@ impl SettingsView {
         let wanted = config.input.device.clone();
         let chosen = wanted
             .as_deref()
-            .and_then(|wanted| state.devices.find_input(wanted).ok())
+            .and_then(|wanted| {
+                let name = config.input.device_name.as_deref();
+                state.devices.find_input_device(wanted, name).ok()
+            })
             .map(|d| d.id.clone());
         let running = state.capture.state.is_active();
         let mut devices: Vec<AnyElement> = Vec::new();
         for (ix, device) in state.devices.inputs.iter().enumerate() {
             let selected = chosen.as_ref() == Some(&device.id);
             let id = device.id.clone();
+            let name = device.name.clone();
             let armed = state.is_armed(&Confirm::SwitchDevice(id.clone()));
+            let gone = state.is_armed(&Confirm::ForceDevice(id.clone()));
             let details = fill(
                 if device.channels == 1 {
                     s.device_details_one
@@ -293,30 +507,31 @@ impl SettingsView {
                 }
                 this.act(cx, |state, cx| {
                     // Changing the input of a running show interrupts it.
-                    if !running || state.confirm(Confirm::SwitchDevice(id.clone()), cx) {
-                        let request = SetInput {
-                            device: Some(id.clone()),
-                            ..Default::default()
-                        };
-                        state.send(Request::SetInput(request), cx);
+                    if !running || gone || state.confirm(Confirm::SwitchDevice(id.clone()), cx) {
+                        state.choose_input(id.clone(), name.clone(), cx);
                     }
                 });
             });
-            let help = if armed {
+            let help = if gone {
+                s.device_force_confirm.into()
+            } else if armed {
                 s.switch_device_confirm.into()
             } else {
                 details.into()
             };
             devices.push(
                 choice(format!("device-{ix}"), selected, Some(Rc::new(tapped)))
-                    .when(armed, |el| el.border_color(color(theme::WARNING)))
+                    .when(armed || gone, |el| el.border_color(color(theme::WARNING)))
                     .child(label_block(device.name.clone(), Some(help), cx))
                     .into_any_element(),
             );
         }
         let nothing = devices.is_empty();
         if let Some(missing) = wanted.filter(|_| chosen.is_none()) {
-            let name = state.capture.device_name.clone().unwrap_or(missing);
+            let known = config.input.device_name.clone();
+            let name = known
+                .or_else(|| state.capture.device_name.clone())
+                .unwrap_or(missing);
             devices.insert(
                 0,
                 row()
@@ -449,6 +664,17 @@ impl SettingsView {
                 &state_text,
             ],
         );
+        let running = self.state.read(cx).model.as_ref().and_then(|status| {
+            (status.loaded_id.as_ref() == Some(&model.id))
+                .then_some(status.backend)
+                .flatten()
+        });
+        let runs_on = running.map(|backend| match backend {
+            ModelBackend::Gpu => muted(s.runs_on_gpu, cx),
+            ModelBackend::Processor => {
+                muted(s.runs_on_processor, cx).text_color(color(theme::WARNING))
+            }
+        });
         let note = model_note(model, Look::get(cx).lang).to_owned();
         let id = model.id.clone();
         let button = |name: &str, label: SharedString, tone| {
@@ -544,11 +770,16 @@ impl SettingsView {
                 )
             })
             .child(muted(details, cx))
+            .children(runs_on)
             .children((!note.is_empty()).then(|| muted(note, cx)))
             .children(
                 model
                     .error
                     .clone()
+                    .map(|error| match i18n::cause(&error, s) {
+                        Some(cause) => format!("{cause}\n{error}"),
+                        None => error,
+                    })
                     .map(|error| muted(error, cx).text_color(color(theme::DANGER_PRESSED))),
             )
             .when(model.state == ModelState::Downloading, |el| {
@@ -596,7 +827,9 @@ impl SettingsView {
             let value = value.round().clamp(0., 100.) as u8;
             this.patch(json!({ "vad": { "sensitivity": value } }), cx);
         };
-        let (view, stepped) = (cx.weak_entity(), cx.weak_entity());
+        let (view, stepped, waiting) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
+        let wait = config.transcription.max_wait_s;
+        let config_file = self.state.read(cx).paths.config_file();
         kit::column()
             .gap_3()
             .child(heading(s.model, cx))
@@ -634,12 +867,39 @@ impl SettingsView {
                         ),
                     ),
             )
+            .child(
+                row()
+                    .gap_4()
+                    .child(label_block(s.max_wait, Some(s.max_wait_help.into()), cx))
+                    .child(
+                        Stepper {
+                            id: "max-wait",
+                            value: format!("{wait} s").into(),
+                            minus: s.decrease.into(),
+                            plus: s.increase.into(),
+                            can_minus: wait > WAITS.0,
+                            can_plus: wait < WAITS.1,
+                        }
+                        .render(
+                            move |direction, _, cx| {
+                                let next = next_wait(wait, direction > 0.);
+                                let patch = json!({ "transcription": { "max_wait_s": next } });
+                                let _ = waiting.update(cx, |this, cx| this.patch(patch, cx));
+                            },
+                            cx,
+                        ),
+                    ),
+            )
             .child(heading(s.vocabulary, cx))
             .child(muted(fill(s.vocabulary_help, &[&vocabulary_models]), cx))
             .child(
                 row()
                     .gap(GAP)
-                    .child(kit::field("vocabulary-field", &self.vocabulary, cx))
+                    .child(kit::field(
+                        "vocabulary-field",
+                        &self.vocabulary,
+                        s.vocabulary_placeholder,
+                    ))
                     .child(
                         Btn::new("vocabulary-add")
                             .icon(IconName::Plus)
@@ -659,6 +919,27 @@ impl SettingsView {
                 },
                 cx,
             ))
+            .child(
+                muted(
+                    fill(
+                        s.file_only,
+                        &[&config_file.display().to_string(), FILE_ONLY],
+                    ),
+                    cx,
+                )
+                .pt_4(),
+            )
+            .child(
+                row().child(
+                    Btn::new("open-config")
+                        .icon(IconName::FolderOpen)
+                        .label(s.open_config_folder)
+                        .big()
+                        .on_tap(cx.listener(|this, _, _, cx| {
+                            this.act(cx, |state, cx| state.open_folder(Folder::Config, cx));
+                        })),
+                ),
+            )
     }
 
     // ---- Alerts ----
@@ -733,17 +1014,33 @@ impl SettingsView {
         let s = t(cx);
         let state = self.state.read(cx);
         let alerts = state.config.alerts.clone();
-        let denied = matches!(
-            state.permissions.notifications,
-            PermissionState::Denied | PermissionState::Restricted
-        );
+        let (notification_help, permit) = match state.permissions.notifications {
+            PermissionState::NotDetermined => (s.notifications_not_asked, Some(s.allow)),
+            PermissionState::Denied => (s.notifications_denied, Some(s.open_system_settings)),
+            PermissionState::Restricted => (s.notifications_denied, None),
+            PermissionState::Granted | PermissionState::NotApplicable => {
+                (s.alert_notification_help, None)
+            }
+        };
+        let permit =
+            permit.filter(|_| alerts.notification).map(|label| {
+                row().justify_end().child(
+                    Btn::new("allow-notifications")
+                        .label(label)
+                        .big()
+                        .on_tap(cx.listener(|this, _, _, cx| {
+                            this.act(cx, |state, cx| {
+                                state.request_permission(PermissionKind::Notifications, cx)
+                            });
+                        })),
+                )
+            });
         let volume = alerts.sound.volume;
         let (view, stepped) = (cx.weak_entity(), cx.weak_entity());
         let set = |value: f64, cx: &mut Context<Self>, this: &mut Self| {
             let value = hundredths(value.clamp(0., 1.));
             this.patch(json!({ "alerts": { "sound": { "volume": value } } }), cx);
         };
-        let words = alerts.keywords.iter().map(|k| k.word.clone()).collect();
         let test =
             |id: &'static str, label: &'static str, keyword: bool, cx: &mut Context<Self>| {
                 Btn::new(id)
@@ -773,15 +1070,12 @@ impl SettingsView {
             .child(self.toggle(
                 "alert-notification",
                 s.alert_notification,
-                Some(if denied {
-                    s.notifications_denied
-                } else {
-                    s.alert_notification_help
-                }),
+                Some(notification_help),
                 alerts.notification,
                 |on| json!({ "alerts": { "notification": on } }),
                 cx,
             ))
+            .children(permit)
             .child(self.toggle(
                 "alert-dock",
                 s.alert_dock,
@@ -839,7 +1133,11 @@ impl SettingsView {
             .child(
                 row()
                     .gap(GAP)
-                    .child(kit::field("keyword-field", &self.keyword, cx))
+                    .child(kit::field(
+                        "keyword-field",
+                        &self.keyword,
+                        s.keyword_placeholder,
+                    ))
                     .child(
                         Btn::new("keyword-add")
                             .icon(IconName::Plus)
@@ -850,17 +1148,7 @@ impl SettingsView {
                             ),
                     ),
             )
-            .child(self.chips(
-                "keyword",
-                words,
-                Confirm::RemoveKeyword,
-                |state, word, cx| {
-                    let mut keywords = state.config.alerts.keywords.clone();
-                    keywords.retain(|k| k.word != word);
-                    state.set_keywords(json!(keywords), cx);
-                },
-                cx,
-            ))
+            .child(self.keywords(&alerts.keywords, cx))
     }
 
     // ---- Display ----
@@ -957,6 +1245,17 @@ impl SettingsView {
                 |on| json!({ "ui": { "always_on_top": on } }),
                 cx,
             ))
+            .child(heading(s.about, cx))
+            .child(muted(fill(s.about_help, &[APP_VERSION]), cx))
+            .child(
+                row().child(
+                    Btn::new("licences")
+                        .icon(IconName::FileText)
+                        .label(s.licences)
+                        .big()
+                        .on_tap(|_, _, cx| show_licences(cx)),
+                ),
+            )
     }
 
     // ---- Agents ----
@@ -966,7 +1265,8 @@ impl SettingsView {
         let state = self.state.read(cx);
         let mcp = state.config.mcp.clone();
         let status = state.mcp.clone();
-        let port = self.port.unwrap_or(mcp.port);
+        let port = self.typed_port(cx);
+        let changed = port != Some(mcp.port);
         let (tint, line) = match status.state {
             McpHttpState::Disabled => (theme::MUTED_TEXT, s.agents_disabled.to_owned()),
             McpHttpState::Listening => (theme::ACCENT, status.url.unwrap_or_default()),
@@ -981,7 +1281,6 @@ impl SettingsView {
                     .unwrap_or_else(|| s.status_agents_error.into()),
             ),
         };
-        let view = cx.weak_entity();
         kit::column()
             .gap_3()
             .child(self.toggle(
@@ -1027,41 +1326,36 @@ impl SettingsView {
             .child(heading(s.port, cx))
             .child(
                 row()
-                    .gap_3()
+                    .flex_wrap()
+                    .gap(GAP)
+                    .child(div().w(px(140.)).flex().child(kit::field(
+                        "port-field",
+                        &self.port,
+                        s.port,
+                    )))
                     .child(
-                        Stepper {
-                            id: "port",
-                            value: port.to_string().into(),
-                            minus: s.decrease.into(),
-                            plus: s.increase.into(),
-                            can_minus: port > PORTS.0,
-                            can_plus: port < PORTS.1,
-                        }
-                        .render(
-                            move |direction, _, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    let next = i32::from(port) + direction as i32;
-                                    this.port = u16::try_from(next).ok();
-                                    cx.notify();
-                                });
-                            },
-                            cx,
-                        ),
+                        Btn::new("port-free")
+                            .label(s.port_free)
+                            .big()
+                            .on_tap(cx.listener(|this, _, window, cx| this.find_port(window, cx))),
                     )
-                    .when(port != mcp.port, |el| {
+                    .when(changed, |el| {
                         el.child(
                             Btn::new("port-apply")
                                 .label(s.apply)
                                 .tone(Tone::Primary)
                                 .big()
+                                .disabled(port.is_none())
                                 .on_tap(cx.listener(move |this, _, _, cx| {
-                                    this.port = None;
-                                    this.patch(json!({ "mcp": { "port": port } }), cx);
+                                    if let Some(port) = port {
+                                        this.patch(json!({ "mcp": { "port": port } }), cx);
+                                    }
                                 })),
                         )
                     }),
             )
             .child(heading(s.connect_agent, cx))
+            .child(muted(s.agent_reads, cx))
             .child(muted(s.copy_help, cx))
             .child(
                 row()
@@ -1154,7 +1448,11 @@ impl SettingsView {
             .child(
                 row()
                     .gap(GAP)
-                    .child(kit::field("session-title", &self.title, cx))
+                    .child(kit::field(
+                        "session-title",
+                        &self.title,
+                        s.session_title_placeholder,
+                    ))
                     .child(
                         Btn::new("session-new")
                             .icon(IconName::Plus)
@@ -1255,7 +1553,10 @@ impl ChannelGrid {
             .input
             .device
             .as_deref()
-            .and_then(|id| state.devices.find_input(id).ok())
+            .and_then(|id| {
+                let name = state.config.input.device_name.as_deref();
+                state.devices.find_input_device(id, name).ok()
+            })
             .map(|d| d.channels);
         listed
             .unwrap_or_else(|| self.meters.channels())
@@ -1322,6 +1623,23 @@ impl Render for ChannelGrid {
             .gap_3()
             .child(muted(s.add_channel_help, cx))
             .child(row().flex_wrap().gap(GAP).children(buttons))
+    }
+}
+
+const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
+
+/// The file is in the app bundle. A build outside a bundle has none, so the page in the repository
+/// opens.
+fn show_licences(cx: &mut App) {
+    let file = std::env::current_exe()
+        .ok()
+        .and_then(|program| Some(program.parent()?.parent()?.join("Resources").join(NOTICES)))
+        .filter(|file| file.is_file());
+    match file {
+        Some(file) => cx.open_with_system(&file),
+        None => cx.open_url(&format!(
+            "https://github.com/armio/opencomm/blob/main/{NOTICES}"
+        )),
     }
 }
 

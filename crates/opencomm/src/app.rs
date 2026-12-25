@@ -86,8 +86,16 @@ impl Core {
             },
         )?;
 
-        let server = AgentServer::spawn(handle.clone(), &paths, primary.listener.take())
-            .context("cannot start the server for agents")?;
+        if let Some(error) = &primary.socket_error {
+            tracing::error!("no control socket: {error}");
+        }
+        let server = AgentServer::spawn(
+            handle.clone(),
+            &paths,
+            primary.listener.take(),
+            primary.socket_error.clone(),
+        )
+        .context("cannot start the server for agents")?;
         // Without it the app works; only edits by hand need a restart.
         let watcher = ConfigWatcher::spawn(handle.clone(), &paths)
             .inspect_err(|error| tracing::error!("config.toml is not watched: {error}"))

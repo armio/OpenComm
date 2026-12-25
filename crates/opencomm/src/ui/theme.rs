@@ -149,9 +149,22 @@ fn contrast(a: u32, b: u32) -> f32 {
     contrast_rgba(rgb(a), rgb(b))
 }
 
-fn contrast_rgba(a: Rgba, b: Rgba) -> f32 {
+pub fn contrast_rgba(a: Rgba, b: Rgba) -> f32 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `part` of one color over another.
+#[cfg(test)]
+pub fn mix(over: u32, under: u32, part: f32) -> Rgba {
+    let (over, under) = (rgb(over), rgb(under));
+    let mix = |over: f32, under: f32| over * part + under * (1. - part);
+    Rgba {
+        r: mix(over.r, under.r),
+        g: mix(over.g, under.g),
+        b: mix(over.b, under.b),
+        a: 1.,
+    }
 }
 
 fn readable(hex: u32) -> Hsla {

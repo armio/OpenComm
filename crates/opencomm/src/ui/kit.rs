@@ -3,7 +3,7 @@
 
 use super::theme::{self, color, text};
 use gpui::{
-    App, Bounds, ClickEvent, CursorStyle, Div, ElementId, Entity, FontWeight, Hsla,
+    App, Bounds, ClickEvent, CursorStyle, Div, ElementId, Entity, Focusable as _, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement as _, Pixels, RenderOnce, Role, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Svg, Window, canvas, div,
@@ -592,34 +592,68 @@ pub fn slider(
         )
 }
 
-/// A text field. It takes the drag itself, for the selection of text.
-pub fn field(id: &'static str, state: &Entity<InputState>, cx: &App) -> Div {
-    #[cfg(not(test))]
-    let _ = id;
-    div()
-        .relative()
-        .flex_1()
-        .min_w_0()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            // `Input::h` counts only for fields of several lines.
-            gpui::Styled::h(Input::new(state), px(PRIMARY_TARGET))
-                .px_4()
-                .bg(color(theme::CARD))
-                .text_size(text(18., cx)),
-        )
-        .map(|el| {
-            #[cfg(test)]
-            let el = el.child(
-                canvas(
-                    move |bounds, window, _| audit::record(id, bounds, PRIMARY_TARGET, window),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            );
-            el
-        })
+/// A text field. Until a tap gives it the focus it is only a picture of the text, so that a finger
+/// can scroll the sheet from there. With the focus it takes the drag itself, for selecting text.
+#[derive(IntoElement)]
+pub struct Field {
+    id: &'static str,
+    state: Entity<InputState>,
+    /// Shown while the field is empty.
+    placeholder: &'static str,
+}
+
+pub fn field(id: &'static str, state: &Entity<InputState>, placeholder: &'static str) -> Field {
+    Field {
+        id,
+        state: state.clone(),
+        placeholder,
+    }
+}
+
+impl RenderOnce for Field {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let base = target(self.id, PRIMARY_TARGET).flex_1().min_w_0();
+        if self.state.focus_handle(cx).contains_focused(window, cx) {
+            return base
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    // `Input::h` counts only for fields of several lines.
+                    gpui::Styled::h(Input::new(&self.state), px(PRIMARY_TARGET - 4.))
+                        .px_4()
+                        .bg(color(theme::CARD))
+                        .text_size(text(18., cx)),
+                );
+        }
+        let value = self.state.read(cx).value();
+        let empty = value.is_empty();
+        let state = self.state;
+        base.role(Role::TextInput)
+            .aria_label(if empty {
+                SharedString::from(self.placeholder)
+            } else {
+                value.clone()
+            })
+            .cursor_text()
+            .px_4()
+            .bg(color(theme::CARD))
+            .border_color(color(theme::BORDER))
+            .text_size(text(18., cx))
+            .text_color(color(if empty {
+                theme::MUTED_TEXT
+            } else {
+                theme::TEXT
+            }))
+            .child(div().min_w_0().truncate().child(if empty {
+                self.placeholder.into()
+            } else {
+                value
+            }))
+            .on_click(move |_, window, cx| {
+                state.update(cx, |state, cx| state.focus(window, cx));
+                window.refresh();
+            })
+    }
 }
 
 /// A progress bar.

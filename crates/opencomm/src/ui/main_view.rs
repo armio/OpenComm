@@ -5,10 +5,10 @@ use super::{
     chat::ChatView,
     i18n::{self, fill, t},
     kit::{self, Btn, Tone, icon, row},
-    notices::notice,
+    notices::{self, notice},
     pan::{PanState, pannable},
     settings::SettingsView,
-    state::{AppState, Confirm, Notice, Sheet, UiEvent},
+    state::{AppState, Confirm, MAX_BANDS, Notice, Sheet, UiEvent},
     strip::Strip,
     theme::{self, color, text},
 };
@@ -22,7 +22,7 @@ use gpui_kit_assets::IconName;
 use opencomm_core::{
     config::McpAccess,
     events::AlertLevel,
-    status::{CaptureState, McpHttpState, ModelState},
+    status::{CaptureState, McpHttpState, ModelBackend, ModelState},
 };
 use std::time::Duration;
 
@@ -135,9 +135,13 @@ impl Render for StatusLine {
                 .child(div().size(px(10.)).rounded_full().bg(color(tint)))
                 .child(content)
         };
+        let behind = state.is_behind();
         let model = state.model.as_ref().map(|model| {
             let percent = format!("{:.0}", model.progress.unwrap_or_default() * 100.);
             let (tint, label) = match model.state {
+                ModelState::Ready if behind || model.backend == Some(ModelBackend::Processor) => {
+                    (theme::WARNING, s.model_ready.to_owned())
+                }
                 ModelState::Ready => (theme::ACCENT, s.model_ready.to_owned()),
                 ModelState::Loading => (theme::WARNING, s.model_loading.into()),
                 ModelState::Downloading => (theme::WARNING, fill(s.model_downloading, &[&percent])),
@@ -157,14 +161,18 @@ impl Render for StatusLine {
                 format!("{}: {}", m.name, fill(s.model_downloading, &[&percent]))
             });
         let mut work = fill(s.status_queue, &[&state.queue.depth.to_string()]);
-        if let Some(ms) = state.latency_ms {
+        // What waits now can be later than the last message was.
+        let wait = behind.then_some(state.queue.oldest_wait_ms);
+        if let Some(ms) = state.latency_ms.max(wait) {
             work += "  ·  ";
             work += &fill(
                 s.status_latency,
                 &[&format!("{:.1}", f64::from(ms) / 1000.)],
             );
         }
-        let session = state.session.as_ref().map(|session| {
+        // A narrow window has no room for all of it. The session is in the settings too.
+        let roomy = window.viewport_size().width > theme::text(740., cx);
+        let session = state.session.as_ref().filter(|_| roomy).map(|session| {
             let elapsed = i18n::elapsed(session.started_at);
             let title = (!session.title.is_empty()).then(|| format!("{}  ·", session.title));
             (title, elapsed)
@@ -191,7 +199,15 @@ impl Render for StatusLine {
             .whitespace_nowrap()
             .overflow_hidden()
             .children(model)
-            .child(div().flex_shrink_0().child(work))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(behind, |el| {
+                        el.font_weight(FontWeight::BOLD)
+                            .text_color(color(theme::WARNING))
+                    })
+                    .child(work),
+            )
             .child(
                 div()
                     .flex_1()
@@ -220,6 +236,8 @@ pub struct MainView {
     pub flash: Entity<Flash>,
     /// The view inside the open sheet.
     sheet: Option<(Sheet, AnyView)>,
+    /// The channel inside the open sheet, which can hold a name that is not saved yet.
+    channel: Option<Entity<ChannelView>>,
     setup_pan: PanState,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -251,6 +269,7 @@ impl MainView {
             flash: cx.new(|_| Flash::default()),
             state,
             sheet: None,
+            channel: None,
             setup_pan: PanState::default(),
             focus,
             _subscriptions: subscriptions,
@@ -265,6 +284,10 @@ impl MainView {
         let current = self.sheet.as_ref().map(|(sheet, _)| *sheet);
         if wanted == current {
             return;
+        }
+        // However the sheet was closed: a typed name is meant.
+        if let Some(channel) = self.channel.take() {
+            channel.update(cx, |channel, cx| channel.save_name(cx));
         }
         let state = self.state.clone();
         self.sheet = match (wanted, self.sheet.take()) {
@@ -283,6 +306,7 @@ impl MainView {
             }
             (Some(sheet @ Sheet::Channel(channel, _)), _) => {
                 let view = cx.new(|cx| ChannelView::new(state, channel, window, cx));
+                self.channel = Some(view.clone());
                 Some((sheet, view.into()))
             }
         };
@@ -323,6 +347,9 @@ impl MainView {
         let (tint, name, label) = match state.capture.state {
             CaptureState::Stopped => (theme::MUTED_TEXT, IconName::MicOff, s.state_stopped),
             CaptureState::Starting => (theme::WARNING, IconName::Mic, s.state_starting),
+            CaptureState::Running if state.is_behind() => {
+                (theme::WARNING, IconName::ClockAlert, s.state_behind)
+            }
             CaptureState::Running => (theme::ACCENT, IconName::Mic, s.state_running),
             CaptureState::Reconnecting => (theme::WARNING, IconName::Unplug, s.state_reconnecting),
         };
@@ -443,6 +470,54 @@ impl MainView {
             )
     }
 
+    /// Opens and closes the list of all problems, so that several of them leave room for the log.
+    fn more(&self, rest: &[Notice], all: bool, cx: &mut Context<Self>) -> AnyElement {
+        let s = t(cx);
+        let label = if all {
+            s.fewer_problems.to_owned()
+        } else {
+            let state = self.state.read(cx);
+            let titles: Vec<_> = rest
+                .iter()
+                .map(|kind| notices::title(*kind, state, cx).to_string())
+                .collect();
+            fill(
+                s.more_problems,
+                &[&rest.len().to_string(), &titles.join(" · ")],
+            )
+        };
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .p(px(10.))
+            .child(
+                kit::target("more-problems", kit::TARGET)
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .w_full()
+                    .px_3()
+                    .gap_3()
+                    .bg(color(theme::SURFACE))
+                    .active(|s| s.bg(color(theme::PRESSED)))
+                    .text_size(text(15., cx))
+                    .child(icon(
+                        if all {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        24.,
+                        color(theme::TEXT),
+                    ))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.show_all_notices(!all, cx));
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn setup(&self, notices: &[Notice], cx: &mut Context<Self>) -> AnyElement {
         let cards = notices
             .iter()
@@ -540,20 +615,26 @@ impl MainView {
                                         .on_tap(cx.listener(close)),
                                 ),
                         )
-                        .child(div().flex_1().min_h_0().child(view.clone())),
+                        .child(div().flex_1().min_h_0().child(view.clone()))
+                        .children(self.toasts(window, cx)),
                 )
                 .into_any_element(),
         )
     }
 
-    fn toasts(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// Messages about what the user did. They take their own place above the status line, because the
+    /// newest text of the log is right there and must not be covered.
+    fn toasts(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let state = self.state.read(cx);
         if state.toasts.is_empty() {
             return None;
         }
+        // A low window keeps its room for the log.
+        let low = window.viewport_size().height < px(700.);
         let toasts: Vec<_> = state
             .toasts
             .iter()
+            .skip(if low { state.toasts.len() - 1 } else { 0 })
             .map(|toast| {
                 let id = toast.id;
                 let (name, tint) = if toast.error {
@@ -586,6 +667,7 @@ impl MainView {
                             .children(toast.detail.clone().map(|detail| {
                                 div()
                                     .line_clamp(3)
+                                    .text_ellipsis()
                                     .text_size(text(15., cx))
                                     .text_color(color(theme::SOFT_TEXT))
                                     .child(detail)
@@ -600,11 +682,10 @@ impl MainView {
             .collect();
         Some(
             kit::column()
-                .absolute()
-                .bottom(px(56.))
-                .left_4()
-                .w(px(460.))
-                .max_w(relative(0.9))
+                .flex_shrink_0()
+                .w_full()
+                .px_3()
+                .py(px(10.))
                 .gap(kit::GAP)
                 .children(toasts),
         )
@@ -620,12 +701,22 @@ impl Render for MainView {
         let fresh = state.log.read(cx).len() == 0;
         // The strip offers channels, which has no use before there is an input.
         let strip = state.has_input();
-        let large = fresh && !notices.is_empty();
+        let all = state.all_notices && notices.len() > MAX_BANDS;
+        let large = all || (fresh && !notices.is_empty());
+        let shown = if large {
+            0
+        } else if notices.len() > MAX_BANDS {
+            1
+        } else {
+            notices.len()
+        };
         let bands: Vec<_> = notices
             .iter()
-            .filter(|_| !large)
+            .take(shown)
             .map(|kind| notice(*kind, false, &self.state, cx).into_any_element())
             .collect();
+        let rest = notices.get(shown..).unwrap_or_default();
+        let more = (all || (!large && !rest.is_empty())).then(|| self.more(rest, all, cx));
         let status_height = text(15., cx) * 1.4 + px(18.);
         div()
             .id("main")
@@ -662,6 +753,7 @@ impl Render for MainView {
                         )
                     })
                     .children(bands)
+                    .children(more)
                     .map(|el| {
                         if large {
                             el.child(self.setup(&notices, cx))
@@ -673,6 +765,7 @@ impl Render for MainView {
                             )
                         }
                     })
+                    .children(self.toasts(window, cx).filter(|_| self.sheet.is_none()))
                     .child(
                         self.status.clone().cached(
                             StyleRefinement::default()
@@ -683,7 +776,6 @@ impl Render for MainView {
                     ),
             )
             .children(self.sheet(window, cx))
-            .children(self.toasts(cx))
             // Last, without listeners: it is drawn over everything and lets every tap through.
             .child(
                 self.flash

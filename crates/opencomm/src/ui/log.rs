@@ -1,7 +1,8 @@
 //! What the chat log shows. No drawing here, so it is tested without a window.
 //!
 //! The rows are the saved messages in the order of their ids, then the utterances that are still
-//! spoken or transcribed. Each change says which rows it touched, so the list measures only those.
+//! spoken or transcribed. Only a few of those have a row, because a slow model lets many wait, and they
+//! must not push the finished messages off the screen. Each change says which rows it touched, so the list measures only those.
 
 use gpui::{Context, EventEmitter};
 use opencomm_core::{
@@ -13,6 +14,10 @@ use std::{ops::Range, sync::Arc};
 /// Older rows leave the screen above this number. They stay in the session log on disk.
 const MAX_MESSAGES: usize = 20_000;
 const TRIM: usize = 1_000;
+/// At most this many rows for the utterances in progress.
+const TAIL: usize = 3;
+/// The same for the overlay, which is small.
+const OVERLAY_TAIL: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -32,6 +37,19 @@ pub struct Pending {
 pub enum Row {
     Message(Arc<Message>),
     Pending(Pending),
+    /// This many more utterances are in progress.
+    Waiting(usize),
+}
+
+impl Row {
+    /// Another state of the same row.
+    fn replaces(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pending(a), Self::Pending(b)) => a.utterance == b.utterance,
+            (Self::Waiting(_), Self::Waiting(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Rows are positions in the visible list.
@@ -67,17 +85,13 @@ fn passes(filter: Option<ChannelIndex>, message: &Message) -> bool {
 
 impl ChatLog {
     pub fn len(&self) -> usize {
-        self.shown.len() + self.shown_pending().count()
+        self.shown.len() + self.shown_pending().count().min(TAIL)
     }
 
     pub fn row(&self, ix: usize) -> Option<Row> {
         match self.shown.get(ix) {
             Some(message) => Some(Row::Message(message.clone())),
-            None => self
-                .shown_pending()
-                .nth(ix - self.shown.len())
-                .cloned()
-                .map(Row::Pending),
+            None => self.tail(TAIL).into_iter().nth(ix - self.shown.len()),
         }
     }
 
@@ -98,12 +112,11 @@ impl ChatLog {
         self.messages.get(ix)
     }
 
-    /// The newest rows, oldest first, for the overlay.
+    /// The newest messages, oldest first, then a short tail, for the overlay.
     pub fn latest(&self, count: usize) -> Vec<Row> {
-        let len = self.len();
-        (len.saturating_sub(count)..len)
-            .filter_map(|ix| self.row(ix))
-            .collect()
+        let start = self.shown.len().saturating_sub(count);
+        let messages = self.shown.iter().skip(start).cloned().map(Row::Message);
+        messages.chain(self.tail(OVERLAY_TAIL)).collect()
     }
 
     pub fn position(&self, id: MessageId) -> Option<usize> {
@@ -116,10 +129,43 @@ impl ChatLog {
             .filter(|p| self.filter.is_none_or(|channel| channel == p.channel))
     }
 
-    fn pending_row(&self, utterance: UtteranceId) -> Option<usize> {
-        self.shown_pending()
-            .position(|p| p.utterance == utterance)
-            .map(|ix| ix + self.shown.len())
+    /// The utterances in progress in at most `rows` rows. When there are more, those that are spoken
+    /// now come first, then those that wait longest.
+    fn tail(&self, rows: usize) -> Vec<Row> {
+        let pending: Vec<_> = self.shown_pending().collect();
+        if pending.len() <= rows {
+            return pending.into_iter().cloned().map(Row::Pending).collect();
+        }
+        let kept = rows.saturating_sub(1);
+        let mut order: Vec<usize> = (0..pending.len()).collect();
+        order.sort_by_key(|ix| pending.get(*ix).is_none_or(|p| p.phase != Phase::Speaking));
+        order.truncate(kept);
+        order.sort_unstable();
+        let folded = Row::Waiting(pending.len() - kept);
+        order
+            .into_iter()
+            .filter_map(|ix| pending.get(ix).map(|p| Row::Pending((*p).clone())))
+            .chain([folded])
+            .collect()
+    }
+
+    /// Changes the utterances in progress and says which of their rows are different now.
+    fn change_pending(&mut self, changes: &mut Vec<Change>, edit: impl FnOnce(&mut Vec<Pending>)) {
+        let before = self.tail(TAIL);
+        edit(&mut self.pending);
+        let after = self.tail(TAIL);
+        let same = before.iter().zip(&after).take_while(|(a, b)| a == b);
+        let first = same.count();
+        let (old, new) = (&before[first..], &after[first..]);
+        let same = old.iter().rev().zip(new.iter().rev());
+        let last = same.take_while(|(a, b)| a == b).count();
+        let (old, new) = (&old[..old.len() - last], &new[..new.len() - last]);
+        let start = self.shown.len() + first;
+        if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.replaces(b)) {
+            changes.extend((start..start + old.len()).map(Change::Touch));
+        } else {
+            changes.push(Change::Splice(start..start + old.len(), new.len()));
+        }
     }
 
     /// Empties the log for another session. Utterances in progress stay: their messages follow.
@@ -162,13 +208,9 @@ impl ChatLog {
 
     /// Forgets all utterances in progress, after events were lost.
     pub fn drop_pending(&mut self) -> Vec<Change> {
-        let count = self.shown_pending().count();
-        self.pending.clear();
-        if count == 0 {
-            return Vec::new();
-        }
-        let start = self.shown.len();
-        vec![Change::Splice(start..start + count, 0)]
+        let mut changes = Vec::new();
+        self.change_pending(&mut changes, Vec::clear);
+        changes
     }
 
     /// Changes caused by one event of the backend. Other events change nothing.
@@ -181,25 +223,21 @@ impl ChatLog {
                 started_at,
             } => {
                 if !self.pending.iter().any(|p| p.utterance == *utterance) {
-                    let end = self.len();
-                    self.pending.push(Pending {
+                    let started = Pending {
                         utterance: *utterance,
                         channel: *channel,
                         started_at: *started_at,
                         phase: Phase::Speaking,
-                    });
-                    if self.len() > end {
-                        changes.push(Change::Splice(end..end, 1));
-                    }
+                    };
+                    self.change_pending(&mut changes, |pending| pending.push(started));
                 }
             }
             AppEvent::SpeechEnded { utterance, .. } | AppEvent::Transcribing { utterance, .. } => {
-                if let Some(pending) = self.pending.iter_mut().find(|p| p.utterance == *utterance)
-                    && pending.phase != Phase::Transcribing
-                {
-                    pending.phase = Phase::Transcribing;
-                    changes.extend(self.pending_row(*utterance).map(Change::Touch));
-                }
+                self.change_pending(&mut changes, |pending| {
+                    if let Some(pending) = pending.iter_mut().find(|p| p.utterance == *utterance) {
+                        pending.phase = Phase::Transcribing;
+                    }
+                });
             }
             AppEvent::SegmentDropped { utterance, .. } => {
                 self.remove_pending(*utterance, &mut changes);
@@ -226,10 +264,9 @@ impl ChatLog {
     }
 
     fn remove_pending(&mut self, utterance: UtteranceId, changes: &mut Vec<Change>) {
-        if let Some(row) = self.pending_row(utterance) {
-            changes.push(Change::Splice(row..row + 1, 0));
-        }
-        self.pending.retain(|p| p.utterance != utterance);
+        self.change_pending(changes, |pending| {
+            pending.retain(|p| p.utterance != utterance);
+        });
     }
 
     /// Keeps the order of the ids. True when the message was not there before.
@@ -420,6 +457,44 @@ pub mod tests {
         assert!(ids.is_sorted());
         follow(&mut count, &log.drop_pending());
         assert_eq!(count, log.len());
+    }
+
+    #[test]
+    fn waiting_utterances_never_push_the_messages_away() {
+        let mut log = ChatLog::default();
+        let mut count = 0;
+        follow(&mut count, &log.load(vec![message(1, Some(1), "a")]));
+        for utterance in 0..64 {
+            follow(&mut count, &log.apply(&started(utterance, 1)));
+            let ended = AppEvent::Transcribing {
+                utterance: UtteranceId(utterance),
+                channel: channel(1),
+            };
+            follow(&mut count, &log.apply(&ended));
+            assert_eq!(count, log.len());
+        }
+        follow(&mut count, &log.apply(&started(64, 2)));
+        assert_eq!(count, 1 + TAIL);
+        let row = |ix| log.row(ix);
+        // The one that waits longest, the one that speaks now, and the number of the others.
+        assert!(matches!(row(1), Some(Row::Pending(p)) if p.utterance == UtteranceId(0)));
+        assert!(matches!(row(2), Some(Row::Pending(p)) if p.utterance == UtteranceId(64)));
+        assert_eq!((row(3), row(4)), (Some(Row::Waiting(63)), None));
+
+        let overlay = log.latest(8);
+        assert_eq!(overlay.len(), 3);
+        assert!(matches!(&overlay[0], Row::Message(m) if m.id == 1));
+        assert!(matches!(&overlay[1], Row::Pending(p) if p.utterance == UtteranceId(64)));
+        assert_eq!(overlay[2], Row::Waiting(64));
+
+        for utterance in 0..=64 {
+            follow(
+                &mut count,
+                &log.apply(&said(10 + utterance, 1, Some(utterance))),
+            );
+            assert_eq!(count, log.len());
+        }
+        assert_eq!(count, 66);
     }
 
     #[test]

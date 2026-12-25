@@ -21,12 +21,14 @@ use opencomm_control::{
 use opencomm_core::{
     APP_NAME, APP_VERSION, DEFAULT_MODEL_ID, api::Request, paths::AppPaths, traits::AudioDevices,
 };
-use opencomm_platform::single_instance::{self, Instance};
+use opencomm_platform::single_instance::{self, Instance, Primary};
 use signal_hook::{
-    consts::{SIGINT, SIGTERM},
+    consts::{SIGHUP, SIGINT, SIGTERM},
     iterator::Signals,
 };
 use std::{
+    io::IsTerminal as _,
+    path::Path,
     process::ExitCode,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -35,26 +37,47 @@ use std::{
 /// The end of a session is written long before. This is only for a driver or a model that hangs.
 const STOP_TIMEOUT: Duration = Duration::from_millis(1500);
 
-fn main() -> anyhow::Result<ExitCode> {
-    let paths = AppPaths::discover().context("no folder for the configuration")?;
+fn main() -> ExitCode {
+    let paths = match AppPaths::discover().context("no folder for the configuration") {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            // Without arguments it was started as an app, not as a command.
+            if std::env::args_os().len() == 1 {
+                show_failure(Path::new(""), &error);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
     let context = CliContext {
         paths: paths.clone(),
         devices: Arc::new(CpalDevices),
     };
     let options = match cli::run(std::env::args_os().collect(), context) {
-        CliAction::Exit(code) => return Ok(code),
+        CliAction::Exit(code) => return code,
         CliAction::RunApp(options) => options,
     };
     if options.probe {
         probe(&paths);
-    } else if options.demo {
-        logging::to_stderr();
-        let backend = DemoBackend::start(Scene::from_env()?)?;
-        ui::run(Arc::new(backend), Arc::new(DemoPlatform), || {});
-    } else {
-        run(paths, options)?;
+        return ExitCode::SUCCESS;
     }
-    Ok(ExitCode::SUCCESS)
+    if options.demo {
+        logging::to_stderr();
+        return match demo(paths) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Error: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    run(paths, options)
+}
+
+fn demo(paths: AppPaths) -> anyhow::Result<()> {
+    let backend = DemoBackend::start(Scene::from_env()?)?;
+    ui::run(Arc::new(backend), Arc::new(DemoPlatform), paths, || {});
+    Ok(())
 }
 
 fn probe(paths: &AppPaths) {
@@ -75,18 +98,69 @@ fn probe(paths: &AppPaths) {
     }
 }
 
-fn run(paths: AppPaths, options: RunOptions) -> anyhow::Result<()> {
-    paths.create().context("cannot create the folders")?;
-    let primary = match single_instance::acquire(&paths)? {
-        Instance::Primary(primary) => primary,
-        Instance::AlreadyRunning => return show_running_app(&paths),
-    };
+/// Starts the app, or brings the running one to the front. Every failure is in the log file, because
+/// an app that was opened from the Finder has no visible standard error.
+fn run(paths: AppPaths, options: RunOptions) -> ExitCode {
+    let created = paths.create();
+    // The log folder can work when another one does not.
     logging::to_file(&paths);
+    logging::log_panics();
+    let instance = created
+        .context("cannot create the folders")
+        .and_then(|()| Ok(single_instance::acquire(&paths)?));
+    let headless = options.headless;
+    let mut second = false;
+    let folder = paths.config_dir.clone();
+    let result = match instance {
+        Ok(Instance::Primary(primary)) => start(paths, options, primary),
+        Ok(Instance::AlreadyRunning) => {
+            second = true;
+            show_running_app(&paths)
+        }
+        Err(error) => Err(error),
+    };
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    tracing::error!("cannot start: {error:#}");
+    eprintln!("Error: {error:#}");
+    if !headless && !second {
+        show_failure(&folder, &error);
+    }
+    ExitCode::FAILURE
+}
+
+/// Tells the user in a window, when nobody can read standard error.
+fn show_failure(folder: &Path, error: &anyhow::Error) {
+    if !std::io::stderr().is_terminal() {
+        let (title, text) = ui::start_failure(folder, &format!("{error:#}"));
+        if !opencomm_platform::show_start_error(&title, &text) {
+            tracing::debug!("no window shows why the app cannot start");
+        }
+    }
+}
+
+/// SIGHUP comes when the terminal closes. `nohup` lets a program ignore it, and that must stay.
+fn stop_signals() -> Vec<i32> {
+    let mut signals = vec![SIGINT, SIGTERM];
+    // SAFETY: a zeroed sigaction is valid, and without a new action the call only reads.
+    let ignored = unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(SIGHUP, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    };
+    if !ignored {
+        signals.push(SIGHUP);
+    }
+    signals
+}
+
+fn start(paths: AppPaths, options: RunOptions, primary: Primary) -> anyhow::Result<()> {
     tracing::info!("{APP_NAME} {APP_VERSION} starts");
     // Before any thread starts, so that every thread leaves these signals alone.
-    let mut signals = Signals::new([SIGINT, SIGTERM]).context("cannot handle signals")?;
+    let mut signals = Signals::new(stop_signals()).context("cannot handle signals")?;
     let headless = options.headless;
-    let core = Core::start(paths, options, primary)?;
+    let core = Core::start(paths.clone(), options, primary)?;
     let (backend, platform) = (core.handle.clone(), core.platform.clone());
     let running = Running(Arc::new(Mutex::new(Some(core))));
     if headless {
@@ -101,7 +175,7 @@ fn run(paths: AppPaths, options: RunOptions) -> anyhow::Result<()> {
                 on_signal.stop();
             }
         })?;
-    ui::run(Arc::new(backend), platform, move || running.stop());
+    ui::run(Arc::new(backend), platform, paths, move || running.stop());
     Ok(())
 }
 

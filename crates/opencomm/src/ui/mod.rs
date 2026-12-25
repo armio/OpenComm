@@ -29,9 +29,10 @@ use gpui_component::Root;
 use opencomm_core::{
     APP_NAME, BUNDLE_ID,
     backend::AppBackend,
+    paths::AppPaths,
     traits::{AppWindow, Platform},
 };
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 actions!(
     opencomm,
@@ -40,6 +41,7 @@ actions!(
         ToggleMuted,
         ToggleOverlay,
         OpenSettings,
+        ShowMainWindow,
         CloseSheet,
         JumpToLatest,
         BiggerText,
@@ -82,6 +84,7 @@ impl Global for Windows {}
 pub fn run(
     backend: Arc<dyn AppBackend>,
     platform: Arc<dyn Platform>,
+    paths: AppPaths,
     on_quit: impl FnOnce() + 'static,
 ) {
     let app = gpui_platform::application()
@@ -96,7 +99,7 @@ pub fn run(
     app.run(move |cx| {
         gpui_component::init(cx);
         cx.set_app_identity(BUNDLE_ID, APP_NAME);
-        start(backend, platform, cx);
+        start(backend, platform, paths, cx);
         let mut on_quit = Some(on_quit);
         cx.on_app_quit(move |_| {
             if let Some(on_quit) = on_quit.take() {
@@ -105,12 +108,35 @@ pub fn run(
             std::future::ready(())
         })
         .detach();
-        cx.activate(true);
+        // macOS activates a bundle that the user opens. One that starts at login or in the background
+        // must not take the keyboard from the app in front.
+        if !is_bundled() {
+            cx.activate(true);
+        }
     });
 }
 
-fn start(backend: Arc<dyn AppBackend>, platform: Arc<dyn Platform>, cx: &mut App) {
-    let state = cx.new(|cx| AppState::new(backend, platform, cx));
+fn is_bundled() -> bool {
+    #[cfg(target_os = "macos")]
+    return opencomm_platform::is_bundled();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Title and text for an app that cannot start, in the language of the system: the configuration may
+/// be out of reach.
+pub fn start_failure(folder: &Path, error: &str) -> (String, String) {
+    let s = i18n::Lang::resolve(opencomm_core::config::UiLanguage::Auto).strings();
+    let mut text = String::new();
+    if let Some(cause) = i18n::cause(error, s) {
+        text = format!("{cause}\n\n");
+    }
+    text += &i18n::fill(s.start_failed_body, &[&folder.display().to_string(), error]);
+    (s.start_failed_title.into(), text)
+}
+
+fn start(backend: Arc<dyn AppBackend>, platform: Arc<dyn Platform>, paths: AppPaths, cx: &mut App) {
+    let state = cx.new(|cx| AppState::new(backend, platform, paths, cx));
     cx.subscribe(&state, |_, event, cx| match event {
         UiEvent::ShowWindow => show_main_window(cx),
         UiEvent::ConfigChanged => {
@@ -159,6 +185,7 @@ fn install_actions(cx: &mut App) {
         show_main_window(cx);
         settings(cx);
     });
+    cx.on_action(|_: &ShowMainWindow, cx| show_main_window(cx));
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.bind_keys([
         KeyBinding::new(cmd!("r"), ToggleCapture, None),
@@ -204,6 +231,7 @@ fn install_menus(cx: &mut App) {
                 MenuItem::action(s.text_bigger, BiggerText),
                 MenuItem::action(s.text_smaller, SmallerText),
                 MenuItem::separator(),
+                MenuItem::action(s.show_main, ShowMainWindow),
                 MenuItem::action(s.overlay, ToggleOverlay),
             ],
         ),

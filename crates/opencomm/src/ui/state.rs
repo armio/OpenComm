@@ -9,6 +9,7 @@ use super::{
     log::ChatLog,
     theme::{self, Look},
 };
+use chrono::{DateTime, Utc};
 use gpui::{
     AppContext as _, AsyncApp, ClipboardItem, Context, Entity, EventEmitter, SharedString, Task,
 };
@@ -18,14 +19,16 @@ use opencomm_core::{
         ExportReply, ExportSession, FlagMessage, Folder, ModelInfo, ModelList, ModelRef,
         NewSession, OpenFolder, PermissionKind, Request, RequestPermission, Response,
         SetAlertsMuted, SetInput, TestAlert, TranscriptQuery, TranscriptReply, UpdateConfig,
+        UpdateReply,
     },
     backend::{AppBackend, PendingReply},
     config::{ChannelConfig, Config, ConfigIssue},
     events::{Alert, AppEvent},
     model::{ChannelIndex, MessageId, SessionMeta},
+    paths::AppPaths,
     status::{
-        CaptureState, CaptureStatus, McpHttpStatus, ModelState, ModelStatus, PermissionState,
-        Permissions, QueueStatus, Status,
+        BEHIND_AFTER_MS, CaptureState, CaptureStatus, McpHttpStatus, ModelState, ModelStatus,
+        PermissionState, Permissions, Problem, ProblemKind, QueueStatus, Status,
     },
     traits::Platform,
 };
@@ -36,6 +39,8 @@ use std::{sync::Arc, time::Duration};
 pub const CONFIRM_WINDOW: Duration = Duration::from_secs(4);
 /// A second tap sooner than this is a bouncing finger, not a decision.
 pub const CONFIRM_REST: Duration = Duration::from_millis(300);
+/// More problems than this share one band and a row that opens the rest.
+pub const MAX_BANDS: usize = 2;
 const POLL: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 256;
 /// Messages read back when the window opens, in pages of the largest size the API allows.
@@ -47,9 +52,13 @@ const PAGE: u32 = opencomm_core::api::MAX_TRANSCRIPT_LIMIT;
 pub enum Confirm {
     StopCapture,
     SwitchDevice(String),
+    /// The device was not connected when it was chosen.
+    ForceDevice(String),
     UseOutput(String),
     RemoveChannel(ChannelIndex),
     RemoveKeyword(String),
+    /// The keyword and one of its other spellings.
+    RemoveAlias(String, String),
     RemoveWord(String),
     NewSession,
 }
@@ -98,7 +107,7 @@ pub enum UiEvent {
     ConfigChanged,
 }
 
-/// What the main window asks the user to solve, most urgent first.
+/// What the main window asks the user to solve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
     MicrophoneDenied,
@@ -111,11 +120,55 @@ pub enum Notice {
     ModelDownloading,
     ModelLoading,
     ModelFailed,
+    /// A lasting problem without a notice of its own above.
+    Problem(ProblemKind),
+}
+
+impl Notice {
+    /// The lowest is the most urgent: first what stops the text, then what loses it, then the rest.
+    fn urgency(self) -> u8 {
+        match self {
+            Self::MicrophoneDenied | Self::MicrophoneRestricted => 0,
+            Self::Problem(ProblemKind::AudioDriver) => 1,
+            Self::DeviceLost | Self::Problem(ProblemKind::InputDevice) => 2,
+            Self::Problem(ProblemKind::Capture) => 3,
+            Self::Problem(ProblemKind::Log) => 4,
+            Self::ConfigInvalid => 5,
+            Self::ChooseInput | Self::ChooseChannels => 6,
+            Self::ModelMissing
+            | Self::ModelDownloading
+            | Self::ModelLoading
+            | Self::ModelFailed
+            | Self::Problem(ProblemKind::Model) => 7,
+            Self::Problem(ProblemKind::TranscriptionBehind) => 8,
+            Self::Problem(ProblemKind::ModelOnProcessor) => 9,
+            Self::Problem(ProblemKind::Socket) => 10,
+            Self::Problem(ProblemKind::Clips) => 11,
+            Self::Problem(ProblemKind::Sound) => 12,
+            Self::Problem(ProblemKind::Download) => 13,
+        }
+    }
+
+    /// The app works without solving it, so the user may take it off the screen.
+    pub fn can_hide(self) -> bool {
+        matches!(
+            self,
+            Self::Problem(
+                ProblemKind::ModelOnProcessor
+                    | ProblemKind::Socket
+                    | ProblemKind::Clips
+                    | ProblemKind::Sound
+                    | ProblemKind::Download
+            )
+        )
+    }
 }
 
 pub struct AppState {
     pub backend: Arc<dyn AppBackend>,
     pub platform: Arc<dyn Platform>,
+    /// Only to name folders and files.
+    pub paths: AppPaths,
     pub log: Entity<ChatLog>,
     pub config: Arc<Config>,
     /// False until the first status arrived. Nothing is a problem before that.
@@ -128,6 +181,11 @@ pub struct AppState {
     pub session: Option<SessionMeta>,
     pub unread: u32,
     pub issues: Vec<ConfigIssue>,
+    pub problems: Vec<Problem>,
+    /// Problems that the user has taken off the screen, until they begin again.
+    hidden: Vec<(ProblemKind, DateTime<Utc>)>,
+    /// The user looks at all problems instead of the log.
+    pub all_notices: bool,
     pub mcp: McpHttpStatus,
     pub permissions: Permissions,
     pub latency_ms: Option<u32>,
@@ -145,6 +203,7 @@ impl AppState {
     pub fn new(
         backend: Arc<dyn AppBackend>,
         platform: Arc<dyn Platform>,
+        paths: AppPaths,
         cx: &mut Context<Self>,
     ) -> Self {
         // Subscribe before the first status, so nothing is missed in between.
@@ -177,6 +236,7 @@ impl AppState {
             config,
             backend,
             platform,
+            paths,
             ready: false,
             capture: CaptureStatus::default(),
             model: None,
@@ -186,6 +246,9 @@ impl AppState {
             session: None,
             unread: 0,
             issues: Vec::new(),
+            problems: Vec::new(),
+            hidden: Vec::new(),
+            all_notices: false,
             mcp: McpHttpStatus::default(),
             permissions: Permissions::default(),
             latency_ms: None,
@@ -333,6 +396,7 @@ impl AppState {
             || self.session.as_ref() != Some(&status.session)
             || self.unread != status.unread
             || self.issues != status.config_issues
+            || self.problems != status.problems
             || self.mcp != status.mcp_http
             || self.permissions != status.permissions;
         let other_session = self
@@ -346,8 +410,10 @@ impl AppState {
         self.session = Some(status.session);
         self.unread = status.unread;
         self.issues = status.config_issues;
+        self.problems = status.problems;
         self.mcp = status.mcp_http;
         self.permissions = status.permissions;
+        self.forget_solved();
         if other_session {
             self.load_history(status.last_message_id.saturating_sub(HISTORY), cx);
         }
@@ -394,7 +460,15 @@ impl AppState {
         for event in batch {
             self.apply_one(event, cx);
         }
+        self.forget_solved();
         cx.notify();
+    }
+
+    /// The list of all problems closes when few are left, and does not open again by itself.
+    fn forget_solved(&mut self) {
+        if self.all_notices && self.notices().len() <= MAX_BANDS {
+            self.all_notices = false;
+        }
     }
 
     fn apply_one(&mut self, event: AppEvent, cx: &mut Context<Self>) {
@@ -418,6 +492,8 @@ impl AppState {
                 }
             }
             AppEvent::CaptureChanged(capture) => self.capture = capture,
+            AppEvent::QueueChanged(queue) => self.queue = queue,
+            AppEvent::ProblemsChanged(problems) => self.problems = problems,
             AppEvent::ModelChanged(info) => self.set_model(info),
             AppEvent::DownloadProgress {
                 id,
@@ -456,6 +532,8 @@ impl AppState {
             AppEvent::Alert(alert) => cx.emit(UiEvent::Alert(alert)),
             AppEvent::McpHttpChanged(mcp) => self.mcp = mcp,
             AppEvent::ShowWindow => cx.emit(UiEvent::ShowWindow),
+            // A lasting problem has its band, which says the same for as long as it matters.
+            AppEvent::Error(error) if self.problems.iter().any(|p| p.error == error) => {}
             AppEvent::Error(error) => self.show_error(&error, cx),
             AppEvent::Lagged { missed } => {
                 tracing::warn!(missed, "the interface was too slow and reads the state again");
@@ -554,6 +632,61 @@ impl AppState {
         }
         self.sheet = Some(sheet);
         cx.notify();
+    }
+
+    /// Something else is drawn where the log would be.
+    pub fn log_is_covered(&self) -> bool {
+        self.sheet.is_some() || (self.all_notices && self.notices().len() > MAX_BANDS)
+    }
+
+    pub fn show_all_notices(&mut self, all: bool, cx: &mut Context<Self>) {
+        self.all_notices = all;
+        cx.notify();
+    }
+
+    pub fn problem(&self, kind: ProblemKind) -> Option<&Problem> {
+        self.problems.iter().find(|p| p.kind == kind)
+    }
+
+    /// Takes a problem off the screen until it goes away and comes back.
+    pub fn hide_problem(&mut self, kind: ProblemKind, cx: &mut Context<Self>) {
+        if let Some(since) = self.problem(kind).map(|p| p.since) {
+            self.hidden.retain(|(hidden, _)| *hidden != kind);
+            self.hidden.push((kind, since));
+            cx.notify();
+        }
+    }
+
+    /// The text is so late that the log does not show what happens now.
+    pub fn is_behind(&self) -> bool {
+        self.problem(ProblemKind::TranscriptionBehind).is_some()
+            || self.queue.oldest_wait_ms > BEHIND_AFTER_MS
+    }
+
+    /// Chooses the input. A device that disappeared meanwhile needs another tap, because it would stop
+    /// the audio of a running show.
+    pub fn choose_input(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        let force = self.is_armed(&Confirm::ForceDevice(id.clone()));
+        if force && !self.confirm(Confirm::ForceDevice(id.clone()), cx) {
+            return;
+        }
+        let input = SetInput {
+            device: Some(id.clone()),
+            device_name: Some(name),
+            force,
+            ..Default::default()
+        };
+        self.request(
+            Request::SetInput(input),
+            cx,
+            move |this, result: Result<UpdateReply, _>, cx| match result {
+                Err(error) if error.code == ErrorCode::DeviceNotFound && !force => {
+                    this.confirm(Confirm::ForceDevice(id), cx);
+                }
+                Err(error) => this.show_error(&error, cx),
+                Ok(_) => {}
+            },
+        );
     }
 
     /// Closes the sheet, or goes back to the settings it was opened from.
@@ -692,12 +825,16 @@ impl AppState {
         .detach();
     }
 
-    /// Registers the bridge over the private socket, so the command contains no secret.
+    /// Registers the bridge over the private socket, so the text contains no secret.
     pub fn copy_command(&mut self, cx: &mut Context<Self>) {
         let program = std::env::current_exe()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "opencomm".into());
-        cx.write_to_clipboard(ClipboardItem::new_string(registration_command(&program)));
+        if is_temporary_place(&program, on_read_only_disk(&program)) {
+            let s = t(cx);
+            return self.push_toast(true, s.move_app_title, Some(s.move_app_body.into()), cx);
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(registration(&program)));
         self.toast(t(cx).command_copied, None, cx);
     }
 
@@ -714,11 +851,9 @@ impl AppState {
 
     pub fn show_error(&mut self, error: &ApiError, cx: &mut Context<Self>) {
         tracing::warn!(code = %error.code, %error, "shown to the user");
-        let detail = match error.issues.first() {
-            Some(issue) => issue.to_string(),
-            None => error.message.clone(),
-        };
-        let title = i18n::error_title(error.code, t(cx));
+        let s = t(cx);
+        let detail = i18n::explain(error, s);
+        let title = i18n::error_title(error.code, s);
         self.push_toast(true, title, Some(detail.into()), cx);
     }
 
@@ -783,23 +918,42 @@ impl AppState {
             PermissionState::Restricted => notices.push(Notice::MicrophoneRestricted),
             _ => {}
         }
+        let microphone = notices.is_empty();
         if !self.issues.is_empty() {
             notices.push(Notice::ConfigInvalid);
         }
+        let stuck = self.problem(ProblemKind::AudioDriver).is_some();
+        let lost = self.capture.state == CaptureState::Reconnecting
+            || self.problem(ProblemKind::InputDevice).is_some();
         if !self.has_input() {
             notices.push(Notice::ChooseInput);
-        } else if self.capture.state == CaptureState::Reconnecting {
+        } else if lost && !stuck {
             notices.push(Notice::DeviceLost);
         } else if self.config.enabled_channels().next().is_none() {
             notices.push(Notice::ChooseChannels);
         }
-        match self.model.as_ref().map(|m| m.state) {
-            Some(ModelState::NotDownloaded) => notices.push(Notice::ModelMissing),
-            Some(ModelState::Downloading) => notices.push(Notice::ModelDownloading),
-            Some(ModelState::Loading) => notices.push(Notice::ModelLoading),
-            Some(ModelState::Failed) => notices.push(Notice::ModelFailed),
-            Some(ModelState::Downloaded | ModelState::Ready) | None => {}
+        let model = match self.model.as_ref().map(|m| m.state) {
+            Some(ModelState::NotDownloaded) => Some(Notice::ModelMissing),
+            Some(ModelState::Downloading) => Some(Notice::ModelDownloading),
+            Some(ModelState::Loading) => Some(Notice::ModelLoading),
+            Some(ModelState::Failed) => Some(Notice::ModelFailed),
+            Some(ModelState::Downloaded | ModelState::Ready) | None => None,
+        };
+        notices.extend(model);
+        for problem in &self.problems {
+            // The same thing is never shown twice.
+            let told = match problem.kind {
+                ProblemKind::InputDevice => true,
+                ProblemKind::Capture => !microphone || lost || stuck || !self.has_input(),
+                ProblemKind::Model => model.is_some(),
+                ProblemKind::Download => model == Some(Notice::ModelFailed),
+                _ => false,
+            };
+            if !told && !self.hidden.contains(&(problem.kind, problem.since)) {
+                notices.push(Notice::Problem(problem.kind));
+            }
         }
+        notices.sort_by_key(|notice| notice.urgency());
         notices
     }
 }
@@ -814,9 +968,29 @@ async fn answer(reply: PendingReply, cx: &AsyncApp) -> ApiResult {
     reply.wait_or(timer).await
 }
 
-fn registration_command(program: &str) -> String {
-    let quoted = program.replace('\'', r"'\''");
-    format!("claude mcp add --scope user opencomm -- '{quoted}' mcp")
+/// The entry that most MCP clients accept in their configuration. JSON, because it needs no shell and
+/// carries every path unchanged.
+fn registration(program: &str) -> String {
+    let entry = json!({ "mcpServers": { "opencomm": { "command": program, "args": ["mcp"] } } });
+    format!("{entry:#}")
+}
+
+/// macOS runs a downloaded app that nobody has moved from a random folder, and a disk image goes away.
+/// A path into them stops working later.
+fn is_temporary_place(program: &str, read_only: bool) -> bool {
+    // An external disk with apps is under /Volumes too, but it can be written.
+    program.contains("/AppTranslocation/") || (program.starts_with("/Volumes/") && read_only)
+}
+
+fn on_read_only_disk(program: &str) -> bool {
+    let Ok(path) = std::ffi::CString::new(program) else {
+        return false;
+    };
+    // SAFETY: `path` ends with a zero, and a zeroed statvfs is valid for the call to fill.
+    unsafe {
+        let mut disk: libc::statvfs = std::mem::zeroed();
+        libc::statvfs(path.as_ptr(), &mut disk) == 0 && disk.f_flag & libc::ST_RDONLY != 0
+    }
 }
 
 #[cfg(test)]
@@ -824,10 +998,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_registration_command_survives_odd_paths() {
-        assert_eq!(
-            registration_command("/Applications/Open Comm's.app/opencomm"),
-            r"claude mcp add --scope user opencomm -- '/Applications/Open Comm'\''s.app/opencomm' mcp"
-        );
+    fn the_registration_survives_odd_paths() {
+        let path = r#"/Applications/Open "Comm's\ñ.app/opencomm"#;
+        let entry: Value = serde_json::from_str(&registration(path)).unwrap();
+        assert_eq!(entry["mcpServers"]["opencomm"]["command"], path);
+        assert_eq!(entry["mcpServers"]["opencomm"]["args"], json!(["mcp"]));
+    }
+
+    #[test]
+    fn a_path_that_will_not_last_is_known() {
+        let translocated =
+            "/private/var/folders/x/T/AppTranslocation/5F-1/d/OpenComm.app/Contents/MacOS/opencomm";
+        assert!(is_temporary_place(translocated, false));
+        let mounted = "/Volumes/OpenComm/OpenComm.app/Contents/MacOS/opencomm";
+        assert!(is_temporary_place(mounted, true));
+        assert!(!is_temporary_place(mounted, false), "an external disk");
+        let installed = "/Applications/OpenComm.app/Contents/MacOS/opencomm";
+        assert!(!is_temporary_place(installed, true));
+        assert!(!on_read_only_disk("/tmp"));
+        assert!(!on_read_only_disk("/no/such/file"));
     }
 }

@@ -6,7 +6,7 @@ use super::{
     log::tests::{channel, message, said, started},
     main_view::MainView,
     overlay::Overlay,
-    state::{AppState, CONFIRM_WINDOW, Confirm, Sheet, Tab},
+    state::{AppState, CONFIRM_WINDOW, Confirm, Notice, Sheet, Tab},
     theme::Look,
 };
 use crate::demo::{DemoBackend, DemoPlatform, Scene};
@@ -18,11 +18,13 @@ use gpui_component::Root;
 use opencomm_core::{
     api::{Request, TestAlert, UpdateConfig},
     backend::AppBackend,
-    events::AlertLevel,
-    status::CaptureState,
+    events::{AlertLevel, AppEvent},
+    model::{LossCause, MessageKind, SystemMarker},
+    paths::AppPaths,
+    status::{CaptureState, ProblemKind},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 struct Ui {
     backend: Arc<DemoBackend>,
@@ -36,9 +38,10 @@ fn start(scene: Scene, cx: &mut TestAppContext) -> (Arc<DemoBackend>, Entity<App
     let backend = Arc::new(DemoBackend::still(scene));
     configure(&backend, json!({ "ui": { "language": "en" } }));
     let app: Arc<dyn AppBackend> = backend.clone();
+    let paths = AppPaths::under(Path::new("/demo"));
     let state = cx.update(|cx| {
         gpui_component::init(cx);
-        cx.new(|cx| AppState::new(app, Arc::new(DemoPlatform), cx))
+        cx.new(|cx| AppState::new(app, Arc::new(DemoPlatform), paths, cx))
     });
     (backend, state)
 }
@@ -519,7 +522,11 @@ fn every_target_is_large_and_apart_on_every_screen(cx: &mut TestAppContext) {
                     json!({ "ui": { "language": language, "font_scale": scale } }),
                 );
                 ui.sheet(None);
+                ui.state.update(&mut ui.cx, |state, cx| {
+                    state.toast("Copied", Some("and a line that explains it".into()), cx)
+                });
                 let behind = ui.targets();
+                assert!(behind.keys().any(|id| id.starts_with("toast-")));
                 problems += &check(&behind, extent, &place);
                 measured += behind.len();
                 // The sheets do not depend on the other scenes.
@@ -529,7 +536,11 @@ fn every_target_is_large_and_apart_on_every_screen(cx: &mut TestAppContext) {
                 for sheet in &sheets {
                     ui.sheet(Some(*sheet));
                     let mut targets = ui.targets();
-                    targets.retain(|id, _| !behind.contains_key(id));
+                    // More rows of the log show when the message leaves it for the sheet.
+                    targets.retain(|id, _| {
+                        id.starts_with("toast-")
+                            || !behind.contains_key(id) && !id.starts_with("message-")
+                    });
                     assert!(targets.contains_key("sheet-close"));
                     problems += &check(&targets, extent, &format!("{place} {sheet:?}"));
                     measured += targets.len();
@@ -618,4 +629,330 @@ fn less_motion_keeps_the_alert_visible(cx: &mut TestAppContext) {
     assert_eq!(shown(&ui), Some(AlertLevel::Keyword));
     ui.wait(Duration::from_secs(1));
     assert_eq!(shown(&ui), None);
+}
+
+fn channel_name(ui: &Ui, number: u16) -> Option<String> {
+    let config = ui.backend.config();
+    config.channel(channel(number)).map(|c| c.name.clone())
+}
+
+fn type_into(ui: &mut Ui, field: &str, text: &str) {
+    ui.tap(field);
+    ui.cx.simulate_input(text);
+    ui.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_typed_name_is_saved_however_the_sheet_closes(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    for way in ["done", "outside", "escape", "other sheet"] {
+        ui.sheet(Some(Sheet::Channel(channel(2), None)));
+        let before = channel_name(&ui, 2).unwrap();
+        type_into(&mut ui, "channel-name", "x");
+        match way {
+            "done" => ui.tap("sheet-close"),
+            "outside" => {
+                let at = point(px(30.), px(400.));
+                ui.cx.simulate_click(at, Modifiers::default());
+            }
+            "escape" => ui
+                .state
+                .update(&mut ui.cx, |state, cx| state.close_sheet(cx)),
+            _ => ui.sheet(Some(Sheet::Settings(Tab::Input))),
+        }
+        ui.cx.run_until_parked();
+        let after = channel_name(&ui, 2).unwrap();
+        assert_eq!(after.len(), before.len() + 1, "{way}: {after:?}");
+    }
+}
+
+#[gpui::test]
+fn a_removed_channel_does_not_come_back_with_its_typed_name(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.cx.simulate_resize(size(px(1180.), px(1600.)));
+    ui.sheet(Some(Sheet::Channel(channel(5), None)));
+    type_into(&mut ui, "channel-name", "x");
+    ui.tap("channel-remove");
+    ui.wait(Duration::from_millis(500));
+    ui.tap("channel-remove");
+    assert_eq!(channel_name(&ui, 5), None);
+}
+
+#[gpui::test]
+fn a_finger_scrolls_from_a_text_field_and_a_tap_writes_in_it(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.sheet(Some(Sheet::Settings(Tab::Alerts)));
+    while ui.place("keyword-field").bottom() > px(760.) {
+        ui.drag(point(px(800.), px(600.)), -100.);
+        ui.wait(Duration::from_secs(3));
+    }
+    let before = ui.place("keyword-field");
+    ui.drag(before.center(), 150.);
+    ui.wait(Duration::from_secs(3));
+    let after = ui.place("keyword-field");
+    assert!(
+        after.top() > before.top() + px(100.),
+        "{before:?} {after:?}"
+    );
+    ui.cx.simulate_input("nothing");
+    type_into(&mut ui, "keyword-field", "wedge");
+    ui.tap("keyword-add");
+    assert_eq!(
+        ui.backend.config().alerts.keywords.last().unwrap().word,
+        "wedge"
+    );
+}
+
+/// Speech that was lost has a channel, but nobody said the text of the marker.
+#[gpui::test]
+fn a_marker_with_a_channel_is_no_speech(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.fill_log(200);
+    let mut lost = message(5000, Some(2), "Speech could not be transcribed");
+    lost.kind = MessageKind::System;
+    lost.marker = Some(SystemMarker::TranscriptionFailed);
+    lost.loss = Some(LossCause::TooLate);
+    lost.duration_ms = 2400;
+    let line =
+        super::chat::marker_line(&lost, &ui.backend.config(), super::i18n::Lang::Es.strings());
+    assert!(
+        line.starts_with("Stage Manager: Voz perdida: 2.4 s."),
+        "{line}"
+    );
+    let event = AppEvent::Message {
+        message: Arc::new(lost),
+        utterance: None,
+    };
+    let scroller = ui.chat.read_with(&ui.cx, |chat, _| chat.scroller.clone());
+    ui.backend.publish(event);
+    ui.cx.run_until_parked();
+    assert!(
+        !ui.shows("message-5000"),
+        "no flag and no copy for a marker"
+    );
+    scroller.update(&mut ui.cx, |s, cx| s.scroll_to_item(10, cx));
+    ui.cx.run_until_parked();
+    let mut again = message(5001, Some(2), "");
+    again.kind = MessageKind::System;
+    again.marker = Some(SystemMarker::AudioMissed);
+    ui.backend.publish(AppEvent::Message {
+        message: Arc::new(again),
+        utterance: None,
+    });
+    ui.cx.run_until_parked();
+    assert_eq!(ui.missed(), 0);
+}
+
+#[gpui::test]
+fn speech_without_text_is_never_an_empty_row(cx: &mut TestAppContext) {
+    let ui = open(Scene::NotUnderstood, cx);
+    ui.state.read_with(&ui.cx, |state, cx| {
+        let log = state.log.read(cx);
+        let last = log.message(log.last_id()).unwrap();
+        assert!(last.not_understood());
+        let strings = super::i18n::Lang::Es.strings();
+        let shown = super::chat::spoken(last, strings);
+        assert_eq!(shown, "(alguien habló, no se entendió)");
+    });
+}
+
+#[gpui::test]
+fn an_overloaded_model_is_impossible_to_overlook(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Overloaded, cx);
+    let messages = ui.rows();
+    ui.backend.advance(1000);
+    ui.wait(Duration::from_secs(2));
+    assert_eq!(ui.rows(), messages + 3, "15 utterances wait");
+    let targets = ui.targets();
+    assert!(targets.contains_key("notice-TranscriptionBehind"));
+    let drawn = targets.keys().filter(|id| id.starts_with("message-"));
+    assert!(drawn.count() >= 3);
+    assert!(ui.state.read_with(&ui.cx, |state, _| state.is_behind()));
+    ui.tap("notice-TranscriptionBehind");
+    let sheet = ui.state.read_with(&ui.cx, |state, _| state.sheet);
+    assert_eq!(sheet, Some(Sheet::Settings(Tab::Transcription)));
+}
+
+#[gpui::test]
+fn lasting_problems_have_a_band_and_no_message_that_goes_away(cx: &mut TestAppContext) {
+    use ProblemKind::*;
+    let mut ui = open(Scene::Live, cx);
+    let notices = |ui: &Ui| ui.state.read_with(&ui.cx, |state, _| state.notices());
+    let toasts = |ui: &Ui| ui.state.read_with(&ui.cx, |state, _| state.toasts.len());
+    let trouble = |ui: &mut Ui, kinds: &[ProblemKind]| {
+        ui.backend.trouble(kinds);
+        ui.cx.run_until_parked();
+    };
+    trouble(&mut ui, &[Log]);
+    assert_eq!(notices(&ui), [Notice::Problem(Log)]);
+    assert!(ui.shows("notice-Log"));
+    assert_eq!(toasts(&ui), 0);
+    ui.wait(Duration::from_secs(60));
+    assert!(ui.shows("notice-Log"));
+
+    // The backend sends the oldest first, the screen shows the most urgent first.
+    trouble(
+        &mut ui,
+        &[
+            Download,
+            Sound,
+            Clips,
+            Socket,
+            ModelOnProcessor,
+            TranscriptionBehind,
+            Model,
+            Log,
+            Capture,
+            AudioDriver,
+        ],
+    );
+    let order = [
+        AudioDriver,
+        Log,
+        Model,
+        TranscriptionBehind,
+        ModelOnProcessor,
+        Socket,
+        Clips,
+        Sound,
+        Download,
+    ];
+    assert_eq!(notices(&ui), order.map(Notice::Problem));
+    // One band and the way to the others, so the log stays.
+    let targets = ui.targets();
+    assert!(!targets.contains_key("notice-Log"));
+    assert!(targets.keys().any(|id| id.starts_with("message-")));
+    ui.tap("more-problems");
+    assert!(ui.shows("notice-Log"));
+    ui.tap("more-problems");
+    assert!(!ui.shows("notice-Log"));
+
+    trouble(&mut ui, &[InputDevice]);
+    assert_eq!(notices(&ui), [Notice::DeviceLost]);
+    trouble(&mut ui, &[ModelOnProcessor]);
+    ui.tap("other-ModelOnProcessor");
+    assert!(notices(&ui).is_empty());
+    trouble(&mut ui, &[]);
+    ui.wait(Duration::from_millis(10));
+    trouble(&mut ui, &[ModelOnProcessor]);
+    assert_eq!(notices(&ui).len(), 1, "it came back");
+}
+
+#[gpui::test]
+fn a_message_behind_a_sheet_stays_unread(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.cx.update(|window, _| window.activate_window());
+    ui.cx.run_until_parked();
+    let unread = |ui: &Ui| ui.state.read_with(&ui.cx, |state, _| state.unread);
+    ui.backend.say(1, "Copy");
+    ui.cx.run_until_parked();
+    assert_eq!(unread(&ui), 0, "the user looks at the log");
+    ui.sheet(Some(Sheet::Settings(Tab::Input)));
+    ui.backend.say(1, "playback");
+    ui.cx.run_until_parked();
+    assert_eq!(unread(&ui), 1);
+    ui.sheet(None);
+    assert_eq!(unread(&ui), 0);
+}
+
+#[gpui::test]
+fn a_device_that_disappeared_is_used_only_after_another_tap(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.sheet(Some(Sheet::Settings(Tab::Input)));
+    let device = |ui: &Ui| ui.backend.config().input.device.clone().unwrap();
+    let before = device(&ui);
+    ui.backend.unplug("demo:x32");
+    ui.tap("device-1");
+    ui.wait(Duration::from_millis(500));
+    ui.tap("device-1");
+    assert_eq!(device(&ui), before);
+    ui.wait(Duration::from_millis(500));
+    ui.tap("device-1");
+    assert_eq!(device(&ui), "demo:x32");
+    let name = ui.backend.config().input.device_name.clone();
+    assert_eq!(name.as_deref(), Some("X-USB"));
+}
+
+#[gpui::test]
+fn notifications_are_allowed_from_the_settings(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::FirstRun, cx);
+    configure(&ui.backend, json!({ "alerts": { "notification": true } }));
+    ui.sheet(Some(Sheet::Settings(Tab::Alerts)));
+    ui.tap("allow-notifications");
+    ui.wait(Duration::from_secs(2));
+    assert!(!ui.shows("allow-notifications"));
+}
+
+#[gpui::test]
+fn other_spellings_and_a_distant_port_need_no_file(cx: &mut TestAppContext) {
+    let mut ui = open(Scene::Live, cx);
+    ui.cx.simulate_resize(size(px(1180.), px(2400.)));
+    ui.sheet(Some(Sheet::Settings(Tab::Alerts)));
+    ui.tap("aliases-0");
+    type_into(&mut ui, "alias-field", "foj");
+    ui.tap("alias-add");
+    let aliases = |ui: &Ui| ui.backend.config().alerts.keywords[0].aliases.clone();
+    assert_eq!(aliases(&ui).last().unwrap(), "foj");
+    let count = aliases(&ui).len();
+    let last = format!("alias-{}", count - 1);
+    ui.tap(&last);
+    ui.wait(Duration::from_millis(500));
+    ui.tap(&last);
+    assert_eq!(aliases(&ui).len(), count - 1);
+
+    ui.sheet(Some(Sheet::Settings(Tab::Agents)));
+    let port = |ui: &Ui| ui.backend.config().mcp.port;
+    let before = port(&ui);
+    ui.tap("port-free");
+    ui.tap("port-apply");
+    assert_ne!(port(&ui), before);
+    assert!(!ui.shows("port-apply"));
+    type_into(&mut ui, "port-field", "99999");
+    ui.tap("port-apply");
+    assert_ne!(port(&ui), 0);
+}
+
+#[gpui::test]
+fn the_overlay_keeps_a_keyword_and_a_tap_clears_the_unread_count(cx: &mut TestAppContext) {
+    let (backend, state) = start(Scene::Live, cx);
+    let mut overlay = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Overlay::new(state.clone(), cx));
+        overlay = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let overlay = overlay.unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    cx.simulate_resize(size(px(520.), px(260.)));
+    cx.run_until_parked();
+    backend.say(1, "playback");
+    backend.say(2, "Copy");
+    cx.run_until_parked();
+    let level = overlay.read_with(cx, |overlay, _| overlay.level());
+    assert_eq!(level, Some(AlertLevel::Keyword));
+    assert_eq!(state.read_with(cx, |state, _| state.unread), 2);
+    cx.simulate_click(point(px(260.), px(200.)), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(state.read_with(cx, |state, _| state.unread), 0);
+}
+
+/// A pending utterance and a long text in a small window must not push the message away.
+#[gpui::test]
+fn the_smallest_overlay_still_shows_the_newest_message(cx: &mut TestAppContext) {
+    let (backend, state) = start(Scene::Live, cx);
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| Overlay::new(state.clone(), cx));
+        Root::new(view, window, cx)
+    });
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    cx.simulate_resize(size(px(380.), px(180.)));
+    backend.say(1, &"Copy, dame un standby para el walk-in. ".repeat(8));
+    cx.run_until_parked();
+    let shown = cx.debug_bounds("overlay-message-0").unwrap();
+    assert!(shown.size.height > px(40.), "{shown:?}");
+    assert!(
+        shown.top() >= px(68.) && shown.bottom() <= px(180.),
+        "{shown:?}"
+    );
+    assert!(shown.left() < px(20.), "in the visible column: {shown:?}");
 }

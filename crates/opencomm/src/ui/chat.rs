@@ -18,7 +18,7 @@ use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit_assets::IconName;
 use opencomm_core::{
     config::Config,
-    model::{ChannelIndex, KeywordHit, Language, Message, MessageId, SystemMarker},
+    model::{ChannelIndex, KeywordHit, Language, Message, MessageId, MessageKind, SystemMarker},
 };
 use std::{
     collections::HashMap,
@@ -31,6 +31,8 @@ use std::{
 /// A new message is tinted for this long, then fades.
 const PULSE: Duration = Duration::from_millis(1_500);
 const FADE_MS: f32 = 300.;
+/// Strength of the tint. More would make the text on it hard to read.
+const TINT: f32 = 0.13;
 /// Below this width, for text of normal size, time and name go above the text.
 const WIDE: f32 = 860.;
 
@@ -157,7 +159,7 @@ impl ChatView {
                 let Some(message) = log.message(*id) else {
                     return;
                 };
-                if scrolled_up && message.channel.is_some() {
+                if scrolled_up && !is_marker(message) {
                     self.missed += 1;
                     self.missed_keyword |= has_keyword(message);
                 }
@@ -167,10 +169,11 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The unread count falls to zero while the user sees the newest message.
+    /// The unread count falls to zero while the user sees the newest message. An open sheet covers it.
     fn acknowledge(&self, window: &Window, cx: &mut Context<Self>) {
         let looking = window.is_window_active() && !self.scroller.read(cx).is_scrolled_up();
-        if looking && self.state.read(cx).unread > 0 {
+        let state = self.state.read(cx);
+        if looking && !state.log_is_covered() && state.unread > 0 {
             self.state.update(cx, |state, cx| state.seen(cx));
         }
     }
@@ -313,10 +316,11 @@ impl Render for ChatView {
         let log = self.log.clone();
         let scroller = MessageScroller::new("chat", self.scroller.clone(), move |ix, _, cx| {
             match log.read(cx).row(ix) {
-                Some(Row::Message(message)) if message.channel.is_some() => {
-                    message_row(&message, &context, cx)
+                Some(Row::Message(message)) if is_marker(&message) => {
+                    marker_row(&message, &context)
                 }
-                Some(Row::Message(message)) => marker_row(&message, &context),
+                Some(Row::Message(message)) => message_row(&message, &context, cx),
+                Some(Row::Waiting(count)) => waiting_row(count, &context),
                 Some(Row::Pending(pending)) => {
                     let label = match pending.phase {
                         Phase::Speaking => context.strings.speaking,
@@ -328,6 +332,7 @@ impl Render for ChatView {
                         name: name_of(&context.config, pending.channel, None),
                         body: pending_body(pending.phase, label, &context),
                         end: None,
+                        fresh: false,
                     };
                     card(div().px(px(12.)).child(cells.render(&context)), &context)
                         .into_any_element()
@@ -376,7 +381,7 @@ impl Render for ChatView {
     }
 }
 
-fn name_of(config: &Config, channel: ChannelIndex, message: Option<&Message>) -> SharedString {
+pub fn name_of(config: &Config, channel: ChannelIndex, message: Option<&Message>) -> SharedString {
     config
         .channel(channel)
         .map(|c| c.name.clone())
@@ -403,6 +408,8 @@ struct Cells {
     body: AnyElement,
     /// Language tag and flag.
     end: Option<AnyElement>,
+    /// The row is tinted.
+    fresh: bool,
 }
 
 impl Cells {
@@ -412,7 +419,11 @@ impl Cells {
         let time = div()
             .flex_shrink_0()
             .text_size(look.log_text(16.))
-            .text_color(color(theme::MUTED_TEXT))
+            .text_color(color(if self.fresh {
+                theme::SOFT_TEXT
+            } else {
+                theme::MUTED_TEXT
+            }))
             .font_features(theme::tabular())
             .child(self.time);
         let chip = row()
@@ -488,19 +499,83 @@ fn pending_body(phase: Phase, label: &'static str, context: &RowContext) -> AnyE
         .into_any_element()
 }
 
-fn marker_row(message: &Message, context: &RowContext) -> AnyElement {
-    let problem = matches!(
+/// One line for all that wait, so that they never push the messages off the screen.
+fn waiting_row(count: usize, context: &RowContext) -> AnyElement {
+    row()
+        .w_full()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .text_size(context.look.log_text(16.))
+        .text_color(color(theme::SOFT_TEXT))
+        .child(icon(
+            IconName::Ellipsis,
+            22. * context.look.log,
+            color(theme::MUTED_TEXT),
+        ))
+        .child(fill(context.strings.more_waiting, &[&count.to_string()]))
+        .into_any_element()
+}
+
+/// A note of the app. It can belong to a channel, whose speech was lost, and is still no speech.
+pub fn is_marker(message: &Message) -> bool {
+    message.marker.is_some() || message.kind == MessageKind::System || message.channel.is_none()
+}
+
+/// A marker is about lost audio, speech or the input.
+pub fn is_problem(message: &Message) -> bool {
+    matches!(
         message.marker,
         Some(
             SystemMarker::DeviceLost
                 | SystemMarker::AudioMissed
                 | SystemMarker::TranscriptionFailed
         )
-    );
-    let text = match message.marker {
-        Some(marker) => i18n::marker_text(marker, message.duration_ms, context.strings),
-        None => message.text.clone(),
+    )
+}
+
+/// The text of a marker, with the name of its channel.
+pub fn marker_line(message: &Message, config: &Config, s: &'static Strings) -> String {
+    let text = i18n::marker_text(message, s);
+    match message.channel {
+        Some(channel) => format!("{}: {text}", name_of(config, channel, Some(message))),
+        None => text,
+    }
+}
+
+/// What was said, or that nobody knows what was said.
+pub fn spoken(message: &Message, s: &'static Strings) -> String {
+    if message.not_understood() {
+        s.not_understood.into()
+    } else {
+        message.text.clone()
+    }
+}
+
+/// The text of a message with its keywords marked.
+pub fn styled_text(message: &Message, s: &'static Strings) -> StyledText {
+    let highlight = HighlightStyle {
+        color: Some(color(theme::ON_FILL)),
+        background_color: Some(color(theme::WARNING)),
+        font_weight: Some(FontWeight::BOLD),
+        ..Default::default()
     };
+    let hits = keyword_ranges(message);
+    StyledText::new(spoken(message, s))
+        .with_highlights(hits.into_iter().map(|range| (range, highlight)))
+}
+
+fn keyword_ranges(message: &Message) -> Vec<Range<usize>> {
+    if has_keyword(message) {
+        highlight_ranges(&message.text, &message.keywords)
+    } else {
+        Vec::new()
+    }
+}
+
+fn marker_row(message: &Message, context: &RowContext) -> AnyElement {
+    let problem = is_problem(message);
+    let text = marker_line(message, &context.config, context.strings);
     let tint = color(if problem {
         theme::WARNING
     } else {
@@ -533,20 +608,13 @@ fn message_row(message: &Arc<Message>, context: &Rc<RowContext>, cx: &App) -> An
     let id = message.id;
     let tint = channel_color(&context.config, channel);
     let open = context.open == Some(id);
-    let hits = if has_keyword(message) {
-        highlight_ranges(&message.text, &message.keywords)
-    } else {
-        Vec::new()
-    };
-    let keyword = !hits.is_empty();
-    let highlight = HighlightStyle {
-        color: Some(color(theme::ON_FILL)),
-        background_color: Some(color(theme::WARNING)),
-        font_weight: Some(FontWeight::BOLD),
-        ..Default::default()
-    };
-    let body = StyledText::new(message.text.clone())
-        .with_highlights(hits.into_iter().map(|range| (range, highlight)));
+    let keyword = !keyword_ranges(message).is_empty();
+    let text = spoken(message, context.strings);
+    let now = cx.background_executor().now();
+    let arrived = context
+        .arrivals
+        .get(&id)
+        .is_some_and(|at| now.duration_since(*at) < PULSE);
     let cells = Cells {
         time: i18n::clock(message.time, context.look.time),
         channel,
@@ -555,20 +623,18 @@ fn message_row(message: &Arc<Message>, context: &Rc<RowContext>, cx: &App) -> An
             .when(message.unclear, |el| {
                 el.text_color(color(theme::MUTED_TEXT))
             })
-            .child(body)
+            .child(styled_text(message, context.strings))
             .into_any_element(),
         end: Some(end_cell(message, context)),
+        fresh: arrived,
     };
     let view = context.view.clone();
     let header = kit::target(format!("message-{id}"), kit::PRIMARY_TARGET)
         .role(Role::Button)
-        .aria_label(if message.unclear {
-            format!(
-                "{} ({}): {}",
-                cells.name, context.strings.unclear, message.text
-            )
+        .aria_label(if message.unclear && !message.not_understood() {
+            format!("{} ({}): {text}", cells.name, context.strings.unclear)
         } else {
-            format!("{}: {}", cells.name, message.text)
+            format!("{}: {text}", cells.name)
         })
         .w_full()
         .px(px(10.))
@@ -587,15 +653,9 @@ fn message_row(message: &Arc<Message>, context: &Rc<RowContext>, cx: &App) -> An
         .when(open, |el| el.child(actions(message, channel, context, cx)));
 
     let row = card(content, context);
-    let now = cx.background_executor().now();
-    let arrived = context
-        .arrivals
-        .get(&id)
-        .map(|at| now.duration_since(*at))
-        .filter(|age| *age < PULSE);
     match arrived {
         // Tinted at once, then a short fade: one pulse, no blinking.
-        Some(_) => div()
+        true => div()
             .w_full()
             .relative()
             .child(row)
@@ -623,12 +683,12 @@ fn message_row(message: &Arc<Message>, context: &Rc<RowContext>, cx: &App) -> An
                     }),
             )
             .into_any_element(),
-        None => row.into_any_element(),
+        false => row.into_any_element(),
     }
 }
 
 fn pulse_tint(tint: Hsla, strength: f32) -> Hsla {
-    tint.opacity(0.22 * strength)
+    tint.opacity(TINT * strength)
 }
 
 fn end_cell(message: &Message, context: &RowContext) -> AnyElement {
@@ -657,7 +717,13 @@ fn end_cell(message: &Message, context: &RowContext) -> AnyElement {
                 color(theme::WARNING),
             ))
         })
-        .when(message.unclear, |el| el.child(tag(context.strings.unclear)))
+        .when(message.is_late(), |el| {
+            el.child(tag(context.strings.late).text_color(color(theme::WARNING)))
+        })
+        // The placeholder for speech without text says it already.
+        .when(message.unclear && !message.not_understood(), |el| {
+            el.child(tag(context.strings.unclear))
+        })
         .children(language.map(tag))
         .into_any_element()
 }
@@ -693,7 +759,8 @@ fn actions(
                 .icon(IconName::Copy)
                 .label(s.copy)
                 .on_tap(state(|state, message, cx| {
-                    state.copy_text(message.text.clone(), cx)
+                    let text = spoken(message, t(cx));
+                    state.copy_text(text, cx)
                 })),
         )
         .child(
@@ -747,6 +814,19 @@ fn highlight_ranges(text: &str, hits: &[KeywordHit]) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tint is drawn over the row, so it changes the text and the background.
+    #[test]
+    fn a_new_message_can_be_read_while_it_is_tinted() {
+        for channel in theme::CHANNEL_COLORS {
+            let over = |under: u32| theme::mix(channel, under, TINT);
+            let background = over(theme::CARD);
+            for text in [theme::TEXT, theme::SOFT_TEXT, channel] {
+                let contrast = theme::contrast_rgba(over(text), background);
+                assert!(contrast >= 4.5, "{text:06X} on {channel:06X}: {contrast}");
+            }
+        }
+    }
 
     #[test]
     fn wrong_keyword_positions_never_reach_the_text_layout() {

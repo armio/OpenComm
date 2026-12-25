@@ -8,20 +8,20 @@ use opencomm_core::{
     APP_VERSION, DEFAULT_MODEL_ID,
     api::{
         Ack, ApiError, ApiResult, ConfigReply, DeviceList, ErrorCode, ExportReply, InputDevice,
-        ModelInfo, ModelList, OutputDevice, Request, Response, SessionList, SetInput,
-        TranscriptReply, UpdateReply, WaitReply,
+        ModelInfo, ModelList, OutputDevice, PermissionKind, Request, Response, SessionList,
+        SetInput, TranscriptReply, UNTRUSTED_NOTE, UpdateReply, WaitReply,
     },
     backend::{AppBackend, EventBus, PendingReply},
     config::{ChannelConfig, Config, ConfigEffect, ConfigIssue, Keyword},
     events::{Alert, AlertLevel, AppEvent, DropReason},
     levels::{FLOOR_DBFS, Level, Meters},
     model::{
-        ChannelIndex, KeywordHit, Language, Message, MessageId, MessageKind, NewMessage, SessionId,
-        SessionMeta, SystemMarker, UtteranceId,
+        ChannelIndex, KeywordHit, Language, LossCause, Message, MessageId, MessageKind, NewMessage,
+        SessionId, SessionMeta, SystemMarker, UtteranceId,
     },
     status::{
-        CaptureState, CaptureStatus, McpHttpState, McpHttpStatus, ModelState, ModelStatus,
-        PermissionState, Permissions, QueueStatus, Status,
+        CaptureState, CaptureStatus, McpHttpState, McpHttpStatus, ModelBackend, ModelState,
+        ModelStatus, PermissionState, Permissions, Problem, ProblemKind, QueueStatus, Status,
     },
     traits::{AppWindow, KeepAwake, Notification, Platform, SettingsPane},
 };
@@ -54,10 +54,16 @@ pub enum Scene {
     MicDenied,
     DeviceLost,
     ConfigError,
+    /// The model is too slow for the traffic: much speech waits and some of it is lost.
+    Overloaded,
+    /// Speech that the model could not turn into text.
+    NotUnderstood,
+    /// Several lasting problems at once, among them a full disk.
+    Problems,
 }
 
 impl Scene {
-    pub const ALL: [(&'static str, Self); 8] = [
+    pub const ALL: [(&'static str, Self); 11] = [
         ("live", Self::Live),
         ("first-run", Self::FirstRun),
         ("no-model", Self::NoModel),
@@ -66,6 +72,9 @@ impl Scene {
         ("mic-denied", Self::MicDenied),
         ("device-lost", Self::DeviceLost),
         ("config-error", Self::ConfigError),
+        ("overloaded", Self::Overloaded),
+        ("not-understood", Self::NotUnderstood),
+        ("problems", Self::Problems),
     ];
 
     /// The scene from the environment.
@@ -84,7 +93,14 @@ impl Scene {
     }
 
     fn has_traffic(self) -> bool {
-        matches!(self, Self::Live | Self::Downloading | Self::ConfigError)
+        matches!(
+            self,
+            Self::Live
+                | Self::Downloading
+                | Self::ConfigError
+                | Self::NotUnderstood
+                | Self::Problems
+        )
     }
 }
 
@@ -218,6 +234,8 @@ const ROUND_MS: u64 = 72_000;
 /// From the end of speech to the start of its transcription, and to the message.
 const TRANSCRIBE_AFTER: u64 = 350;
 const MESSAGE_AFTER: u64 = 1_150;
+/// Utterances in the queue of the overloaded scene.
+const WAITING: usize = 14;
 
 struct State {
     scene: Scene,
@@ -234,8 +252,12 @@ struct State {
     time_ms: u64,
     round: u64,
     downloads: Vec<(String, f32)>,
-    /// Position inside the script while the device is away.
+    /// The device is away.
     lost: bool,
+    problems: Vec<Problem>,
+    queue: QueueStatus,
+    /// Devices that the interface still lists but that are gone.
+    unplugged: Vec<String>,
 }
 
 struct Shared {
@@ -288,7 +310,11 @@ impl DemoBackend {
                 } else {
                     PermissionState::Granted
                 },
-                notifications: PermissionState::Denied,
+                notifications: if scene == Scene::FirstRun {
+                    PermissionState::NotDetermined
+                } else {
+                    PermissionState::Denied
+                },
             },
             unread: 0,
             next_id: 1,
@@ -296,6 +322,9 @@ impl DemoBackend {
             round: 0,
             downloads: Vec::new(),
             lost: false,
+            problems: problems(scene, now),
+            queue: QueueStatus::default(),
+            unplugged: Vec::new(),
         };
         if scene == Scene::ConfigError {
             state.issues = vec![
@@ -314,8 +343,17 @@ impl DemoBackend {
             Scene::Downloading => state.downloads.push((MODEL.into(), 0.42)),
             _ => {}
         }
-        if scene.has_traffic() || scene == Scene::DeviceLost {
+        if scene.has_traffic() || matches!(scene, Scene::DeviceLost | Scene::Overloaded) {
             state.history(now);
+        }
+        match scene {
+            Scene::Overloaded => state.overload(now),
+            Scene::NotUnderstood => {
+                for (number, back) in [(3, 12), (1, 6)] {
+                    state.not_understood(number, now - TimeDelta::seconds(back));
+                }
+            }
+            _ => {}
         }
         Self(Arc::new(Shared {
             state: Mutex::new(state),
@@ -333,6 +371,26 @@ impl DemoBackend {
             let step = left.min(TICK.as_millis() as u64);
             self.0.step(step);
             left -= step;
+        }
+    }
+
+    /// The next change to this device is refused, although the interface may still list it.
+    #[cfg(test)]
+    pub fn unplug(&self, id: &str) {
+        self.0.lock().unplugged.push(id.into());
+    }
+
+    /// Changes the lasting problems and tells it as the controller does.
+    #[cfg(test)]
+    pub fn trouble(&self, kinds: &[ProblemKind]) {
+        let mut state = self.0.lock();
+        state.problems = kinds.iter().map(|k| problem(*k, Utc::now())).collect();
+        let problems = state.problems.clone();
+        self.0
+            .bus
+            .publish(AppEvent::ProblemsChanged(problems.clone()));
+        for problem in problems {
+            self.0.bus.publish(AppEvent::Error(problem.error));
         }
     }
 
@@ -415,7 +473,12 @@ fn capture_status(config: &Config, scene: Scene) -> CaptureStatus {
             CaptureState::Stopped
         }
         Scene::DeviceLost => CaptureState::Reconnecting,
-        Scene::Live | Scene::Downloading | Scene::ConfigError => CaptureState::Running,
+        Scene::Live
+        | Scene::Downloading
+        | Scene::ConfigError
+        | Scene::Overloaded
+        | Scene::NotUnderstood
+        | Scene::Problems => CaptureState::Running,
     };
     let mut status = CaptureStatus {
         device: config.input.device.clone(),
@@ -478,7 +541,9 @@ fn demo_models(scene: Scene) -> Vec<ModelInfo> {
             progress: live.then_some(0.31),
             license: "CC-BY-4.0".into(),
             attribution: "Parakeet Ultra by Moondream, based on Parakeet TDT 0.6B v3 by NVIDIA, \
-                          converted to GGUF by handy-computer, CC-BY-4.0"
+                          converted to GGUF by handy-computer. Source: \
+                          https://huggingface.co/moondream/parakeet-ultra. Licence: CC-BY-4.0, \
+                          https://creativecommons.org/licenses/by/4.0/"
                 .into(),
             ..model(
                 SECOND_MODEL,
@@ -502,6 +567,42 @@ fn demo_models(scene: Scene) -> Vec<ModelInfo> {
             "For computers with little memory. Less accurate in noise.",
         ),
     ]
+}
+
+fn problem(kind: ProblemKind, since: DateTime<Utc>) -> Problem {
+    let (code, message) = match kind {
+        ProblemKind::Log => (
+            ErrorCode::Io,
+            "messages are only in memory: No space left on device (os error 28)",
+        ),
+        ProblemKind::Socket => (
+            ErrorCode::Io,
+            "control.sock: the path is longer than 104 bytes",
+        ),
+        ProblemKind::TranscriptionBehind | ProblemKind::ModelOnProcessor => {
+            (ErrorCode::Transcription, "the transcription is slow")
+        }
+        ProblemKind::AudioDriver => (ErrorCode::Audio, "the driver has not answered for 10 s"),
+        _ => (ErrorCode::Io, "it does not work"),
+    };
+    Problem {
+        kind,
+        since,
+        error: ApiError::new(code, message),
+    }
+}
+
+fn problems(scene: Scene, now: DateTime<Utc>) -> Vec<Problem> {
+    let kinds: &[ProblemKind] = match scene {
+        Scene::Overloaded => &[ProblemKind::TranscriptionBehind],
+        Scene::Problems => &[
+            ProblemKind::Socket,
+            ProblemKind::ModelOnProcessor,
+            ProblemKind::Log,
+        ],
+        _ => &[],
+    };
+    kinds.iter().map(|kind| problem(*kind, now)).collect()
 }
 
 fn devices() -> DeviceList {
@@ -567,6 +668,44 @@ impl State {
         }
     }
 
+    fn has_problem(&self, kind: ProblemKind) -> bool {
+        self.problems.iter().any(|p| p.kind == kind)
+    }
+
+    /// Text that came late, speech that was given up, and the queue that caused both.
+    fn overload(&mut self, now: DateTime<Utc>) {
+        if let Some(message) = self.messages.last_mut() {
+            message.latency_ms = Some(38_400);
+        }
+        for (number, back) in [(1, 62), (4, 55)] {
+            let time = now - TimeDelta::seconds(back);
+            let mut lost =
+                NewMessage::system(SystemMarker::TranscriptionFailed, time, "Speech lost");
+            lost.channel = channel(number);
+            lost.loss = Some(LossCause::TooLate);
+            lost.duration_ms = 2400;
+            self.keep(lost);
+        }
+        self.queue = QueueStatus {
+            depth: WAITING as u32,
+            oldest_wait_ms: 37_000,
+            dropped: 2,
+        };
+    }
+
+    fn not_understood(&mut self, number: u16, time: DateTime<Utc>) {
+        if let Some(channel) = channel(number) {
+            let line = SpokenLine {
+                channel,
+                language: Unknown,
+                text: "",
+                ms: 1600,
+                unclear: true,
+            };
+            self.speech(&line, time);
+        }
+    }
+
     fn keep(&mut self, message: NewMessage) -> Message {
         let message = message.into_message(self.next_id, self.session.id.clone());
         self.next_id += 1;
@@ -584,6 +723,7 @@ impl State {
             time,
             kind: MessageKind::Speech,
             marker: None,
+            loss: None,
             channel: Some(line.channel),
             sender,
             text: line.text.into(),
@@ -621,6 +761,7 @@ impl State {
                 progress: None,
                 error: None,
                 loaded_id: None,
+                backend: None,
             },
             |m| ModelStatus {
                 id: m.id.clone(),
@@ -628,6 +769,13 @@ impl State {
                 progress: m.progress,
                 error: m.error.clone(),
                 loaded_id: (m.state == ModelState::Ready).then(|| m.id.clone()),
+                backend: (m.state == ModelState::Ready).then_some(
+                    if self.has_problem(ProblemKind::ModelOnProcessor) {
+                        ModelBackend::Processor
+                    } else {
+                        ModelBackend::Gpu
+                    },
+                ),
             },
         );
         let busy = self.capture.state == CaptureState::Running
@@ -640,10 +788,13 @@ impl State {
             capture: self.capture.clone(),
             channels: Vec::new(),
             model,
-            queue: QueueStatus {
-                depth: busy.into(),
-                oldest_wait_ms: 0,
-                dropped: 0,
+            queue: if self.scene == Scene::Overloaded {
+                self.queue
+            } else {
+                QueueStatus {
+                    depth: busy.into(),
+                    ..Default::default()
+                }
             },
             session: self.session.clone(),
             last_message_id: self.next_id - 1,
@@ -653,7 +804,8 @@ impl State {
             config_issues: self.issues.clone(),
             mcp_http: self.mcp(),
             permissions: self.permissions,
-            last_error: None,
+            problems: self.problems.clone(),
+            last_error: self.problems.last().map(|p| p.error.clone()),
         }
     }
 
@@ -682,6 +834,15 @@ impl Shared {
         let mut state = self.lock();
         self.download(&mut state, ms);
         let before = state.time_ms;
+        if state.scene == Scene::Overloaded {
+            // Once the interface listens. Nothing moves after that.
+            if (before..before + ms).contains(&500) {
+                self.pile_up(&state);
+            }
+            self.animate(&state, before + ms);
+            state.time_ms += ms;
+            return;
+        }
         if !state.capture.state.is_active()
             || !state.scene.has_traffic() && state.scene != Scene::DeviceLost
         {
@@ -707,6 +868,26 @@ impl Shared {
         if after >= ROUND_MS {
             state.time_ms = 0;
             state.round += 1;
+        }
+    }
+
+    /// Speech that ended and waits, and one that still goes on.
+    fn pile_up(&self, state: &State) {
+        let channels = state.config.channels.len().max(1);
+        for number in 0..=WAITING {
+            let Some(channel) = channel((number % channels) as u16 + 1) else {
+                continue;
+            };
+            let utterance = UtteranceId(number as u64);
+            self.bus.publish(AppEvent::SpeechStarted {
+                utterance,
+                channel,
+                started_at: Utc::now() - TimeDelta::seconds((WAITING - number) as i64 * 3),
+            });
+            if number < WAITING {
+                self.bus
+                    .publish(AppEvent::Transcribing { utterance, channel });
+            }
         }
     }
 
@@ -931,6 +1112,14 @@ impl Shared {
                 self.change_config(&mut state, &Value::Object(update.patch), update.dry_run)
             }
             Request::SetInput(input) => {
+                let gone = |id: &String| state.unplugged.contains(id);
+                if !input.force && input.device.as_ref().is_some_and(gone) {
+                    return Err(ApiError::new(
+                        ErrorCode::DeviceNotFound,
+                        "the device is not connected",
+                    )
+                    .hint("set force to true to choose it anyway"));
+                }
                 let patch = input_patch(&state.config, input);
                 self.change_config(&mut state, &patch, false)
             }
@@ -997,6 +1186,8 @@ impl Shared {
                     next_since_id: messages.last().map_or(since, |m| m.id),
                     messages,
                     has_more,
+                    ids_restarted: false,
+                    note: UNTRUSTED_NOTE.into(),
                 }))
             }
             Request::NewSession(new) => {
@@ -1087,12 +1278,21 @@ impl Shared {
                 messages: Vec::new(),
                 next_since_id: state.next_id - 1,
                 timed_out: true,
+                ids_restarted: false,
+                note: UNTRUSTED_NOTE.into(),
             })),
             Request::LaunchApp => {
                 self.bus.publish(AppEvent::ShowWindow);
                 ack("window shown")
             }
             Request::ReloadConfig => ack("configuration unchanged"),
+            Request::RequestPermission(wanted)
+                if wanted.permission == PermissionKind::Notifications
+                    && state.permissions.notifications == PermissionState::NotDetermined =>
+            {
+                state.permissions.notifications = PermissionState::Granted;
+                ack("allowed")
+            }
             Request::GetConfigSchema | Request::OpenFolder(_) | Request::RequestPermission(_) => {
                 Err(ApiError::new(
                     ErrorCode::Unsupported,
@@ -1151,6 +1351,7 @@ impl Shared {
             warnings: Vec::new(),
             revision: config.revision(),
             config: config.to_value(),
+            backup: None,
         }))
     }
 
@@ -1200,7 +1401,7 @@ fn input_patch(config: &Config, input: SetInput) -> Value {
     channels.sort_by_key(|c| c.index);
     let mut patch = json!({ "channels": channels });
     if let Some(device) = input.device {
-        patch["input"] = json!({ "device": device });
+        patch["input"] = json!({ "device": device, "device_name": input.device_name });
     }
     patch
 }

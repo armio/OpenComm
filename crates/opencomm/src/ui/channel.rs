@@ -20,7 +20,7 @@ use opencomm_core::{
 };
 use std::{sync::Arc, time::Duration};
 
-const GATE_MIN: f64 = -80.;
+const GATE_MIN: f64 = -100.;
 const GATE_MAX: f64 = -10.;
 /// Where a fixed gate starts, between the noise of a dynamic microphone and speech.
 const GATE_START: f64 = -45.;
@@ -98,6 +98,8 @@ pub struct ChannelView {
     level: Entity<LevelView>,
     gate: SliderDrag,
     pan: PanState,
+    /// Its name must not be saved any more: that would add the channel again.
+    removed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -131,6 +133,7 @@ impl ChannelView {
             name,
             gate: SliderDrag::default(),
             pan: PanState::default(),
+            removed: false,
         }
     }
 
@@ -142,8 +145,10 @@ impl ChannelView {
         (!name.is_empty() && name != saved.name).then_some(name)
     }
 
-    fn save_name(&mut self, cx: &mut Context<Self>) {
-        if let Some(name) = self.typed_name(cx) {
+    pub fn save_name(&mut self, cx: &mut Context<Self>) {
+        if !self.removed
+            && let Some(name) = self.typed_name(cx)
+        {
             self.change(cx, |patch| patch.name = Some(name));
         }
     }
@@ -160,14 +165,14 @@ impl ChannelView {
         self.change(cx, |patch| patch.gate_dbfs = Some(gate));
     }
 
-    fn colors(&self, current: u32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn colors(&self, current: u32, automatic: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let s = t(cx);
         let swatches: Vec<_> = theme::CHANNEL_COLORS
             .iter()
             .enumerate()
             .map(|(ix, hex)| {
                 let hex = *hex;
-                let chosen = hex == current;
+                let chosen = hex == current && !automatic;
                 kit::target(format!("color-{ix}"), kit::PRIMARY_TARGET)
                     .role(Role::RadioButton)
                     .aria_label(fill(s.color_n, &[&(ix + 1).to_string()]))
@@ -185,7 +190,21 @@ impl ChannelView {
                     }))
             })
             .collect();
-        row().flex_wrap().gap(GAP).children(swatches)
+        let channel = self.channel;
+        let auto = Btn::new("color-auto")
+            .label(s.color_auto)
+            .big()
+            .option(automatic)
+            .on_tap(cx.listener(move |this, _, _, cx| {
+                this.state.update(cx, |state, cx| {
+                    state.edit_channels(cx, |channels| {
+                        if let Some(c) = channels.iter_mut().find(|c| c.index == channel) {
+                            c.color = None;
+                        }
+                    });
+                });
+            }));
+        row().flex_wrap().gap(GAP).child(auto).children(swatches)
     }
 
     fn gate_controls(&self, gate: Option<f64>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -270,6 +289,7 @@ impl Render for ChannelView {
                 .into_any_element();
         };
         let only = state.log.read(cx).filter() == Some(self.channel);
+        let automatic = theme::configured_color(&channel).is_none();
         let current =
             theme::configured_color(&channel).unwrap_or_else(|| theme::automatic_color(position));
         let remove = Confirm::RemoveChannel(self.channel);
@@ -329,7 +349,7 @@ impl Render for ChannelView {
                     .child(
                         row()
                             .gap(GAP)
-                            .child(kit::field("channel-name", &self.name, cx))
+                            .child(kit::field("channel-name", &self.name, s.name))
                             .when(changed, |el| {
                                 el.child(
                                     Btn::new("channel-save")
@@ -341,7 +361,7 @@ impl Render for ChannelView {
                             }),
                     )
                     .child(heading(s.color, cx))
-                    .child(self.colors(current, cx))
+                    .child(self.colors(current, automatic, cx))
                     .child(heading(s.gate, cx))
                     .child(muted(s.gate_help, cx))
                     .child(self.gate_controls(channel.gate_dbfs, cx))
@@ -357,16 +377,21 @@ impl Render for ChannelView {
                                 .big()
                                 .tone(if armed { Tone::Danger } else { Tone::Neutral })
                                 .on_tap(cx.listener(move |this, _, _, cx| {
+                                    let remove = Confirm::RemoveChannel(index);
+                                    this.removed = this
+                                        .state
+                                        .update(cx, |state, cx| state.confirm(remove, cx));
+                                    if !this.removed {
+                                        return;
+                                    }
                                     this.state.update(cx, |state, cx| {
-                                        if state.confirm(Confirm::RemoveChannel(index), cx) {
-                                            state.edit_channels(cx, |channels| {
-                                                channels.retain(|c| c.index != index);
-                                            });
-                                            if state.log.read(cx).filter() == Some(index) {
-                                                state.set_filter(None, cx);
-                                            }
-                                            state.close_sheet(cx);
+                                        state.edit_channels(cx, |channels| {
+                                            channels.retain(|c| c.index != index);
+                                        });
+                                        if state.log.read(cx).filter() == Some(index) {
+                                            state.set_filter(None, cx);
                                         }
+                                        state.close_sheet(cx);
                                     });
                                 })),
                         ),

@@ -1,8 +1,8 @@
 //! A small window above every other app with the newest messages.
 
 use super::{
-    chat::has_keyword,
-    i18n::{self, t},
+    chat::{has_keyword, is_marker, is_problem, marker_line, name_of, styled_text},
+    i18n::{fill, t},
     kit::{self, Btn, Tone, icon, row},
     log::{Phase, Row},
     state::{AppState, UiEvent},
@@ -20,6 +20,8 @@ use opencomm_core::{events::AlertLevel, model::Message, status::CaptureState, tr
 use serde_json::json;
 use std::time::Duration;
 
+const NAME_SIZE: f32 = 15.;
+const TEXT_SIZE: f32 = 22.;
 /// Rows that can be visible at the smallest text size in a tall window.
 const ROWS: usize = 8;
 /// The frame stays colored for this long after an alert.
@@ -75,6 +77,9 @@ impl Overlay {
                 cx.subscribe(&state, |this, _, event, cx| {
                     if let UiEvent::Alert(alert) = event
                         && this.state.read(cx).config.alerts.visual
+                        // The next plain message must not cut a keyword alert short.
+                        && (alert.level == AlertLevel::Keyword
+                            || !matches!(this.alert, Some((AlertLevel::Keyword, _))))
                     {
                         let clear = cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(ALERT).await;
@@ -93,79 +98,118 @@ impl Overlay {
         }
     }
 
-    fn message(&self, message: &Message, cx: &App) -> gpui::Div {
-        let state = self.state.read(cx);
-        let Some(channel) = message.channel else {
-            let text = match message.marker {
-                Some(marker) => i18n::marker_text(marker, message.duration_ms, t(cx)),
-                None => message.text.clone(),
-            };
-            return div()
-                .text_size(theme::log_text(16., cx))
-                .text_color(color(theme::MUTED_TEXT))
-                .child(text);
+    #[cfg(test)]
+    pub fn level(&self) -> Option<AlertLevel> {
+        self.alert.as_ref().map(|(level, _)| *level)
+    }
+
+    fn message(&self, message: &Message, lines: usize, cx: &App) -> gpui::Div {
+        let s = t(cx);
+        let config = &self.state.read(cx).config;
+        let channel = match message.channel {
+            Some(channel) if !is_marker(message) => channel,
+            _ => {
+                let problem = is_problem(message);
+                return row()
+                    .items_start()
+                    .gap_2()
+                    .text_size(theme::log_text(16., cx))
+                    .text_color(color(if problem {
+                        theme::WARNING
+                    } else {
+                        theme::SOFT_TEXT
+                    }))
+                    .children(
+                        problem.then(|| icon(IconName::TriangleAlert, 20., color(theme::WARNING))),
+                    )
+                    .child(div().min_w_0().child(marker_line(message, config, s)));
+            }
         };
-        let name = state
-            .config
-            .channel(channel)
-            .map_or_else(|| message.sender.clone(), |c| c.name.clone());
         let keyword = has_keyword(message);
+        let tint = channel_color(config, channel);
+        let not_understood = message.not_understood();
+        let tag = |label: &'static str, tint: u32| {
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .rounded(px(4.))
+                .bg(color(theme::SURFACE))
+                .text_size(theme::log_text(14., cx))
+                .text_color(color(tint))
+                .child(label)
+        };
         div()
             .pl_2()
             .border_l_4()
-            .border_color(channel_color(&state.config, channel))
+            .border_color(if keyword { color(theme::WARNING) } else { tint })
             .child(
                 row()
+                    .w_full()
                     .gap_2()
-                    .text_size(theme::log_text(15., cx))
+                    .text_size(theme::log_text(NAME_SIZE, cx))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(channel_color(&state.config, channel))
-                    .child(name)
+                    .text_color(tint)
+                    .child(div().min_w_0().truncate().child(name_of(
+                        config,
+                        channel,
+                        Some(message),
+                    )))
                     .when(keyword, |el| {
                         el.child(icon(IconName::Bell, 18., color(theme::WARNING)))
                     })
-                    .when(message.unclear, |el| {
-                        el.child(
-                            div()
-                                .px_1p5()
-                                .rounded(px(4.))
-                                .bg(color(theme::SURFACE))
-                                .text_size(theme::log_text(14., cx))
-                                .text_color(color(theme::SOFT_TEXT))
-                                .child(t(cx).unclear),
-                        )
+                    .when(message.is_late(), |el| {
+                        el.child(tag(s.late, theme::WARNING))
+                    })
+                    .when(message.unclear && !not_understood, |el| {
+                        el.child(tag(s.unclear, theme::SOFT_TEXT))
                     }),
             )
             .child(
                 div()
-                    .text_size(theme::log_text(22., cx))
+                    .text_size(theme::log_text(TEXT_SIZE, cx))
+                    .line_clamp(lines)
+                    .text_ellipsis()
                     .line_height(relative(1.3))
-                    .when(message.unclear, |el| {
+                    .when(message.unclear || not_understood, |el| {
                         el.text_color(color(theme::MUTED_TEXT))
                     })
-                    .child(message.text.clone()),
+                    .child(styled_text(message, s)),
             )
     }
 }
 
 impl Render for Overlay {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = t(cx);
+        let size = window.viewport_size();
+        let low = size.height < theme::log_text(230., cx);
         let state = self.state.read(cx);
         let muted = state.config.alerts.muted;
         let (tint, status) = match state.capture.state {
             CaptureState::Stopped => (theme::MUTED_TEXT, s.state_stopped),
             CaptureState::Starting => (theme::WARNING, s.state_starting),
+            CaptureState::Running if state.is_behind() => (theme::WARNING, s.state_behind),
             CaptureState::Running => (theme::ACCENT, s.state_running),
             CaptureState::Reconnecting => (theme::WARNING, s.state_reconnecting),
         };
-        let rows: Vec<_> = state
-            .log
-            .read(cx)
-            .latest(ROWS)
-            .iter()
-            .map(|entry| match entry {
-                Row::Message(message) => self.message(message, cx),
+        // A long state needs the place of the label.
+        let narrow = size.width < text(460., cx) || state.is_behind();
+        // The lines of text that fit under one name. A longer message ends with an ellipsis.
+        let bars = px(kit::PRIMARY_TARGET + 12. + 8. + 16.);
+        let tail_height = if low {
+            px(0.)
+        } else {
+            theme::log_text(38., cx)
+        };
+        let name_height = theme::log_text(NAME_SIZE * 1.7, cx);
+        let text_height = size.height - bars - tail_height - name_height;
+        let lines = (text_height / theme::log_text(TEXT_SIZE * 1.3, cx)).max(1.) as usize;
+        let mut messages = Vec::new();
+        // One line for everything that is not text yet, so that it never takes the place of text.
+        let mut tail = Vec::new();
+        for entry in state.log.read(cx).latest(ROWS) {
+            match entry {
+                Row::Message(message) => messages.push(self.message(&message, lines, cx)),
                 Row::Pending(pending) => {
                     let name = state
                         .config
@@ -175,19 +219,39 @@ impl Render for Overlay {
                         Phase::Speaking => s.speaking,
                         Phase::Transcribing => s.transcribing,
                     };
+                    let tint = channel_color(&state.config, pending.channel);
+                    tail.push(
+                        row()
+                            .min_w_0()
+                            .gap_2()
+                            .text_color(tint)
+                            .child(icon(IconName::AudioLines, 20., tint))
+                            .child(div().min_w_0().truncate().child(format!("{name}: {label}"))),
+                    );
+                }
+                Row::Waiting(count) => tail.push(
                     row()
-                        .gap_2()
-                        .text_size(theme::log_text(16., cx))
-                        .text_color(channel_color(&state.config, pending.channel))
-                        .child(icon(
-                            IconName::AudioLines,
-                            20.,
-                            channel_color(&state.config, pending.channel),
-                        ))
-                        .child(format!("{name}: {label}"))
+                        .flex_shrink_0()
+                        .text_color(color(theme::SOFT_TEXT))
+                        .child(fill(s.more_waiting, &[&count.to_string()])),
+                ),
+            }
+        }
+        let rows: Vec<_> = messages
+            .into_iter()
+            .rev()
+            .enumerate()
+            .map(|(ix, el)| {
+                let el = el
+                    .w_full()
+                    .debug_selector(|| format!("overlay-message-{ix}"));
+                if ix == 0 {
+                    // Always there. One that is higher than the window loses its end, not its name.
+                    el.max_h_full().overflow_hidden()
+                } else {
+                    el.flex_shrink_0()
                 }
             })
-            .map(|el| el.flex_shrink_0().w_full())
             .collect();
         let frame = match self.alert {
             Some((AlertLevel::Keyword, _)) => theme::WARNING,
@@ -218,7 +282,13 @@ impl Render for Overlay {
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.start_window_move();
                             })
-                            .child(div().size(px(12.)).rounded_full().bg(color(tint)))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(12.))
+                                    .rounded_full()
+                                    .bg(color(tint)),
+                            )
                             .child(
                                 div()
                                     .truncate()
@@ -234,12 +304,22 @@ impl Render for Overlay {
                             } else {
                                 IconName::Bell
                             })
-                            .label(if muted { s.alerts_muted } else { s.mute_alerts })
+                            .name(if muted { s.alerts_muted } else { s.mute_alerts })
+                            .when(!narrow, |el| {
+                                el.label(if muted { s.alerts_muted } else { s.mute_alerts })
+                            })
                             .tone(if muted { Tone::Warning } else { Tone::Neutral })
                             .big()
                             .on_tap(cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |state, cx| state.toggle_muted(cx));
                             })),
+                    )
+                    .child(
+                        Btn::new("overlay-main")
+                            .icon(IconName::AppWindow)
+                            .name(s.show_main)
+                            .big()
+                            .on_tap(|_, _, cx| cx.defer(super::show_main_window)),
                     )
                     .child(
                         Btn::new("overlay-close")
@@ -254,17 +334,36 @@ impl Render for Overlay {
                     ),
             )
             .child(
-                // The newest message is at the bottom; older ones leave at the top.
-                kit::column()
+                // From the bottom up, newest first. A message that does not fit whole goes into a
+                // second column, which is outside of the window, so no name is ever cut in half.
+                div()
                     .id("overlay-log")
                     .role(Role::Log)
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .justify_end()
-                    .p_3()
-                    .gap_3()
+                    .flex()
+                    .flex_col_reverse()
+                    .flex_wrap()
+                    .content_start()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |state, cx| state.seen(cx));
+                    }))
+                    .m_2()
+                    .gap_2()
                     .children(rows),
             )
+            .when(!tail.is_empty() && !low, |el| {
+                el.child(
+                    row()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .px_2()
+                        .pb_1()
+                        .gap_4()
+                        .text_size(theme::log_text(16., cx))
+                        .children(tail),
+                )
+            })
     }
 }

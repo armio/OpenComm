@@ -28,7 +28,10 @@ pub fn to_stderr() {
 
 /// The file has the time in UTC, like the session files.
 pub fn to_file(paths: &AppPaths) {
-    let file = match LogFile::open(paths.logs.join("opencomm.log")) {
+    // The folder is missing when the start failed at an earlier one.
+    let file = fs::create_dir_all(&paths.logs)
+        .and_then(|()| LogFile::open(paths.logs.join("opencomm.log")));
+    let file = match file {
         Ok(file) => file,
         Err(error) => {
             to_stderr();
@@ -45,6 +48,28 @@ pub fn to_file(paths: &AppPaths) {
         )
         .with(fmt::layer().with_ansi(false).with_writer(Mutex::new(file)))
         .try_init();
+}
+
+/// Writes the place of a panic to the log, then does what happened before.
+pub fn log_panics() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let thread = std::thread::current();
+        let place = panic.location().map(ToString::to_string);
+        tracing::error!(
+            "panic in the thread {} at {}: {}",
+            thread.name().unwrap_or("without a name"),
+            place.as_deref().unwrap_or("an unknown place"),
+            without_quotes(panic.payload_as_str().unwrap_or("no text")),
+        );
+        before(panic);
+    }));
+}
+
+/// The text of a panic up to the first quotation. The quoted part could be what somebody said, which
+/// must never reach this log.
+fn without_quotes(text: &str) -> &str {
+    text.split(['`', '"']).next().unwrap_or_default().trim_end()
 }
 
 struct LogFile {
@@ -80,6 +105,15 @@ impl Write for LogFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_never_quotes_what_was_said() {
+        let text = "start byte index 2 is not a char boundary; it is inside 'ñ' of `Señal`";
+        assert!(!without_quotes(text).contains("Señal"));
+        let text = r#"called `Result::unwrap()` on an `Err` value: "Sonido""#;
+        assert!(!without_quotes(text).contains("Sonido"));
+        assert_eq!(without_quotes("no channels"), "no channels");
+    }
 
     #[test]
     fn a_full_log_file_moves_aside() {

@@ -21,7 +21,7 @@ use opencomm_core::{
 use std::{sync::Arc, time::Duration};
 
 const TICK: Duration = Duration::from_millis(50);
-const CHIP_HEIGHT: f32 = 68.;
+const CHIP_HEIGHT: f32 = 76.;
 const MIN_CHIP_WIDTH: f32 = 176.;
 const PADDING: f32 = 12.;
 /// The meter covers this many dB below full scale.
@@ -127,7 +127,7 @@ impl Strip {
     pub fn height(chips: usize, width: Pixels) -> Pixels {
         let (_, rows) = grid(chips, width);
         let gap = kit::GAP.as_f32();
-        let shown = if rows <= 2 { rows as f32 } else { 2.4 };
+        let shown = if rows <= 2 { rows as f32 } else { 2.25 };
         px(shown * CHIP_HEIGHT + (shown.ceil() - 1.) * gap + 2. * PADDING)
     }
 
@@ -173,6 +173,9 @@ impl Strip {
         } else {
             None
         };
+        // About how many letters of the normal size fit beside the mark and the number.
+        let letters = (width - px(78.)) / (text(17., cx) * 0.68);
+        let long = channel.name.chars().count() as f32 > letters;
         let label = if speaking {
             SharedString::from(format!("{}, {}", channel.name, s.speaking))
         } else {
@@ -202,10 +205,11 @@ impl Strip {
             .child(
                 kit::column()
                     .w_full()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         row()
                             .w_full()
+                            .h(px(34.))
                             .gap_2()
                             .child(if speaking {
                                 icon(IconName::AudioLines, 22., tint).into_any_element()
@@ -221,9 +225,18 @@ impl Strip {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(text(17., cx))
-                                    .line_height(relative(1.3))
+                                    .map(|el| {
+                                        if long {
+                                            el.line_clamp(2)
+                                                .text_ellipsis()
+                                                .text_size(px(theme::MIN_TEXT_PX))
+                                                .line_height(px(17.))
+                                        } else {
+                                            el.truncate()
+                                                .text_size(text(17., cx))
+                                                .line_height(relative(1.3))
+                                        }
+                                    })
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if channel.enabled {
                                         color(theme::TEXT)
@@ -231,6 +244,15 @@ impl Strip {
                                         color(theme::MUTED_TEXT)
                                     })
                                     .child(channel.name.clone()),
+                            )
+                            // Names can start alike; the number on the device cannot.
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(theme::MIN_TEXT_PX))
+                                    .font_features(theme::tabular())
+                                    .text_color(color(theme::SOFT_TEXT))
+                                    .child(index.to_string()),
                             )
                             .when(!channel.alerts && channel.enabled, |el| {
                                 el.child(icon(IconName::BellOff, 20., color(theme::MUTED_TEXT)))
@@ -335,7 +357,7 @@ mod tests {
         assert_eq!(grid(5, px(760.)), (4, 2));
         assert_eq!(grid(0, px(760.)), (1, 1));
         assert_eq!(grid(3, px(100.)), (1, 3));
-        assert_eq!(Strip::height(5, px(1280.)), px(92.));
-        assert!(Strip::height(64, px(760.)) < px(220.));
+        assert_eq!(Strip::height(5, px(1280.)), px(100.));
+        assert!(Strip::height(64, px(760.)) < px(232.));
     }
 }
