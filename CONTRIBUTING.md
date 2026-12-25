@@ -54,6 +54,9 @@ cargo build --release
 scripts/e2e.py                                 # word errors, delay, processor time
 ```
 
+With `OPENCOMM_TEST_MODELS` set, a test fails when its model is not in that folder. Put all models in one folder;
+links are enough.
+
 The recordings are not in the repository. [scripts/corpus](scripts/corpus/README.md) makes them with a
 speech synthesizer. That folder also describes `manifest.json`, so that you can use your own
 recordings. Never commit recordings of a real crew, and no model files.

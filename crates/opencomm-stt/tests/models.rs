@@ -1,5 +1,6 @@
-//! Real models on recorded comms. Needs `OPENCOMM_TEST_MODELS` (folder with the GGUF files) and
-//! `OPENCOMM_TEST_CORPUS`. Run with `--nocapture` to see the numbers.
+//! Real models on recorded comms. Needs `OPENCOMM_TEST_MODELS` (one folder with the GGUF files of all
+//! models) and `OPENCOMM_TEST_CORPUS`. Without the variables the tests say that they skip, and when a
+//! file is missing they fail. Run with `--nocapture` to see the numbers.
 
 mod common;
 
@@ -74,23 +75,27 @@ fn folder(variable: &str) -> Option<PathBuf> {
     folder
 }
 
-/// `None` when the folder does not have this model.
-fn load(models: &Path, id: &str) -> Option<Box<dyn Transcriber>> {
-    let entry = registry::find(id).unwrap();
-    let path = models.join(entry.file);
-    if !path.exists() {
-        eprintln!("skipped: {} does not exist", path.display());
-        return None;
-    }
-    let spec = ModelSpec {
+/// Fails when the file is missing: a test that did nothing must not count as passed.
+fn spec(models: &Path, id: &str) -> ModelSpec {
+    let path = models.join(registry::find(id).unwrap().file);
+    assert!(
+        path.is_file(),
+        "OPENCOMM_TEST_MODELS is set, but there is no model file {}",
+        path.display()
+    );
+    ModelSpec {
         id: id.into(),
         path,
         threads: 2,
-    };
+    }
+}
+
+fn load(models: &Path, id: &str) -> Box<dyn Transcriber> {
+    let spec = spec(models, id);
     let started = Instant::now();
     let model = SpeechLoader.load(&spec).unwrap();
     println!("{id}: loaded and warm after {:?}", started.elapsed());
-    Some(model)
+    model
 }
 
 fn wav(path: &Path) -> Vec<f32> {
@@ -173,9 +178,7 @@ fn check_model(id: &str, max_wer: f64) {
         return;
     };
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut model) = load(&models, id) else {
-        return;
-    };
+    let mut model = load(&models, id);
     assert_eq!(model.model_id(), id);
     let options = TranscribeOptions {
         vocabulary: VOCABULARY.iter().map(|s| s.to_string()).collect(),
@@ -305,9 +308,7 @@ fn odd_input_and_cancellation() {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let speech = wav(&corpus.join("utterances/clean16k/es13_long_director.wav"));
     for id in ["cohere-transcribe-2", "parakeet-ultra", "cohere-nano"] {
-        let Some(mut model) = load(&models, id) else {
-            continue;
-        };
+        let mut model = load(&models, id);
         let options = TranscribeOptions {
             // The model must survive entries that make no sense.
             vocabulary: vec![
@@ -378,9 +379,7 @@ fn a_running_check_gives_way_to_other_speech() {
         return;
     };
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut model) = load(&models, "cohere-nano") else {
-        return;
-    };
+    let mut model = load(&models, "cohere-nano");
     let mut audio = vec![0.0; 700 * 16];
     audio.extend(wav(&corpus.join("utterances/noisy3/es01_copiado.wav")));
     audio.extend(vec![0.0; 500 * 16]);
@@ -436,16 +435,7 @@ fn speech_without_words_is_not_lost_in_silence() {
         return;
     };
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = registry::find("cohere-nano").unwrap();
-    let spec = ModelSpec {
-        id: entry.id.into(),
-        path: models.join(entry.file),
-        threads: 2,
-    };
-    if !spec.path.exists() {
-        eprintln!("skipped: {} does not exist", spec.path.display());
-        return;
-    }
+    let spec = spec(&models, "cohere-nano");
     let mut model = SpeechLoader.load_on_processor(&spec).unwrap();
     assert_eq!(model.backend(), Some(ModelBackend::Processor));
     let mut seed = 1u32;

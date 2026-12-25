@@ -122,7 +122,7 @@ app runs, and the app reads it again when you save.
   delete the file.
 - **A file from an older version** can have more than a newer limit allows: 20 other spellings for a keyword,
   60 characters for a word. It stays valid. OpenComm uses what is within the limit and names the rest. The
-  next change removes the rest from the file, and the copy from before keeps it.
+  next change removes the rest from the file and says so, and the copy from before keeps it.
 - **A file that lost its end** can still be valid, and then it counts: channels that are not in it are gone.
   If none is left while OpenComm should listen, it says so. The copy from before has them.
 
@@ -144,19 +144,34 @@ product of Audinate with its own licence. Nobody has tried this combination yet.
 ### Keywords with numbers
 
 A keyword such as `Q42` also finds "cue 42", "cue forty two", "cue four two", "cue number 42" and "pie cuarenta
-y dos". Several numbers in a row can mean different things, so these rules decide:
+y dos". When a text can be read in two ways and one of them is a call of your keyword, OpenComm raises the
+alert, because a missed call is worse than a false one. The rules:
 
 - **One number stays whole.** "Cue 42" and "cue forty two" never raise `Q4`, and "cue 42.5" does not raise `Q42`.
 - **Separate numbers:** the longest beginning that is one of your keywords counts. "Cue four two" is `Q42`,
   or `Q4` when you have no `Q42`.
-- **A countdown** at the end does not belong to the cue: "cue five, three, two, one" is `Q5`.
-  A model can also write both as one number, "Q5321". From four digits on that is `Q5` too, unless `Q5321` is a
-  keyword of yours.
-- **A time** at the end does not either: "cue three two minutes" is `Q3`.
-- **A count is no call:** "cue 42 seconds", "cue one more time" and "cue two of them" raise nothing.
+- **A countdown** of three or more steps to one does not belong to the cue: "cue five, three, two, one" is `Q5`,
+  and "cue twenty three two one" is `Q20`. Only when `Q20` is no keyword of yours is it `Q23`. "Q5321", as a model
+  can write it, is `Q5` too.
+- **A time** does not either: "cue three two minutes" is `Q3`, and "cue twenty five minutes" is `Q20`.
+- **A count is no call:** "cue 42 seconds", "cue 42 times", "cue one more time" and "cue two of them" raise nothing.
+  Other nouns make a count only at the end of the sentence: "cue two bars." raises nothing, but "cue 12 people are
+  clear" is `Q12`.
+- **A letter:** `Q42A` finds "Q 42 A" and "cue forty two A". A letter that stands alone must be a capital in the
+  text. `Q42` is found there too, unless `Q42A` is also a keyword.
+- **Several cues:** "cues 5, 6 and 7" and "cue 42 and 43" raise each of them. "Cues 42 to 45" and "from cue 42 to
+  cue 45" raise all your cues in between, for up to 100 numbers.
 
-In doubt OpenComm raises the alert, because a missed call is worse than a false one. A keyword with
-`exact = true` has none of these other spellings.
+These calls are still missed:
+
+- A cue whose word "cue" or "pie" the model does not write. This happens often in Spanish, see
+  [Speech models](#speech-models).
+- Words and numbers that the model joins in a way that no rule covers, such as "cuetres".
+- The second number in "cue 42 or 43", and the others in "cue 42 to 45" without "cues" or "from".
+- Lists of anything but cues: "mics 3 and 4" does not find `mic 3`. With `LX 42` as the keyword, "LX cues 42 and
+  43" is not found; use `Q42`.
+
+A keyword with `exact = true` has none of these other spellings.
 
 ### The order of the messages
 
@@ -178,8 +193,13 @@ because its beginning is old by then. Agents and the command line get the same a
 
 If you start listening and no channel is on, OpenComm warns you, and puts a line in the log when that begins
 and when a channel is on again. When the input does not open, it names the reason if the system gives one,
-and goes on trying. It never opens another input. If two inputs have the same name and it cannot tell
-them apart, it asks you to choose.
+and goes on trying. It never opens another input.
+
+OpenComm finds an input by its id. Some interfaces get another id in another socket, so when the id is gone, it
+takes the only input with the same name. Once it has seen two inputs with that name at the same time, it
+remembers this, also after a restart, and goes by the id only: if your input is gone, it says so, and you
+choose. It cannot know about a second one that it never saw together with the first. So with two interfaces of
+the same model, connect both before you choose one.
 
 ### When the log cannot be saved
 
@@ -187,7 +207,8 @@ If the disk is full or the folder cannot be written, OpenComm says so, keeps the
 saves them as soon as it can. Until then they are lost if the app closes. From the first such message, the
 message ids go on from a much higher number, so that an agent does not mistake later messages for old ones.
 When only a text file cannot be written, nothing is lost: it is written again, complete, from the session.
-After a crash the session goes on, with a line that says for how long OpenComm was not running.
+After a crash the session goes on, with a line that says for how long OpenComm was not running, and its text
+files are written again from the session too. What you typed into them by hand is gone then.
 
 ## Speech models
 
@@ -206,16 +227,16 @@ Moondream, based on Parakeet TDT 0.6B v3 by NVIDIA, converted by handy-computer,
 
 Measured with the whole app on Linux (4 processor cores, 2 threads, no GPU), on recordings made from
 synthetic voices and a few human ones: 48 utterances in Spanish, English and both, up to three
-people at the same time, on 2, 4 and 16 channels.
+people at the same time, on 2, 4 and 16 channels. The delays go from the lowest to the highest value of all runs.
 
-| Model | Wrong words | Delay after the last word of a message, median | Delay after the end of each utterance, median and longest | Memory |
-|---|---|---|---|---|
-| Cohere Transcribe 2.0 | 3.4 % | 2.2 s | 2.5 s, 7.8 s | 1.5 GB |
-| Parakeet Ultra | 4.4 % | 1.3 s | 1.5 s, 6.4 s | 1.2 GB |
-| Cohere Transcribe 2.0 Nano | 4.9 % | 1.5 s | 1.9 s, 6.9 s | 0.6 GB |
+| Model | Runs | Wrong words | Delay after the last word of a message, median | Delay after the end of each utterance, median | The same, longest | Memory |
+|---|---|---|---|---|---|---|
+| Cohere Transcribe 2.0 | 10 | 3.4 % | 2.2 to 3.1 s | 2.5 to 3.7 s | 7.8 to 10.1 s | 1.5 GB |
+| Parakeet Ultra | 3 | 4.4 % | 1.3 to 1.8 s | 1.5 to 2.0 s | 6.4 to 7.7 s | 1.2 GB |
+| Cohere Transcribe 2.0 Nano | 3 | 4.9 % | 1.5 to 2.0 s | 1.9 to 2.4 s | 6.9 to 7.2 s | 0.6 GB |
 
-These are the values of a computer that did nothing else. Another run, on a busier computer, gave the same texts
-and longer delays: with the default model 3.1 s, and 3.7 s and 8.7 s.
+The wrong words were the same in every run of a model. The delays differ with what else the computer does, but
+two runs of the default model on a quiet computer also had medians of 2.6 and 2.7 s. Plan with the higher values.
 
 The delays include the 0.7 s of silence that ends a message. The second one is longer because several calls
 in a row can become one message, and the first call then waits until the last one ends. There are no
@@ -270,6 +291,9 @@ because a missed call is worse than a doubtful alert.
 **The word "cue" can be lost, and then no keyword finds the call.** "Cue cinco" often becomes "Pues cinco". Of
 24 clips of a cue with a countdown in synthetic voices, such as "cue five, three, two, one, go", the default
 model raised the alert in 10 of 12 in English, but only in 3 of 12 in Spanish. Parakeet Ultra had 11 and 2.
+It is not only the countdown: of 186 clips of 31 kinds of calls, chosen because they are hard, the default model
+raised it in 102 of 126 in English and in 9 of 60 in Spanish. Its text had "cue" or "Q" in 119 of them, and 110 of
+these raised it.
 Confirm anything that matters on comms.
 
 ## Development

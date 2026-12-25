@@ -65,9 +65,9 @@ jobs:
           cargo test --workspace --locked --no-fail-fast -- --show-output 2>&1 | tee test.log
 
       # A skipped test counts as passed. This says which ones they are, for example those that need a
-      # model, and what the tests with a real CoreAudio device did. It fails when they had no input or
-      # no output to test, because then nothing shows that the app leaves the settings alone and takes
-      # large buffers.
+      # model, and what the tests with a real CoreAudio device did. It fails when they did not open every
+      # input or had no output to test, because then nothing shows that the app leaves the settings alone
+      # and takes large buffers.
       - name: Skipped tests and tests of the audio devices
         run: |
           set -o pipefail
@@ -221,12 +221,16 @@ jobs:
           scripts/test-notices.py
           scripts/notices.py --check
 
-      # A runner has no sound card. The list must work all the same.
+      # A runner has no sound card. The list must work all the same, and the summary says what it proves.
       - name: Probe paths and audio inputs
         run: |
           set -o pipefail
           cargo run --locked -p opencomm -- --probe | tee probe.txt
           grep -qE '^ *[0-9]+ input device' probe.txt
+          if grep -qE '^ *0 input device' probe.txt; then
+            echo "The probe found 0 audio inputs. It shows that the list works, not that an input is found." \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Run the app without a window
         timeout-minutes: 5

@@ -24,15 +24,54 @@ coreaudio:AVIODevice 2: Settings { rate: [48000.0], buffer: [512] }
 test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 """
 
+# Two crates have a test with the same name, and one test gives two reasons.
+SKIPPED = """\
+test speech ... ok
+test numbers ... ok
+
+successes:
+
+---- numbers stdout ----
+42
+
+---- speech stdout ----
+skipped: OPENCOMM_TEST_MODELS is not set
+skipped: OPENCOMM_TEST_CORPUS is not set
+
+
+successes:
+    numbers
+    speech
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test speech ... ok
+test names ... ok
+
+successes:
+
+---- speech stdout ----
+skipped: OPENCOMM_TEST_CORPUS is not set
+
+
+successes:
+    names
+    speech
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+"""
+
 
 class Evidence(unittest.TestCase):
-    def passes(self, text, *options):
+    def run_on(self, text, *options):
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "test.log"
             if text is not None:
                 log.write_text(text)
             command = [SCRIPTS / "test-evidence.sh", log, *options]
-            return subprocess.run(command, capture_output=True).returncode == 0
+            return subprocess.run(command, capture_output=True, text=True)
+
+    def passes(self, text, *options):
+        return self.run_on(text, *options).returncode == 0
 
     def test_a_complete_log_passes(self):
         self.assertTrue(self.passes(LOG, "--mac"))
@@ -46,12 +85,28 @@ class Evidence(unittest.TestCase):
     def test_a_line_that_proves_nothing_does_not_count(self):
         for old, new in [
             ("2 of 2 inputs", "0 of 2 inputs"),
+            ("2 of 2 inputs", "1 of 2 inputs"),
+            ("2 of 2 inputs", "0 of 0 inputs"),
             ("limit of the unit 8192", "limit of the unit 0"),
             ("limit ... ok", "limit ... FAILED"),
         ]:
             self.assertIn(old, LOG)
             with self.subTest(new=new):
                 self.assertFalse(self.passes(LOG.replace(old, new), "--mac"))
+
+    def test_skipped_tests_are_counted_with_their_reasons(self):
+        result = self.run_on(SKIPPED)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("\n2 of 4 tests that count as passed skipped", result.stdout)
+        self.assertRegex(result.stdout, r"\n +2 skipped: OPENCOMM_TEST_CORPUS is not set\n")
+        self.assertRegex(result.stdout, r"\n +1 skipped: OPENCOMM_TEST_MODELS is not set\n")
+        self.assertIn("prove nothing about speech", result.stdout)
+
+    def test_a_log_without_skipped_tests_says_so(self):
+        result = self.run_on("test a ... ok\ntest result: ok. 1 passed; 0 failed\n")
+        self.assertIn("\n0 of 1 tests that count as passed skipped", result.stdout)
+        self.assertIn("\nnone\n", result.stdout)
+        self.assertNotIn("about speech", result.stdout)
 
     def test_without_tests_nothing_is_proven_on_linux_either(self):
         self.assertTrue(self.passes("test result: ok. 3 passed; 0 failed\n"))

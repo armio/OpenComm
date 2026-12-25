@@ -59,7 +59,7 @@ So the log shows each of these gaps:
 | Audio or detected speech was lost | `AudioMissed`, `TranscriptionFailed` |
 | The device failed, and came back | `DeviceLost`, `DeviceRecovered` |
 | Capture was stopped, also because the input was removed from the configuration | `CaptureStopped`, `CaptureStarted` |
-| Capture is wanted and no channel is on: one at the beginning, one when a channel is on again. A stop in between ends it with `CaptureStopped` | `NoChannelOn`, `ChannelOn` |
+| Capture is wanted and no channel is on: one at the beginning, and exactly one at the end. That is `ChannelOn`, or `CaptureStopped` when capture ends first, also when the device never opened | `NoChannelOn`, `ChannelOn` |
 | The app was gone after a crash, within two hours | `AppNotRunning` |
 
 It does not show speech that the voice detector did not take for speech, a single channel that is off, or
@@ -104,13 +104,26 @@ these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of t
   "cue 42.5" is no Q42.
 - Of separate numbers in a row, the longest beginning that is a configured keyword counts: "cue four two" is
   Q42 when that is a keyword, otherwise Q4.
-- A countdown to one at the end is taken off: "cue five three two one" is Q5. When only the number with the
-  countdown fits a keyword, that one is reported ("cue three two one" is Q321 without a Q3).
+- When a text has two readings and one is a call of a keyword, it is a hit. When both are keywords, the more
+  likely one is reported.
+- A countdown to one is taken off: "cue five three two one" is Q5. With three or more steps this also holds when
+  grammar joins its first step to the cue: "cue twenty three two one" is Q20. When only the number with the
+  countdown fits a keyword, that one is reported (Q23 without a Q20, Q321 for "cue three two one" without a Q3).
 - Some models write the cue and the countdown as one number, "Q5321 go". From four digits on, and only after a cue,
   the part before the countdown counts when no other keyword is found there.
-- Before a unit the last number belongs to the unit: "cue three two minutes" is Q3.
-- One number that is a count is no call: "cue 42 seconds", "one more time", "1 of 3". But "cue 42 of the second
-  act" and "cue 42 more light" are calls.
+- Before a unit the last number belongs to the unit: "cue three two minutes" is Q3, "cue twenty five minutes" Q20.
+- A number before a unit of time or "times" is a count and no call. So are "one more time" and "two of them". Other
+  nouns, and "of" with a number, make a count only at the end of the clause: "cue two bars." and "1 of 3" are none,
+  but "cue 12 people are clear", "cue 5 of 12 is ready" and "cue 42 of the second act" are calls.
+- One letter behind the number belongs to the cue: "cue 42 A" is Q42A. Behind a space it must be a capital, and "a",
+  "y", "o", "e" and "I" are always words. Q42 is found there only when Q42A is no keyword.
+- After "cues" or "pies" every number of a list is a cue. After one "cue" the numbers behind "and", "y" and "&" are.
+  A range ("cues 42 to 45", "from cue 42 to cue 45") is every keyword whose number lies in it, up to 100 numbers.
+  The hits of a range share one place in the text.
+
+Ordinary speech needs about a millisecond with the longest list of keywords. The worst texts and lists that anybody
+could make up need 1.5 s for 1,000 characters. There is no limit, because one would lose calls. The README lists the
+calls that no rule finds.
 
 `Message::is_late` is true when the text came more than 8 s after the last word, or more than 12 s after the
 first one. The second rule is for calls that were joined into one message: the delay counts from the end of
@@ -143,7 +156,8 @@ the cause is gone. The interface shows bands for them, in a low window only for 
 Capture that is wanted but cannot hear is always such a problem: no device is set (`NoInputDevice`), no
 channel is enabled (`NoChannels`), or the device fails (`InputDevice`). `CaptureStatus::failure` tells the kinds of
 failure apart. Only `NotConnected` may be called "not connected": the system does not list the device.
-`Ambiguous` means that several inputs have its name and none has its id. Only `InUse`, which the system must
+`Ambiguous` means that several inputs have its name and none has its id. `CaptureStatus::device` is the configured id
+or name while no device is open. Only `InUse`, which the system must
 have reported, may speak of another program. Every other device that does not open is `CannotOpen`.
 `CaptureStatus::reason` has the cause in words.
 
@@ -184,7 +198,11 @@ full case, atomics, and `EventSink` functions that return at once.
    never opens another input. The configuration keeps the id and the name of the device
    (`input.device`, `input.device_name`). Some interfaces come back with another id: then the only
    input with exactly that name is the same device. When several inputs have the name and none has the id,
-   the app opens none of them and the user must choose (`DeviceFailure::Ambiguous`).
+   the app opens none of them and the user must choose (`DeviceFailure::Ambiguous`). Once the app has seen two
+   inputs with the name at the same time, it saves `input.device_name_shared = true`. From then on only the id
+   counts, also after a restart and when one of the two is left: it opens no other input and saves no other id.
+   A new choice of the input removes the mark. A second input that was never seen together with the first
+   cannot be known. `DeviceList::find_input_device` is the only place with this rule.
 7. Alert tones play only on the output that the user chose. `auto` means the internal speakers of the
    Mac. When the output is missing there is no sound. Nothing plays on the system default output,
    which may feed the PA.
@@ -241,8 +259,8 @@ to write what is missing. When a session file is moved or deleted during a show,
 it again with the whole session in it, and a marker says so. Text and CSV files have local times with
 their UTC offset, in CSV in the column `utc_offset`. When only a text file cannot be written, the
 problem is `TextFiles`: the session is safe, and the file is made again from it, without a gap, as soon
-as that works. A text file that is new or empty although its session has messages, for example after a crash,
-is made from the session too.
+as that works. A text file that is new or empty although its session has messages is made from the session too. So is
+every text file of a session that goes on after a crash, because lines may be missing in the middle of it.
 
 Message ids go up, also across restarts, as long as messages are saved. A message that cannot be saved may be
 gone after a crash, and then the next run does not know its id. So after messages that could not be saved,
@@ -304,7 +322,7 @@ UI --> UpdateConfig ---------------------+        |
   device stay. The others end in `-minor`, and the last five of those stay, so small changes never push
   out the copy with the channels. Files with other names are never deleted. What the app writes for
   itself, the id of a device that came back, makes no copy, and neither does a repeated change of the
-  same value, such as mute on and off.
+  same value, such as mute on and off. Only `input.device_name_shared` is written with a copy.
 - Muting works while the file is invalid or cannot be written. It is then only in memory until the next
   valid save. `RestoreConfigFile` writes the running configuration back and keeps the broken file as a
   copy. It is for the user, not for agents: over MCP this request and `replace_invalid_file` are always
@@ -314,8 +332,8 @@ UI --> UpdateConfig ---------------------+        |
   restoring is refused, and the messages name the line to correct.
 - A limit that a later version adds never makes an existing file invalid. `config::read_toml` keeps the first
   20 aliases of a keyword and leaves out words above 60 characters. `Status::config_unused` names what is
-  not used. The file is only written again by the next requested change, after its copy. A change that
-  itself goes above a limit is refused.
+  not used. The file is only written again by the next requested change, after its copy. The answer to that change
+  names what it takes out of the file, also in a dry run. A change that itself goes above a limit is refused.
 - An agent cannot change the settings that limit agents. `config::agent_may_change` has the list.
 - The revision is a hash of the content. It is equal for equal content, also across restarts.
 
@@ -376,10 +394,11 @@ socket and says so.
 - `cargo test -p <crate>` runs everywhere, without a sound card, a display or a model.
 - Tests that need recorded speech read `OPENCOMM_TEST_CORPUS`. Tests that need a model read
   `OPENCOMM_TEST_MODELS`. Tests that need an audio device look for one. Without them they print a line
-  with `skipped:` and count as passed; `cargo test -- --show-output` shows it, and
-  `scripts/test-evidence.sh` lists them. It fails when no test passed at all, and on the CI Mac also when the
-  tests of the audio devices opened no input, read no buffer limit or played on no output.
-  `scripts/test-checks.py` tests this.
+  with `skipped:` and count as passed; `cargo test -- --show-output` shows it. When `OPENCOMM_TEST_MODELS` is set
+  and a model file is missing there, the test fails and names the path.
+- `scripts/test-evidence.sh` counts the tests that skipped their work, says why, and says when no speech model
+  ran. It fails when no test passed at all, and on the CI Mac also when the tests of the audio devices did not
+  open every input, read no buffer limit or played on no output. `scripts/test-checks.py` tests this.
 - `scripts/e2e.py` runs the real app on the recorded sessions, uses the command line and MCP
   meanwhile, and measures word errors, latency and processor time.
 - `scripts/smoke.py` starts a built app on a tone in a WAV file and checks status, meters, MCP server

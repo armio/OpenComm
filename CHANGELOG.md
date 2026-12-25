@@ -12,15 +12,17 @@ The first version, 0.1.0:
   overlay window, large touch targets.
 - Shows lost audio, late or missed speech, and lasting problems.
 - Marks doubtful text as unclear and old calls as late. Keywords raise their alert in unclear text too, and
-  a cue is found also before a countdown or a time.
+  a cue is found also before a countdown, a time or a noun, with a letter ("cue 42 A"), and in lists and ranges
+  ("cues 5, 6 and 7", "cues 42 to 45").
 - Says in the window and in the log when nothing is heard, also when no channel is on, and gives the true
   reason when an input does not open: two inputs with one name, another app that uses it, or neither.
+- Remembers when two inputs had the same name, and then never takes one for the other.
 - The overlay window shows whether OpenComm listens. Only a problem that stops the text takes that place.
 - Opens a session of 100,000 messages in about two seconds.
 - Names the parts of the configuration that it does not use, and says when agents must be set up again
   because the port changed.
 - Copies of the configuration before each change, and a button and a command that repair a broken file.
-- Session logs as JSON lines, text, CSV and SRT.
+- Session logs as JSON lines, text, CSV and SRT. After a crash the text files are written again from the session.
 - Control through a configuration file, a command line and an MCP server.
 - macOS app bundle and disk image for Apple Silicon, signed ad hoc and not notarized.
 

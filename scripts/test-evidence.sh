@@ -3,9 +3,10 @@
 #
 #   scripts/test-evidence.sh test.log          the skipped tests
 #   scripts/test-evidence.sh test.log --mac    also what the tests with CoreAudio devices printed.
-#                                              Fails when they tested no input or no output
+#                                              Fails when they did not test every input, or no output
 #
-# A skipped test counts as passed, so a green run alone does not show that a device was tested.
+# A skipped test counts as passed, so a green run alone does not show that a device or a speech model was
+# tested.
 # Without a test that passed in the log it always fails. scripts/test-checks.py tests this script.
 set -euo pipefail
 log="$1"
@@ -17,7 +18,19 @@ need() {
 need '^test result: ok\. [1-9]' "no test passed in $log"
 
 echo "### Skipped tests"
+# With --show-output the lines of each test follow its name: "---- name stdout ----". One test can give
+# several reasons. The names repeat between crates, so the blocks are counted.
+[[ ! -r "$log" ]] || awk '
+    /^---- .* stdout ----$/ { counted = 0; inside = 1 }
+    /^(successes|failures):$/ { inside = 0 }
+    /^test result: / { passed += $4 }
+    inside && !counted && tolower($0) ~ /skipped:/ { counted = 1; skipped++ }
+    END { printf "%d of %d tests that count as passed skipped their work or a part of it:\n", skipped, passed }
+' "$log"
 grep -ohi 'skipped:.*' "$log" | sort | uniq -c || echo "none"
+if grep -qi 'skipped: OPENCOMM_TEST_MODELS is not set' "$log"; then
+    echo "No speech model ran in these tests: they prove nothing about speech on this computer."
+fi
 [[ "${2:-}" == --mac ]] || exit "$missing"
 
 echo "### Tests of macOS audio and of the system"
@@ -26,8 +39,14 @@ echo "### Settings of the devices before and after (input, then output)"
 grep -F '[read-only input]' "$log" || echo "no input was tested"
 grep -E '^coreaudio:.*: ' "$log" || echo "no output was tested"
 
-need '\[read-only input\] [1-9][0-9]* of [0-9]+ inputs opened and unchanged' \
-    "no audio input was opened, so it is not shown that OpenComm leaves its settings alone"
+# "2 of 2": both virtual inputs of the runner opened in every run so far.
+opened=$(sed -n 's/.*\[read-only input\] \([0-9]*\) of \([0-9]*\) inputs opened and unchanged.*/\1 \2/p' "$log" | tail -1)
+read -r proven inputs <<< "${opened:-0 0}"
+if [[ "$proven" -eq 0 || "$proven" -ne "$inputs" ]]; then
+    what="$proven of $inputs audio inputs were opened"
+    echo "::error title=nothing proven::$what, so it is not shown that OpenComm leaves the settings of each alone" >&2
+    missing=1
+fi
 need '^test auhal::tests::opening_an_input_changes_nothing_on_the_device \.\.\. ok' \
     "the test of the input settings did not run"
 need '\[read-only input\] .* [1-9][0-9]* channels, buffer limit of the unit [1-9][0-9]* frames' \

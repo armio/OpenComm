@@ -69,8 +69,12 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
   as the device is in the list. After 3 s the state must be "Still opening", in a calm colour and without an
   alert, and then "Listening". After 10 s without audio OpenComm reports a fault. It must go on trying,
   with more time for each try (10, 20, then 30 s), and run in the end without your help.
-- **Report:** the version of Dante Virtual Soundcard, its channel count, and how many seconds the slow
-  start took.
+- **Then:** the same slow start with the overlay window as small as possible, "Text size" at its largest and the
+  language Spanish. You must be able to read the whole state, "Abriendo la entrada" and then "Sigue abriendo".
+  While it says "Sigue abriendo", press Stop, then Start, and then quit with Cmd-Q. Each must work within a
+  second, also when the device never sends audio. Set the text size and the language back.
+- **Report:** the version of Dante Virtual Soundcard, its channel count, how many seconds the slow
+  start took, and a picture of a state that is cut off.
 
 ### 4. An aggregate device keeps its settings
 
@@ -118,14 +122,17 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
 - **Expect:** within a few seconds there is an alert, a band that names the device, and a line in the log.
   OpenComm does not open another input. When the device is back, it goes on by itself with the same
   channels, and the log says how long it was gone.
-- **Then:** if you have two identical interfaces, connect both, choose one, and quit. Move it to another
-  socket and open OpenComm. It finds the same one again, or it says that two inputs have this name and asks
-  you to choose. It must never listen to the other one without a word.
+- **Then:** if you have two interfaces of the same model, connect both, choose one, and press Start. Note the line
+  `device` in `config.toml`. Unplug only the chosen one and wait a minute: OpenComm says that it is not
+  connected, or asks you to choose, and never shows "Listening" on the other one. Quit, open OpenComm again with
+  only the other one connected, and press Start: the same, and the line `device` has not changed. Plug the chosen
+  one into its old socket: OpenComm goes on with it. In another socket it can have a new id. Then OpenComm
+  asks you to choose.
 - **Then:** if you have software that can take an input for itself alone ("exclusive" or "hog" mode), let it
   take this input, and press Start in OpenComm. OpenComm must say that another app uses the input, must not
   take it away from that app, and must start by itself when the app gives it back.
-- **Report:** the times, whether you had to do anything, and whether the interface kept its settings. For the
-  last part also the name of the other software.
+- **Report:** the times, whether you had to do anything, and whether the interface kept its settings. For two
+  interfaces the input that the settings showed at each step, and for the last part the name of the other software.
 
 ### 9. Sleep and wake
 
@@ -159,27 +166,37 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
 
 - **Do:** download the default model in the settings under Speech, and let your usual show software run.
   Let one person say 20 short calls in Spanish and English on one channel. Do it again with "Check doubtful
-  text twice" switched off, and switch it on again. Then let three people talk normally on three channels
-  for five minutes.
+  text twice" switched off, and switch it on again. Do both once more while a second person says a short sentence
+  on another channel right after each call, and let the first person speak unclearly. Then let three people talk
+  normally on three channels for five minutes.
 - **Expect:** the settings say "Runs on the graphics processor (Metal)". The first load can take longer.
   The text of the 20 calls comes only a little later with the check on. More than about 1 s later is too
-  slow. With three people, some doubtful texts have the tag "Unclear", there is no line "Speech lost", and
-  no single message comes much later than the others. The other software and the interface stay smooth.
-- **Report:** Mac model, "Delay" in the status line for the 20 calls with and without the check, and with
-  three people. Also wrong texts, and each time that OpenComm said that it is late or runs on the processor.
+  slow. The text of the second person comes at most about 0.5 s later with the check on, and nothing freezes: this
+  is the first time that a running check is stopped on a graphics processor. With three people, some doubtful
+  texts have the tag "Unclear", there is no line "Speech lost", and no single message comes much later than
+  the others. The other software and the interface stay smooth.
+- **Report:** Mac model, "Delay" in the status line for the 20 calls with and without the check, with the second
+  person, and with three people. Also wrong texts, and each time that OpenComm said that it is late or runs on
+  the processor.
 
 ### 13. Calls that are hard
 
-- **Do:** set `Q5` and `Q42` as keywords. Say these with a real voice:
+- **Do:** set `Q5`, `Q6`, `Q7`, `Q12`, `Q20`, `Q23`, `Q42` and `Q42A` as keywords. Say these with a real voice:
   1. "Cue five, three, two, one, go" and "Cue forty-two, three, two, one, go".
   2. "Cue cinco, tres, dos, uno, dale" and "Cue cuarenta y dos, tres, dos, uno, dale".
-  3. An announcement of 12 s, read as you would in a show, without a long pause.
-  4. "Standby para el cue 42" next to loud music, until a message has the tag "Unclear".
-- **Expect:** each countdown raises the strong alert, for the right keyword. The announcement comes soon
-  after its last word, as one message or as several. A part whose first word is more than 12 s old when its
-  text appears has the tag "Late"; no other part has it. The unclear message has the mark of the keyword,
-  the tag "Unclear" and the strong alert together, in the main window, in the overlay and in the notification.
-- **Report:** the text that OpenComm wrote for each countdown, also when the alert was right. For the
+  3. "Cue twenty, three, two, one, go", five times.
+  4. "Cue forty-two A, go" and "Cue cuarenta y dos A, dale".
+  5. "Cue twelve, people are clear, go" and "Cue doce, personas fuera, dale", without a long pause.
+  6. "Standby cues five, six and seven", quickly.
+  7. An announcement of 12 s, read as you would in a show, without a long pause.
+  8. "Standby para el cue 42" next to loud music, until a message has the tag "Unclear".
+- **Expect:** each call from 1 to 6 raises the strong alert, for the right keyword: `Q20` and not `Q23` in 3, `Q42A`
+  in 4 when the text shows a capital A, and all three in 6. When the text has no "cue" or "pie", no alert comes:
+  that is a [known limit](../README.md#keywords-with-numbers). The announcement comes soon after its last word, as
+  one message or as several. A part whose first word is more than 12 s old when its text appears has the tag
+  "Late"; no other part has it. The unclear message has the mark of the keyword, the tag "Unclear" and the
+  strong alert together, in the main window, in the overlay and in the notification.
+- **Report:** the text that OpenComm wrote for each call from 1 to 6, also when the alert was right. For the
   announcement: the number of messages, their tags, and the seconds from the last word to the text.
 
 ## C. Do you notice it?
@@ -253,10 +270,11 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
 
 ### 20. A crash
 
-- **Do:** while it listens and after a few messages: `pkill -KILL -x opencomm`. Wait a minute and open the
-  app again.
-- **Expect:** the messages are all there, and one line says for how long OpenComm was not running. The length
-  is right, or at most about 10 s too long.
+- **Do:** while it listens and after a few messages: `pkill -KILL -x opencomm`. Run `opencomm status; echo $?`,
+  wait a minute and open the app again.
+- **Expect:** the command says within about a second that OpenComm is not running, and prints 3. Later the messages
+  are all there, and one line says for how long OpenComm was not running. The length is right, or at most about
+  10 s too long.
 - **Report:** missing messages, and the length in that line.
 
 ## E. Does it last?
@@ -280,8 +298,11 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
 ### 22. An agent
 
 - **Do:** only if you use one. Connect it as the [guide](agent-guide.md) says, and let it read the status and
-  rename a channel. Once, use "Copy MCP configuration" with the app opened directly from the disk image.
-- **Expect:** the first works. From the disk image, OpenComm asks you to move it to Applications first.
+  rename a channel. Let it follow the comms with `wait_for_messages` while people talk, then switch every channel
+  off and one on again. Once, use "Copy MCP configuration" with the app opened directly from the disk image.
+- **Expect:** the first works. The agent gets every message of the window once and in the same order, and within
+  about a second `no_channel_on`, then `channel_on`. From the disk image, OpenComm asks you to move it to
+  Applications first.
 - **Report:** the client and what failed.
 
 ## Not covered

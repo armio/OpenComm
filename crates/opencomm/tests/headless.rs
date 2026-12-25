@@ -83,7 +83,13 @@ fn a_recorded_session_becomes_a_transcript() {
     let paths = AppPaths::under(home.path());
     paths.create().unwrap();
     let entry = opencomm_stt::registry::find(DEFAULT_MODEL_ID).unwrap();
-    std::os::unix::fs::symlink(models.join(entry.file), paths.models.join(entry.file)).unwrap();
+    let model = models.join(entry.file);
+    assert!(
+        model.exists(),
+        "OPENCOMM_TEST_MODELS is set, but there is no model file {}",
+        model.display()
+    );
+    std::os::unix::fs::symlink(model, paths.models.join(entry.file)).unwrap();
     std::fs::write(
         paths.config_file(),
         "[mcp]\nenabled = false\n\

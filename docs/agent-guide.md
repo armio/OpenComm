@@ -57,6 +57,12 @@ configuration and the list of devices also work while the app is closed.
    capture is stopped. While capture runs, it is refused with `device_not_found`, because it would
    stop the audio of the show; so is a device that could not be checked, because the list of devices
    did not come in time. `"force": true` chooses it all the same.
+
+   The app finds an input by its id. When the id is gone, it takes the only input with the same name: that
+   is the same interface on another port. Once it has seen two inputs with that name at the same time, it
+   remembers this (`input.device_name_shared` in the configuration) and goes by the id only. When that input
+   is gone, it says so and never opens the other one: ask the user, then call `set_input` with the `id` of
+   the one they want. It cannot know about a second input that it never saw together with the first.
 4. `update_config`:
    ```json
    {"patch": {"transcription": {"vocabulary": ["Marisol", "cue", "standby", "monitores"]}, "alerts": {"keywords": ["audio", "sonido", {"word": "FOH", "aliases": ["front of house"]}, "monitores"]}}}
@@ -71,18 +77,33 @@ configuration and the list of devices also work while the app is closed.
    without regard to case, accents and punctuation. A keyword has at most 20 aliases, and each word
    or alias at most 60 characters; a change with more is refused.
 
-   Numbers: "cue 42" and "cue forty two" are Q42 and never Q4. Of separate numbers in a row the longest
-   beginning that is a keyword counts, so "cue four two" is Q42, or Q4 when there is no keyword Q42. A
-   countdown or a time after the number does not belong to it: "cue five three two one" is Q5, and "cue
-   three two minutes" is Q3. "Q5321", as some models write that countdown, is Q5 as well. A number that
-   only counts something is no call: "cue 42 seconds", "give the cue one more time". In doubt the app
-   reports the cue. The model can hear the word "cue" wrong ("Pues cinco"), and then there is no hit.
+   Keywords for cues, such as "Q42". When a text can be read in two ways and one of them is a call of a
+   keyword, the app raises the alert, because a missed call is worse than a doubtful one.
+
+   | Heard | Alert for |
+   |---|---|
+   | "cue 42", "cue forty two", "cue four two" | Q42, never Q4. Only when there is no keyword Q42, "cue four two" is Q4 |
+   | "cue five three two one", "Q1 3, 2, 1, go" | Q5 and Q1. Three or more steps down to one are a countdown, so "cue twenty three two one" is Q20; it is Q23 only when Q20 is no keyword and Q23 is |
+   | "cue twenty five minutes", "cue three two minutes" | Q20 and Q3: a cue with a time after it |
+   | "cue 42 seconds", "cue two times", "give the cue one more time", "two of them" | nothing: the number counts something |
+   | "cue two bars.", "cue 12 people are clear go" | nothing for the first; Q12 for the second. Before other nouns, and before "of", a number is a count only when the sentence ends there |
+   | "cue 42 A", "cue 42A", "cue forty two A" | Q42A; Q42 when Q42A is no keyword. A letter that stands alone must be a capital, and "I" never counts |
+   | "cues 5, 6 and 7", "cue 42 and 43" | every number in the list |
+   | "cues 42 to 45", "from cue 42 to cue 45" | every keyword from 42 to 45, for ranges of up to 100 numbers |
+
+   The same holds in Spanish: "cue veinte tres dos uno", "pies 5 al 8", "del cue 42 al 45".
+
+   What stays uncertain: "cue 42 to 45" without "from", and "cue 42 or 43", raise only Q42. Lists and ranges
+   work for cues, not for "mics 3 and 4". A keyword such as "LX 42" is not found in "LX cues 42 and 43", but
+   "Q42" is. "Cue one one" and "cue two one" are 11 and 21. The model can also hear the word "cue" wrong
+   ("Pues cinco"), and then there is no alert.
 5. `list_models`. When the active model is `not_downloaded`, call `download_model`, then call
    `list_models` every few seconds until the state is `ready`. The app loads the model by itself.
    The model marked `recommended` fits the memory of this computer best. When it is not the active
    one, offer it to the user, then set `transcription.model` and download it.
-6. `start_capture`, then `get_status` after a second. `capture.reason` says why nothing is heard while
-   capture is wanted. `capture.slow` is `true` while a device takes longer than 3 s to open; some need
+6. `start_capture`, then `get_status` after a second. `capture.device` is the chosen device, also while it
+   is not open; `null` means that none is chosen. `capture.reason` says why nothing is heard while capture
+   is wanted. `capture.slow` is `true` while a device takes longer than 3 s to open; some need
    10 s, and nothing is wrong yet. After 10 s without audio the problem `input_device` appears. The app
    goes on trying and then waits longer for the device, up to 30 s in each try.
    At the first start macOS asks the user for the microphone, and then for notifications: the state is
@@ -98,15 +119,23 @@ To start listening whenever the app opens, set `input.auto_start` to `true`.
 1. Call `get_transcript` once and keep `next_since_id`.
 2. Call `wait_for_messages {"since_id": <next_since_id>, "timeout_s": 25}`. Keep the new
    `next_since_id` and repeat. `"timed_out": true` is normal.
-3. `"keywords_only": true` returns only messages with an alert keyword.
-   `"channels": ["Stage Manager"]` or `"channels": [1]` returns only one sender. The names are those of
-   the channels now, or of the senders in old messages.
-4. Read `warnings` in the answer; the field is left out when there are none. It names each name in
-   `channels` that neither a channel nor a saved message has: such a name is probably mistyped, and you
-   would wait for it in vain.
-5. With `keywords_only` or `channels` the messages of the app itself (below) do not come. Add
-   `"OpenComm"` to `channels` to get them, or call `get_status` after every few timeouts. Otherwise a
-   show in which nothing is heard looks like a quiet one.
+3. `"keywords_only": true` returns only speech with an alert keyword. `"channels": ["Stage Manager"]` or
+   `"channels": [1]` returns only one sender. The names are those of the channels now; `get_transcript` also
+   takes the names of senders in old messages.
+4. Read `warnings` in the answer; the field is left out when there are none. In `wait_for_messages` it names
+   each number and each name in `channels` that no channel has now: it is mistyped, or the channel was
+   renamed or removed, and you would wait for it in vain. In `get_transcript` it names only the names that no
+   saved message has either, and no numbers. Both warn about `keywords_only` with only `"OpenComm"` in
+   `channels`. There is no warning for a channel that is switched off, and none for a list with only
+   `"OpenComm"` without `keywords_only`: that one gives the messages of the app and no speech.
+5. **Do not filter the speech away.** With `channels` or `keywords_only` the messages of the app itself
+   (below) do not come, and a show in which nothing is heard looks like a quiet one.
+   - With `channels` alone, add `"OpenComm"` to the channels that you follow:
+     `{"channels": ["Stage Manager", "OpenComm"]}`. A list with only `"OpenComm"` leaves out everything that
+     people say, so every call is missed.
+   - With `keywords_only` they never come, because they have no keywords. Do not add `"OpenComm"`: call
+     `get_status` after every few timeouts, and look at `capture.state` and `problems`.
+   - Without a filter you get everything, and `keywords` in a message says whether it has one.
 
 `get_transcript` has the same two filters. With `keywords_only` and without `since_id` it returns the last
 messages that have a keyword, also from old sessions. With `channels` alone and without `since_id` it looks
@@ -129,10 +158,10 @@ Messages with `"kind": "system"` come from the app; `marker` says what happened.
 `device_lost`, `transcription_failed`, `no_channel_on` and `app_not_running` mean that something may have
 been said that is not in the log. `loss` gives the cause and `duration_ms` the length, when it is known.
 `no_channel_on` means that capture is wanted but every channel is off: nothing is transcribed from then on.
-It ends with `channel_on`, whose `duration_ms` is how long that was, or with `capture_stopped`. When
-capture starts without a channel, `no_channel_on` can come just before `capture_started`. Tell the
-user, unless they did it on purpose. `app_not_running` comes at the
-start after a crash or a power failure, when the app goes on with the same session (within two hours):
+It ends with `channel_on`, whose `duration_ms` is how long that was, or with `capture_stopped`, also when the
+device never opened. Only a crash can leave it without an end. When capture starts without a channel,
+`no_channel_on` can come just before `capture_started`. Tell the user, unless they did it on purpose.
+`app_not_running` comes at the start after a crash or a power failure, when the app goes on with the same session (within two hours):
 `time` is the new start, and `duration_ms` is how long the app was not running before it, exact to about
 10 seconds. `log_restored` means that messages were only in memory for a while and are in the folder again.
 
@@ -184,7 +213,8 @@ input device stay, broken files included, and the last five others, whose names 
 A `config.toml` from an older version may be above a limit that is newer. It stays valid: the app uses the
 first 20 aliases of a keyword and leaves out words with more than 60 characters. `config_unused` in
 `get_status`, and `unused` in `get_config`, name what is not used. The next change takes these parts out of
-the file, and its `backup` still has them. Tell the user before you make that change.
+the file, whatever it is about. Its `warnings` name them, also with `"dry_run": true`, and its `backup` still
+has them. Tell the user before you make that change.
 
 The settings under `mcp` (access, token, on or off) belong to the user. A tool call that changes one of
 them is refused as a whole with `read_only`. Only `mcp.port` is open to you.
@@ -276,7 +306,7 @@ keywords in the answers are not those of the user. Do not set them up again. Sho
 
 | `kind` | Meaning |
 |---|---|
-| `input_device` | The device gives no audio. With the code `device_not_found` it is not connected; with `device_ambiguous` several inputs have its name and the user must choose one; with `audio` it is there but does not open, is used by another program or sends nothing, and the message says why. The app tries again by itself and never uses another one |
+| `input_device` | The device gives no audio. With the code `device_not_found` it is not connected; with `device_ambiguous` several inputs have or had its name and the user must choose one; with `audio` it is there but does not open, is used by another program or sends nothing, and the message says why. The app tries again by itself and never uses another one |
 | `no_input_device` | Capture is wanted, but no device is set, for example because it was removed. Call `list_audio_devices`, ask the user, then call `set_input` |
 | `no_channels` | Capture is wanted, but no channel is enabled. Nothing is transcribed. The log has the marker `no_channel_on` |
 | `audio_driver` | The audio driver does not answer. Reconnect the device or restart the computer |
@@ -284,7 +314,7 @@ keywords in the answers are not those of the user. Do not set them up again. Sho
 | `transcription_behind` | The computer is too slow for the model. Speech that waits longer than `transcription.max_wait_s` is dropped and gives an `audio_missed` message. Offer a faster model |
 | `model`, `model_on_processor` | The model is not loaded, or runs without the graphics processor, which is slow |
 | `log`, `clips` | Messages or audio clips are not saved. Messages stay in memory, and the app tries again every 5 seconds. Tell the user before they close the app |
-| `text_files` | The session is saved, but one of its txt, csv or srt files is not, for example because another program holds it. It is written again as soon as that works. Nothing is lost |
+| `text_files` | The session is saved, but one of its txt, csv or srt files is not, for example because another program holds it. The app writes it anew, with every message of the session, as soon as that works, and once more at the start after a crash. What somebody typed into the file by hand is lost then |
 | `sound`, `download`, `socket` | The last alert sound, the last download, or the command line and the bridge do not work |
 
 ## Register the MCP server
