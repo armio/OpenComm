@@ -7,8 +7,10 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A new commit replaces the run of a pull request. On main every run ends, as evidence.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Actions run by commit and not by tag, because a tag can be moved. The comment names the version.
 permissions:
   contents: read
 
@@ -25,11 +27,13 @@ jobs:
       # Oldest supported system: cpal links CoreAudio process taps, which exist since 14.2.
       MACOSX_DEPLOYMENT_TARGET: "14.2"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # transcribe-cpp compiles C++ with CMake.
       - name: CMake
@@ -51,28 +55,97 @@ jobs:
           set -o pipefail
           cargo build --workspace --locked 2>&1 | tee build.log
 
+      # The runner has two virtual audio devices, so the tests that open a device can run here. The time
+      # limit is for a test that waits for a permission.
       - name: Test
+        timeout-minutes: 45
         run: |
           set -o pipefail
-          cargo test --workspace --locked 2>&1 | tee test.log
+          cargo test --workspace --locked -- --show-output 2>&1 | tee test.log
+
+      # A skipped test counts as passed. This says which ones they are, for example those that need a
+      # model, and what the tests with a real CoreAudio device did.
+      - name: Skipped tests and tests of the audio devices
+        run: |
+          {
+            echo "### Skipped tests"
+            grep -h 'skipped:' test.log | sort | uniq -c || true
+            echo "### Tests of macOS audio"
+            grep -hE '^test .*(coreaudio|auhal|macos).* \.\.\. ' test.log || echo "none ran"
+            echo "### Settings of the devices before and after (input, then output)"
+            grep -h '\[read-only input\]' test.log || echo "no input was tested"
+            grep -hE '^coreaudio:.*: ' test.log || echo "no output was tested"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Probe paths and audio inputs
         run: cargo run --locked -p opencomm -- --probe
 
-      - name: App bundle
+      - name: App bundle and disk image
         run: |
           set -o pipefail
-          scripts/bundle-macos.sh 2>&1 | tee bundle.log
+          scripts/bundle-macos.sh --dmg 2>&1 | tee bundle.log
+          find dist -type f -exec ls -l {} +
 
       - name: Probe from the bundle
         run: dist/OpenComm.app/Contents/MacOS/opencomm --probe
+
+      # Without a window, on a tone in a WAV file: status over the command line, meters, MCP server,
+      # clean stop. The script has its own time limits and prints the log.
+      - name: Run the app from the bundle
+        timeout-minutes: 5
+        run: scripts/smoke.py dist/OpenComm.app/Contents/MacOS/opencomm
+
+      - name: Check the disk image
+        timeout-minutes: 5
+        run: |
+          set -x
+          mkdir -p /tmp/oc-image
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/oc-image dist/OpenComm-*.dmg
+          ls -la /tmp/oc-image /tmp/oc-image/OpenComm.app/Contents/Resources
+          codesign --verify --strict --verbose=2 /tmp/oc-image/OpenComm.app
+          cmp THIRD-PARTY-NOTICES.txt /tmp/oc-image/OpenComm.app/Contents/Resources/THIRD-PARTY-NOTICES.txt
+          /tmp/oc-image/OpenComm.app/Contents/MacOS/opencomm --probe
+          hdiutil detach /tmp/oc-image || hdiutil detach -force /tmp/oc-image
+
+      # The README tells people where to find it. The zip file keeps the image as it is; a bare .app
+      # folder would lose its executable bit.
+      - name: Upload the disk image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: OpenComm-macOS-Apple-Silicon-${{ github.event.pull_request.head.sha || github.sha }}
+          path: dist/OpenComm-*.dmg
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      # This needs a display with Metal, and nobody knows yet whether the runner has one. For now the
+      # result does not fail the job. Remove continue-on-error once it has passed.
+      - name: Open the window for 10 s
+        continue-on-error: true
+        timeout-minutes: 3
+        run: scripts/smoke.py dist/OpenComm.app/Contents/MacOS/opencomm --window window.png
+
+      - name: Upload the picture of the window
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          name: window
+          path: window.png
+          if-no-files-found: warn
 
       # The job log is the full record. These annotations put the first compiler
       # errors on the check run itself so they can be read without opening it.
       - name: Surface compiler errors
         if: failure()
         run: |
-          for f in build.log test.log bundle.log; do
+          # The output of tests that passed is in test.log too. Leave it out.
+          if [ -f test.log ]; then
+            {
+              grep -A12 -E '^(error(\[E[0-9]+\])?:|test .* FAILED)' test.log || true
+              sed -n '/^failures:/,/^test result/p' test.log
+            } > failures.log
+          fi
+          for f in build.log failures.log bundle.log; do
             [ -f "$f" ] || continue
             grep -n -A12 -E '^(error(\[E[0-9]+\])?:|thread .* panicked|test .* FAILED)' "$f" \
               | head -150 > excerpt.txt || true
@@ -97,7 +170,7 @@ jobs:
       # The cache can come from a runner with another CPU: never tune the C++ code to the machine.
       TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: System packages
         run: |
@@ -109,12 +182,12 @@ jobs:
 
       # The oldest supported version, rust-version in Cargo.toml. The macOS job uses the newest. A
       # fixed version also keeps new lints from failing the build.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100"
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format
         run: cargo fmt --all --check
@@ -128,8 +201,27 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # The code that only a Mac compiles, checked here because this job has the fixed Rust version.
+      - name: Clippy for the macOS code
+        run: scripts/check-mac.sh clippy
+
+      - name: Third-party notices are up to date
+        run: scripts/notices.py --check
+
       - name: Probe paths and audio inputs
         run: cargo run --locked -p opencomm -- --probe
+
+      - name: Run the app without a window
+        timeout-minutes: 5
+        run: scripts/smoke.py target/debug/opencomm
+
+      # A real MCP client from another project, over HTTP and over the bridge.
+      - name: MCP protocol tests
+        timeout-minutes: 15
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mcp"
+          "$RUNNER_TEMP/mcp/bin/pip" install --quiet mcp==2.4.0
+          crates/opencomm-control/tests/scripts/run.sh "$RUNNER_TEMP/mcp/bin/python"
 
       - name: Test the bundle script
         run: scripts/test-bundle.sh

@@ -9,7 +9,7 @@ unset TRANSCRIBE_CMAKE_ARGS SIGN_IDENTITY CARGO_FEATURES FOREIGN_LIBRARY
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/repo"
-cp -R scripts packaging LICENSE "$work/repo/"
+cp -R scripts packaging LICENSE THIRD-PARTY-NOTICES.txt "$work/repo/"
 export WORK="$work"
 
 stub() { { echo '#!/bin/bash'; cat; } >"$work/bin/$1"; chmod +x "$work/bin/$1"; }
@@ -40,6 +40,8 @@ echo "	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibilit
 S
 stub hdiutil <<'S'
 echo "hdiutil $*" >>"$WORK/calls"
+# The first call fails, as it sometimes does on a busy Mac.
+[[ "$(grep -c '^hdiutil' "$WORK/calls")" -gt 1 ]] || exit 1
 : >"${*: -1}"
 S
 for tool in cmake rustup codesign plutil; do
@@ -56,6 +58,12 @@ bundle >/dev/null
 [[ -x "$contents/MacOS/opencomm" ]] || fail "executable bit"
 cmp -s packaging/AppIcon.icns "$contents/Resources/AppIcon.icns" || fail "icon"
 cmp -s LICENSE "$contents/Resources/LICENSE" || fail "license"
+notices="$contents/Resources/THIRD-PARTY-NOTICES.txt"
+cmp -s THIRD-PARTY-NOTICES.txt "$notices" || fail "third-party notices"
+for owner in "Silero Team" "The ggml authors" "transcribe.cpp" "Rich Geldreich" "Lucide Icons" \
+    "Cole Bemis" "Mozilla Foundation" "Mozilla Public License" "The Rust Project"; do
+    grep -qF -- "$owner" "$notices" || fail "third-party notices without: $owner"
+done
 called "[14.2 -DGGML_NATIVE=OFF]"
 called "codesign --force --options runtime --sign - --entitlements packaging/entitlements.plist"
 ! grep -q -e --timestamp "$work/calls" || fail "ad-hoc signature with a timestamp"
@@ -79,6 +87,7 @@ SIGN_IDENTITY="Developer ID Application: X (Y)" CARGO_FEATURES=a,b bundle --univ
 called "--features a,b"
 called "--sign Developer ID Application: X (Y) --timestamp"
 called "OpenComm-1.2.3.dmg"
+[[ -e "$work/repo/dist/OpenComm-1.2.3.dmg" ]] || fail "image after a second try"
 
 ! bundle --nonsense >/dev/null 2>&1 || fail "unknown option accepted"
 if output="$(FOREIGN_LIBRARY=/opt/homebrew/lib/libomp.dylib bundle 2>&1)"; then

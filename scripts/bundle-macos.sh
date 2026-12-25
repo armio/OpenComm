@@ -7,6 +7,8 @@
 #
 # The results are in dist/.
 #
+# The app contains THIRD-PARTY-NOTICES.txt. scripts/notices.py writes that file from Cargo.lock.
+#
 # SIGN_IDENTITY   codesign identity. The default "-" signs ad hoc. macOS then asks for the
 #                 microphone again after every rebuild. Any certificate in the keychain avoids that.
 # CARGO_FEATURES  extra cargo features, comma separated.
@@ -95,7 +97,8 @@ sed -e "s|@APP_NAME@|$APP_NAME|g" -e "s|@BIN_NAME@|$BIN_NAME|g" \
     packaging/Info.plist >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 cp packaging/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-cp LICENSE "$app/Contents/Resources/LICENSE"
+# The licences of the third-party code require that their texts travel with every copy.
+cp LICENSE THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/"
 
 identity="${SIGN_IDENTITY:--}"
 sign_flags=(--force --options runtime --sign "$identity")
@@ -113,7 +116,12 @@ if [[ $dmg == 1 ]]; then
     cp -R "$app" "$staging/"
     ln -s /Applications "$staging/Applications"
     image="$dist/$APP_NAME-$version.dmg"
-    hdiutil create -volname "$APP_NAME" -srcfolder "$staging" -ov -format UDZO "$image"
+    # On a busy Mac, hdiutil sometimes fails with "Resource busy" and works the next time.
+    for attempt in 1 2 3; do
+        hdiutil create -volname "$APP_NAME" -srcfolder "$staging" -ov -format UDZO "$image" && break
+        [[ $attempt -lt 3 ]] || { echo "hdiutil failed three times" >&2; exit 1; }
+        sleep 5
+    done
     if [[ "$identity" == "Developer ID"* ]]; then
         codesign --timestamp --sign "$identity" "$image"
     fi

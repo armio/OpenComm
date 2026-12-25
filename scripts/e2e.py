@@ -8,11 +8,18 @@ the model files. Nothing is downloaded and nothing of yours is changed: each run
 temporary OPENCOMM_HOME, with links to the model files.
 
 Checks: every utterance found, nothing on channels without speech, word error rate, time from the
-end of the speech to the message, processor time. During the first run it also uses the command line
-and MCP on the running app. The exit code is 0 when all checks pass.
+end of the speech to the message, processor time. The latency in a message counts from the end of its
+last word. When two calls become one message, the first one waits longer, so the script also gives the
+time from the end of each utterance to its text ("on screen"). During the first run it also uses the
+command line and MCP on the running app.
+
+At the end the app gets more speech than the model can transcribe: the delay must stay below the limit,
+the problem must appear in the status and go away, and the log must say what is missing, also when the
+app is closed in the middle. The exit code is 0 when all checks pass.
 """
 
 import argparse
+import array
 import json
 import os
 import re
@@ -24,14 +31,17 @@ import tempfile
 import threading
 import time
 import unicodedata
+import wave
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
 
-PORT = 47923
 START_TIMEOUT_S = 180
 # The onset of the first word and the end of a session are not exact.
 SLACK_S = 0.3
+OVERLOAD_CHANNELS = 16
+OVERLOAD_S = 40
+OVERLOAD_MAX_WAIT_S = 6
 
 
 def arguments():
@@ -47,11 +57,16 @@ def arguments():
         action="append",
         help="PRE/POST in ms, can be repeated; default: what the model asks for",
     )
+    parser.add_argument(
+        "--preset", choices=("default", "party-line"), default="default", help="vad.preset"
+    )
     parser.add_argument("--session", action="append", help="part of a WAV name; default: all")
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--port", type=int, default=47923, help="for MCP; must be free")
     parser.add_argument("--max-wer", type=float, default=15.0, help="percent, over all sessions")
     parser.add_argument("--json", type=Path, help="write all messages and numbers to this file")
     parser.add_argument("--no-control", action="store_true", help="without the CLI and MCP checks")
+    parser.add_argument("--no-overload", action="store_true", help="without the overload checks")
     options = parser.parse_args()
     if not options.corpus or not options.models:
         parser.error("--corpus and --models are needed")
@@ -144,16 +159,39 @@ def config_text(options, session, model, rolls):
         f'model = "{model}"',
         f"threads = {options.threads}",
         "[mcp]",
-        f"port = {PORT}",
+        f"port = {options.port}",
         "[logging]",
         'formats = ["jsonl", "txt"]',
+        "[vad]",
+        f'preset = "{options.preset}"',
     ]
     if rolls:
         pre, post = rolls.split("/")
         lines += ["[vad.advanced]", f"pre_roll_ms = {pre}", f"post_roll_ms = {post}"]
-    for index in range(1, session["channels"] + 1):
-        lines += ["[[channels]]", f"index = {index}", f'name = "Channel {index}"']
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n" + channels_text(session["channels"])
+
+
+def channels_text(count):
+    return "".join(
+        f'[[channels]]\nindex = {index}\nname = "Channel {index}"\n'
+        for index in range(1, count + 1)
+    )
+
+
+def make_home(options, folder, config):
+    home = Path(folder)
+    (home / "models").mkdir()
+    for file in Path(options.models).rglob("*.gguf"):
+        link = home / "models" / file.name
+        if not link.exists():
+            link.symlink_to(file.resolve())
+    (home / "config.toml").write_text(config)
+    return home
+
+
+def log_lines(home):
+    files = sorted((home / "sessions").glob("*.jsonl"))
+    return [json.loads(line) for file in files for line in file.read_text().splitlines()]
 
 
 class App:
@@ -191,6 +229,21 @@ class App:
                     return status
             time.sleep(0.25)
         raise RuntimeError(f"no {what} after {timeout} s")
+
+    def wait_until_idle(self, timeout=120):
+        """The last utterance can still be inside the model, which keeps the processor busy."""
+        end = time.monotonic() + timeout
+        quiet, last = 0, None
+        while quiet < 3:
+            if time.monotonic() > end:
+                raise RuntimeError(f"the app is still busy after {timeout} s")
+            before = self.cpu_seconds()
+            time.sleep(1)
+            status = self.status()
+            now = (status["last_message_id"], status["queue"]["dropped"])
+            idle = self.cpu_seconds() - before < 0.3 and status["queue"]["depth"] == 0
+            quiet = quiet + 1 if idle and now == last else 0
+            last = now
 
     def cpu_seconds(self):
         try:
@@ -316,13 +369,7 @@ def run_session(options, session, model, rolls, control):
     wav = Path(options.corpus) / Path(session["file"]).name
     result = {"session": wav.stem, "model": model, "rolls": rolls or "model default"}
     with tempfile.TemporaryDirectory(prefix="oc-") as folder:
-        home = Path(folder)
-        (home / "models").mkdir()
-        for file in Path(options.models).rglob("*.gguf"):
-            link = home / "models" / file.name
-            if not link.exists():
-                link.symlink_to(file.resolve())
-        (home / "config.toml").write_text(config_text(options, session, model, rolls))
+        home = make_home(options, folder, config_text(options, session, model, rolls))
         with open(home / "output.txt", "w") as log:
             app = App(options, home, wav, log)
             follow, follow_output = None, []
@@ -349,11 +396,7 @@ def run_session(options, session, model, rolls, control):
                     lambda s: s["capture"]["state"] == "stopped" and s["queue"]["depth"] == 0,
                     session["duration_s"] + 120,
                 )
-                # The last utterance can still be inside the model.
-                last = None
-                while (now := app.status()["last_message_id"]) != last:
-                    last = now
-                    time.sleep(5)
+                app.wait_until_idle()
                 result["cpu_seconds"] = round(app.cpu_seconds() - cpu, 1)
                 result["memory_mb"] = app.memory_mb()
                 result["dropped"] = app.status()["queue"]["dropped"]
@@ -365,13 +408,15 @@ def run_session(options, session, model, rolls, control):
                 if follow:
                     follow.terminate()
                 result["exit_code"] = app.stop()
-        files = sorted((home / "sessions").glob("*.jsonl"))
-        lines = [json.loads(line) for file in files for line in file.read_text().splitlines()]
-        result["log_problems"] = [
+        lines = log_lines(home)
+        warnings = [
             line for line in (home / "logs/opencomm.log").read_text().splitlines()
             if (" WARN " in line or " ERROR " in line)
             and not (control and "config.toml is invalid" in line)
         ]  # fmt: skip
+        # Says something about this computer. The latency shows how much.
+        result["fell_behind"] = sum("TranscriptionBehind" in line for line in warnings)
+        result["log_problems"] = [w for w in warnings if "TranscriptionBehind" not in w]
     score(result, session, lines)
     return result
 
@@ -422,6 +467,20 @@ def score(result, session, lines):
         for a, b in neighbours
         if b["gap_before_s"] >= 1.9 and any(overlap(m, a) and overlap(m, b) for m in heard)
     ]
+    # A message with two calls shows the first one only after the second one. Time from the end of each
+    # utterance until the message that has its last word is there.
+    result["joined_messages"] = sum(
+        sum(overlap(m, e) for e in events) > 1 for m in heard
+    )
+    result["on_screen_ms"] = []
+    for event in events:
+        shown = [
+            m["end"] + m["latency_ms"] / 1000
+            for m in heard
+            if overlap(m, event) and m["end"] > event["end_s"] - SLACK_S
+        ]
+        if shown:
+            result["on_screen_ms"].append(round(1000 * (min(shown) - event["end_s"])))
     # Compared per channel, so that a split or joined message is not an error by itself.
     result["words"] = result["errors"] = 0
     result["by_channel"] = []
@@ -444,17 +503,28 @@ def score(result, session, lines):
     result["latencies_ms"] = [m["latency_ms"] for m in heard]
 
 
+def spread(milliseconds):
+    values = sorted(milliseconds)
+    if not values:
+        return "unknown"
+    p95 = values[int(0.95 * (len(values) - 1))]
+    return (
+        f"median {statistics.median(values) / 1000:.2f} s, p95 {p95 / 1000:.2f} s, "
+        f"max {values[-1] / 1000:.2f} s"
+    )
+
+
 def report(result, duration):
-    latencies = sorted(result["latencies_ms"])
-    p95 = latencies[int(0.95 * (len(latencies) - 1))]
+    latencies = result["latencies_ms"]
     load = 100 * result["cpu_seconds"] / duration
     print(
         f"  {result['session']}: {result['utterances'] - len(result['missed'])}"
-        f"/{result['utterances']} utterances in {len(latencies)} messages, "
+        f"/{result['utterances']} utterances in {len(latencies)} messages "
+        f"({result['joined_messages']} with several utterances), "
         f"WER {100 * result['errors'] / result['words']:.1f} % "
-        f"({result['errors']}/{result['words']}), latency median "
-        f"{statistics.median(latencies) / 1000:.2f} s, p95 {p95 / 1000:.2f} s, "
-        f"max {latencies[-1] / 1000:.2f} s, CPU {load:.0f} % of one core, "
+        f"({result['errors']}/{result['words']}), latency {spread(latencies)}, "
+        f"on screen after the end of each utterance {spread(result['on_screen_ms'])}, "
+        f"CPU {load:.0f} % of one core, "
         f"{result['memory_mb']} MB, ready after {result['seconds_to_start']} s"
     )
     for message in result["messages"]:
@@ -463,6 +533,8 @@ def report(result, duration):
             f"    {message['start']:7.2f}  {message['channel']:2}  "
             f"{message['latency_ms']:5} ms  {message['text']}{mark}"
         )
+    if result["fell_behind"]:
+        print("    note  the model was too slow for this session for a while: see the latency")
     problems = []
     for key in ("missed", "invented", "merged", "dropped", "log_problems"):
         if result[key]:
@@ -474,6 +546,90 @@ def report(result, duration):
     for problem in problems:
         print(f"    PROBLEM  {problem}")
     return not problems
+
+
+# More speech than the model can take
+
+
+def write_overload(corpus, manifest, path):
+    """All channels talk almost without a pause. Only for this run, in a temporary folder."""
+    clips = []
+    for utterance in manifest["utterances"]:
+        with wave.open(str(Path(corpus) / utterance["files"]["clean16k"])) as clip:
+            clips.append(array.array("h", clip.readframes(clip.getnframes())))
+            rate = clip.getframerate()
+    length = OVERLOAD_S * rate
+    mixed = array.array("h", bytes(2 * length * OVERLOAD_CHANNELS))
+    for channel in range(OVERLOAD_CHANNELS):
+        track, index = array.array("h", bytes(rate // 10 * channel)), 5 * channel
+        while len(track) < length:
+            track.extend(clips[index % len(clips)])
+            track.extend(array.array("h", bytes(2 * rate)))
+            index += 1
+        mixed[channel::OVERLOAD_CHANNELS] = track[:length]
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(OVERLOAD_CHANNELS)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(mixed.tobytes())
+
+
+def losses(lines):
+    return [line["loss"] for line in lines if line.get("loss")]
+
+
+def overload_run(options, model, wav, folder, body):
+    config = (
+        f'[transcription]\nmodel = "{model}"\nthreads = 1\nmax_wait_s = {OVERLOAD_MAX_WAIT_S}\n'
+        f'[mcp]\nport = {options.port}\n[logging]\nformats = ["jsonl"]\n'
+    )
+    Path(folder).mkdir()
+    home = make_home(options, folder, config + channels_text(OVERLOAD_CHANNELS))
+    with open(home / "output.txt", "w") as log:
+        app = App(options, home, wav, log)
+        try:
+            app.wait("capture", lambda s: s["capture"]["state"] == "running", START_TIMEOUT_S)
+            body(app)
+        finally:
+            code = app.stop()
+    expect(code == 0, "the app ends in time", code)
+    return log_lines(home)
+
+
+def is_behind(status):
+    return any(p["kind"] == "transcription_behind" for p in status["problems"])
+
+
+def overload_checks(options, manifest, model):
+    print(f"{model}, {OVERLOAD_CHANNELS} channels that never stop talking")
+
+    def through_the_overload(app):
+        app.wait("problem in the status", is_behind, OVERLOAD_S)
+        print("    ok  the status says that the transcription is behind")
+        app.wait("end of the file", lambda s: s["capture"]["state"] == "stopped", 2 * OVERLOAD_S)
+        app.wait("recovery", lambda s: not is_behind(s) and s["queue"]["depth"] == 0, 120)
+        print("    ok  the problem goes away when the model has caught up")
+        app.wait_until_idle()
+
+    def close_in_the_middle(app):
+        app.wait("waiting speech", lambda s: s["queue"]["depth"] >= 5, OVERLOAD_S)
+
+    with tempfile.TemporaryDirectory(prefix="oc-") as folder:
+        wav = Path(folder) / "overload.wav"
+        write_overload(options.corpus, manifest, wav)
+        lines = overload_run(options, model, wav, f"{folder}/1", through_the_overload)
+        found = losses(lines)
+        expect("too_late" in found, f"the log says what came too late ({len(found)} entries)", found)
+        speech = [line for line in lines if line.get("kind") == "speech"]
+        delays = [line["latency_ms"] for line in speech]
+        # The limit counts until the transcription starts. The rest is the transcription itself.
+        limit = 1000 * OVERLOAD_MAX_WAIT_S + 15_000
+        expect(delays and max(delays) < limit, f"{len(delays)} messages, delay {spread(delays)}")
+        channels = {line["channel"] for line in speech}
+        expect(len(channels) == OVERLOAD_CHANNELS, "every channel gets its turn", channels)
+        lines = overload_run(options, model, wav, f"{folder}/2", close_in_the_middle)
+        found = losses(lines)
+        expect("shutdown" in found, "the log says what was lost when the app was closed", found)
 
 
 def main():
@@ -498,15 +654,25 @@ def main():
                 total.append(result)
             wrong, spoken = sum(r["errors"] for r in total), sum(r["words"] for r in total)
             latencies = [ms for r in total for ms in r["latencies_ms"]]
+            shown = [ms for r in total for ms in r["on_screen_ms"]]
+            joined = sum(r["joined_messages"] for r in total)
             rate = 100 * wrong / spoken
             print(
                 f"  TOTAL {model} {rolls or 'default'}: WER {rate:.1f} % ({wrong}/{spoken}), "
-                f"latency median {statistics.median(latencies) / 1000:.2f} s"
+                f"{sum(r['utterances'] - len(r['missed']) for r in total)}"
+                f"/{sum(r['utterances'] for r in total)} utterances in {len(latencies)} messages "
+                f"({joined} with several), latency {spread(latencies)}, on screen {spread(shown)}"
             )
             if rate > options.max_wer:
                 print(f"    PROBLEM  the word error rate is above {options.max_wer} %")
                 good = False
             results += total
+    if not options.no_overload:
+        try:
+            overload_checks(options, manifest, models[0])
+        except RuntimeError as problem:
+            print(f"    PROBLEM  {problem}")
+            good = False
     if options.json:
         options.json.write_text(json.dumps(results, ensure_ascii=False, indent=1))
     print("all checks passed" if good else "SOME CHECKS FAILED")

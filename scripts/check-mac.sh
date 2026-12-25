@@ -2,7 +2,7 @@
 # Type-checks the macOS code on Linux, tests included. It does not link or run anything.
 #
 #   scripts/check-mac.sh                      cargo check, each crate of the workspace
-#   scripts/check-mac.sh clippy               cargo clippy instead
+#   scripts/check-mac.sh clippy               cargo clippy instead; a warning is an error
 #   scripts/check-mac.sh check opencomm-stt   only the named crates
 #
 # TARGET  x86_64-apple-darwin for an Intel Mac. Default aarch64-apple-darwin.
@@ -60,7 +60,11 @@ suffix="${target//-/_}"
 export "CC_$suffix=$fakes/tool" "CXX_$suffix=$fakes/tool" "AR_$suffix=$fakes/tool"
 export "RANLIB_$suffix=$fakes/tool"
 
-run() { cargo "$command" --target "$target" --package "$1" --all-targets; }
+lints=()
+[[ "$command" == clippy ]] && lints=(-- -D warnings)
+run() {
+    cargo "$command" --target "$target" --package "$1" --all-targets ${lints[@]+"${lints[@]}"}
+}
 
 # GPUI writes its shader file only on a macOS host. The first run fails and leaves the folder.
 shader_placeholders() {

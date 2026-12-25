@@ -8,3 +8,5 @@
 *.gguf
 *.wav
 !crates/**/assets/**
+__pycache__/
+*.pyc
