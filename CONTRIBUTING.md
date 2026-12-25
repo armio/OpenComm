@@ -49,10 +49,13 @@ detection, the text filter, the queue or a model, run them:
 ```sh
 export OPENCOMM_TEST_CORPUS=/path/to/corpus
 export OPENCOMM_TEST_MODELS=/path/to/models    # the .gguf files that the app downloads
-cargo test --release --workspace -- --show-output
+cargo test --release --workspace --exclude opencomm -- --show-output
+cargo test --release -p opencomm --test headless -- --show-output
 cargo build --release
 scripts/e2e.py                                 # word errors, delay, processor time
 ```
+
+The tests of the window need a build without `--release`: only there does GPUI record where things are drawn.
 
 With `OPENCOMM_TEST_MODELS` set, a test fails when its model is not in that folder. Put all models in one folder;
 links are enough.
