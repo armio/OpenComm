@@ -61,7 +61,7 @@ jobs:
         timeout-minutes: 45
         run: |
           set -o pipefail
-          cargo test --workspace --locked -- --show-output 2>&1 | tee test.log
+          cargo test --workspace --locked --no-fail-fast -- --show-output 2>&1 | tee test.log
 
       # A skipped test counts as passed. This says which ones they are, for example those that need a
       # model, and what the tests with a real CoreAudio device did.

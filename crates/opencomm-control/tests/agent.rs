@@ -535,7 +535,13 @@ fn silent_socket_connections_do_not_lock_out_the_command_line() {
     let (app, _) = start(home.path());
     let path = app.paths.socket_file().unwrap();
     let mut silent: Vec<_> = (0..128)
-        .map(|_| UnixStream::connect(&path).unwrap())
+        .map(|_| {
+            let stream = UnixStream::connect(&path).unwrap();
+            // Now: macOS refuses it after the app has closed the connection.
+            let timeout = Some(Duration::from_secs(20));
+            stream.set_read_timeout(timeout).unwrap();
+            stream
+        })
         .collect();
     silent[0].write_all(b"{\"client\":").unwrap();
     // As long as the command line waits.
@@ -544,9 +550,6 @@ fn silent_socket_connections_do_not_lock_out_the_command_line() {
         .call(&Request::GetStatus, Duration::from_secs(15))
         .unwrap();
     for mut stream in silent {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         assert_eq!(stream.read(&mut [0; 16]).unwrap(), 0);
     }
     app.stop();

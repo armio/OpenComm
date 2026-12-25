@@ -107,9 +107,18 @@ impl Client {
     }
 }
 
+/// macOS refuses options of a socket that the other side has closed. An answer can still wait in it,
+/// as after a quit, and without the option nothing blocks: a read gives the rest and then the end.
+fn or_closed(option: io::Result<()>) -> io::Result<()> {
+    match option {
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        result => result,
+    }
+}
+
 fn exchange(stream: &mut UnixStream, line: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
-    stream.set_write_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+    or_closed(stream.set_write_timeout(Some(timeout.max(Duration::from_millis(1)))))?;
     stream.write_all(line)?;
     let (mut answer, mut chunk) = (Vec::new(), [0; 16 * 1024]);
     loop {
@@ -117,7 +126,7 @@ fn exchange(stream: &mut UnixStream, line: &[u8], timeout: Duration) -> io::Resu
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        stream.set_read_timeout(Some(left))?;
+        or_closed(stream.set_read_timeout(Some(left)))?;
         let n = match stream.read(&mut chunk) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             n => n?,
@@ -187,5 +196,35 @@ pub(crate) fn offline(
         _ => Err(not_running(
             "OpenComm is not running, so only the configuration and the list of devices work",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_read_after_the_app_closed_the_connection() {
+        let (mut client, mut app) = UnixStream::pair().unwrap();
+        // More than one chunk, so that the options are set again after the close.
+        let mut answer = vec![b'x'; 40 * 1024];
+        answer.push(b'\n');
+        let sent = answer.clone();
+        let app = std::thread::spawn(move || {
+            let mut request = [0; 3];
+            app.read_exact(&mut request).unwrap();
+            app.write_all(&sent).unwrap();
+        });
+        let received = exchange(&mut client, b"{}\n", Duration::from_secs(10)).unwrap();
+        app.join().unwrap();
+        assert_eq!(received, answer);
+    }
+
+    #[test]
+    fn options_of_a_closed_connection_are_no_error() {
+        let (client, app) = UnixStream::pair().unwrap();
+        drop(app);
+        or_closed(client.set_read_timeout(Some(Duration::from_secs(1)))).unwrap();
+        assert_eq!((&client).read(&mut [0; 4]).unwrap(), 0);
     }
 }
