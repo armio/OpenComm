@@ -43,7 +43,8 @@ pub struct SegmenterConfig {
     /// Past this length a pause of `soft_silence_ms` is enough to end the segment.
     pub soft_max_ms: u32,
     pub soft_silence_ms: u32,
-    /// Hard limit. The segment is cut at the quietest point of the last `split_search_ms`.
+    /// Hard limit. The segment is cut inside the last `split_search_ms`: in a pause, or at the
+    /// quietest point when there is none.
     pub max_segment_ms: u32,
     pub split_search_ms: u32,
     /// Frames below this level are silence and do not run the detector. RMS above 150 Hz, dBFS.
@@ -520,7 +521,8 @@ impl<V: FrameVad> Segmenter<V> {
         self.go_idle(end);
     }
 
-    /// Forced cut at the quietest point of the recent past. No audio is lost or repeated.
+    /// Forced cut in a pause of the recent past, or at its quietest point. No audio is lost or
+    /// repeated.
     fn split(&mut self, out: &mut Vec<VadEvent>) {
         if !self.continued && self.is_steady() {
             let time = self.at(self.first);
@@ -540,19 +542,23 @@ impl<V: FrameVad> Segmenter<V> {
             .max(3)
             // Never inside the pre-roll: the part before the cut must contain speech.
             .min(now.saturating_sub(self.first + 1));
-        // average about 100 ms so a single closure inside a word does not win
+        // Average about 100 ms so a single closure inside a word does not win. The judgement of the
+        // detector comes first: the automatic gain of an intercom lifts the noise in a pause, and
+        // then the pause is not the quietest point. The level decides between equals.
         let half = (self.frames(100) / 2).max(1);
-        let level = |i: usize| {
+        let score = |i: usize| {
             let (a, b) = (i.saturating_sub(half), (i + half).min(now));
-            self.info
-                .range(a..b)
-                .map(|f| f.db.max(-90.0) + 6.0 * f.prob)
-                .sum::<f32>()
-                / (b - a) as f32
+            let (mut speech, mut level) = (0.0, 0.0);
+            for f in self.info.range(a..b) {
+                speech += f32::from(u8::from(f.speech));
+                level += f.db.max(-90.0) + 6.0 * f.prob;
+            }
+            let count = (b - a) as f32;
+            (speech / count, level / count)
         };
         let cut = (now - window..now)
-            .map(|i| (i, level(i)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|i| (i, score(i)))
+            .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
             .map_or(now, |(i, _)| i);
         let s = self.segment(cut, true);
         out.push(VadEvent::SegmentReady(s));

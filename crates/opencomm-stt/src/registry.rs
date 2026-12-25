@@ -108,7 +108,7 @@ pub const REGISTRY: &[RegistryEntry] = &[
         sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
         memory_mb: 1_229,
         license: "CC-BY-4.0",
-        attribution: "Parakeet Ultra by Moondream, based on Parakeet TDT 0.6B v3 by NVIDIA, converted to GGUF by handy-computer, CC-BY-4.0",
+        attribution: "Parakeet Ultra by Moondream, based on Parakeet TDT 0.6B v3 by NVIDIA, converted to GGUF by handy-computer. Source: https://huggingface.co/moondream/parakeet-ultra. Licence: CC-BY-4.0, https://creativecommons.org/licenses/by/4.0/",
         notes: "The fast choice for many busy channels: about 20 of 100 words wrong in the same noise. The only one that uses the vocabulary list, and it knows when it is unsure.",
         languages: BILINGUAL,
         filter: FilterProfile::Parakeet,
@@ -175,7 +175,15 @@ mod tests {
             for language in BILINGUAL {
                 assert!(entry.languages.contains(language), "{}", entry.id);
             }
-            assert!(!entry.license.starts_with("CC-BY") || !entry.attribution.is_empty());
+            if entry.license.starts_with("CC-BY") {
+                // The licence asks for a link to the material and to its text.
+                assert!(entry.attribution.contains("https://huggingface.co/"));
+                assert!(
+                    entry
+                        .attribution
+                        .contains("https://creativecommons.org/licenses/")
+                );
+            }
         }
     }
 

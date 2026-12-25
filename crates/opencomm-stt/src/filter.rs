@@ -5,12 +5,23 @@
 //!
 //! - rejected: nobody spoke, so there is no message
 //! - unclear: somebody spoke, but the words are not reliable. The message is shown with a mark, so
-//!   that the engineer knows that the channel spoke
+//!   that the engineer knows that the channel spoke. Without any usable word its text is empty
 //!
 //! When in doubt the rules choose the weaker answer: hiding a real "go" is worse than showing one
 //! stray "yeah".
 
-use opencomm_core::{SAMPLE_RATE_HZ, traits::RejectReason};
+use opencomm_core::{
+    SAMPLE_RATE_HZ,
+    config::Keyword,
+    text::KeywordMatcher,
+    traits::{RejectReason, SpeechMeasures},
+};
+
+/// From this confidence of the voice detection on, somebody spoke, also when the model finds no
+/// words. Measured: music, singing, applause and crowds without a clear voice reach 0.75 at most (23
+/// stretches that the detection took for speech), and 12 of 14 spoken lines that the filter dropped
+/// are at 0.93 or above.
+pub const CONFIDENT_SPEECH: f32 = 0.85;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -31,7 +42,8 @@ pub enum Letters {
 pub struct FilterConfig {
     /// Shorter audio is not transcribed.
     pub min_ms: u32,
-    /// Audio whose loudest 20 ms are below this level is not transcribed.
+    /// Audio whose loudest 20 ms are below this level is not transcribed. Only digital silence: how
+    /// quiet speech can be is the decision of the gate of the channel.
     pub min_peak_rms_dbfs: f32,
     /// Below this confidence a text is unclear. Ignored for models that give no confidence.
     pub min_confidence: f32,
@@ -54,7 +66,7 @@ impl FilterConfig {
     pub const fn parakeet() -> Self {
         Self {
             min_ms: 200,
-            min_peak_rms_dbfs: -65.0,
+            min_peak_rms_dbfs: -90.0,
             min_confidence: 0.80,
             min_courtesy_confidence: 0.90,
             letters: Letters::SpanishEnglish,
@@ -181,6 +193,26 @@ pub fn check_text(
     }
 }
 
+/// The voice detection is sure that somebody spoke.
+pub fn is_confident(speech: Option<SpeechMeasures>) -> bool {
+    speech.is_some_and(|s| s.confidence >= CONFIDENT_SPEECH)
+}
+
+/// What to do when the model gave no usable text. Speech that disappears without a trace is worse
+/// than a line that says "not understood", but only when it was speech. A sound such as "uh" is
+/// neither: it was heard correctly and says nothing.
+pub fn was_not_understood(reason: RejectReason, speech: Option<SpeechMeasures>) -> bool {
+    matches!(reason, RejectReason::Empty | RejectReason::Blocklist) && is_confident(speech)
+}
+
+/// Most letters are Japanese, Russian and the like: an invention for a short sound, which says
+/// nothing to anybody.
+pub fn is_foreign_script(text: &str) -> bool {
+    let letters = || text.chars().filter(|c| c.is_alphabetic());
+    let foreign = letters().filter(|c| is_foreign(*c, Letters::Latin)).count();
+    2 * foreign > letters().count()
+}
+
 /// A short phrase that models without a confidence invent for music and applause, but that is also a
 /// real answer on comms. The text alone cannot tell, so the engine asks the model a second time.
 pub(crate) fn needs_second_opinion(text: &str) -> bool {
@@ -188,6 +220,74 @@ pub(crate) fn needs_second_opinion(text: &str) -> bool {
     COURTESY.contains(&line.as_str())
         || ["ok", "okay", "はい"].contains(&line.as_str())
         || (!line.is_empty() && line.chars().all(|c| "うん".contains(c)))
+}
+
+/// Share of the letters that may differ between two decodes of the same speech.
+///
+/// Neither the voice detection nor the level nor the length of a text separates a wrong message from
+/// a correct one. This does: a model that guesses gives another answer when the audio is cut a
+/// little differently.
+///
+/// Measured with Cohere Transcribe 2 on 538 noisy and clean clips: marks 33 of 66 messages with half
+/// of the words wrong or more, and 3 of 357 correct ones (three of 165 in the set that this value was
+/// chosen on, none of 192 in the other). It does not find a wrong word that the model hears the same
+/// way twice, such as "Yeah." for "Go.".
+const MAX_DIFFERENCE: f32 = 1.0 / 3.0;
+
+/// Whether two decodes of the same speech are different texts. Compares letters and digits without
+/// spaces, so "stand by" and "Standby." are equal, and so are "Q42" and "cue forty two".
+pub(crate) fn are_different(first: &str, second: &str) -> bool {
+    let letters = |text: &str| words(text).concat().chars().collect::<Vec<_>>();
+    let length = letters(first).len();
+    let (first, second) = without_equal_numbers(first, second);
+    let (second, first) = without_equal_numbers(&second, &first);
+    distance(&letters(&first), &letters(&second)) as f32 >= MAX_DIFFERENCE * length.max(1) as f32
+}
+
+/// Takes the numbers with digits in the first text, each with the letters or the word before it, out
+/// of both texts when the second one has the same number, in digits or in words.
+fn without_equal_numbers(first: &str, second: &str) -> (String, String) {
+    let mut second = second.to_owned();
+    let mut rest: Vec<&str> = Vec::new();
+    for word in first.split_whitespace() {
+        let has = |test: fn(&char) -> bool| word.chars().any(|c| test(&c));
+        if has(char::is_ascii_digit) {
+            let before = rest.last().copied().filter(|_| !has(|c| c.is_alphabetic()));
+            let term = format!("{} {word}", before.unwrap_or_default());
+            let matcher = KeywordMatcher::new(&[Keyword::new(term)]);
+            if let Some(hit) = matcher.find(&second).first() {
+                second.replace_range(hit.start..hit.end, " ");
+                if before.is_some() {
+                    rest.pop();
+                }
+                continue;
+            }
+        }
+        rest.push(word);
+    }
+    (rest.join(" "), second)
+}
+
+/// Levenshtein distance.
+fn distance(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let (mut diagonal, mut left) = (i, i + 1);
+        for (cell, y) in row
+            .iter_mut()
+            .zip(std::iter::once(None).chain(b.iter().map(Some)))
+        {
+            let above = *cell;
+            if let Some(y) = y {
+                left = (above + 1)
+                    .min(left + 1)
+                    .min(diagonal + usize::from(x != y));
+                diagonal = above;
+            }
+            *cell = left;
+        }
+    }
+    row.last().copied().unwrap_or_default()
 }
 
 /// A loop can be thousands of characters long. Keeps as much as anyone can say in the time.
@@ -426,6 +526,91 @@ mod tests {
         }
     }
 
+    fn heard(confidence: f32) -> Option<SpeechMeasures> {
+        Some(SpeechMeasures {
+            confidence,
+            peak_dbfs: -20.0,
+            noise_floor_dbfs: -60.0,
+        })
+    }
+
+    #[test]
+    fn speech_without_words_is_kept_only_when_it_was_speech() {
+        use RejectReason::*;
+        for (reason, confidence, kept) in [
+            (Empty, 0.94, true),
+            (Blocklist, 0.96, true),
+            (Empty, 0.75, false),
+            (Blocklist, 0.75, false),
+            (Vocalization, 0.96, false),
+            (Silent, 0.96, false),
+            (TooShort, 0.96, false),
+            (Empty, f32::NAN, false),
+        ] {
+            let result = was_not_understood(reason, heard(confidence));
+            assert_eq!(result, kept, "{reason:?} {confidence}");
+        }
+        assert!(!was_not_understood(Empty, None));
+    }
+
+    #[test]
+    fn another_text_is_told_from_another_spelling() {
+        for (first, second) in [
+            ("Copiado. Stand by.", "Copiado, standby."),
+            ("LX, Q17, go.", "L. X. Q. 17. Go."),
+            ("LX, Q17, go.", "LX Q seventeen go."),
+            ("Q twelve, go.", "Q12, go."),
+            ("Standby para el Q-42.", "Standby para el Q cuarenta y dos."),
+            ("Sube el canal 5.", "Sube el canal cinco."),
+            ("¿Me copias en el escenario?", "Me copias en el escenario"),
+            ("Mute al playback.", "Mutea el playback."),
+            ("Yeah.", "yeah"),
+        ] {
+            assert!(!are_different(first, second), "{first} {second}");
+        }
+        for (first, second) in [
+            ("Go away, Ken. Sorry.", "Go away, James. Love it."),
+            ("Is that what we're doing?", ""),
+            ("Yeah.", "Thank you."),
+            ("Q12.", "Q forty."),
+            ("Q12.", ""),
+        ] {
+            assert!(are_different(first, second), "{first} {second}");
+        }
+        let count = |a: &str, b: &str| {
+            let list = |text: &str| text.chars().collect::<Vec<_>>();
+            distance(&list(a), &list(b))
+        };
+        assert_eq!(count("kitten", "sitting"), 3);
+        assert_eq!(
+            (count("", "abc"), count("abc", ""), count("", "")),
+            (3, 3, 0)
+        );
+    }
+
+    #[test]
+    fn foreign_script_is_told_from_foreign_words() {
+        for text in [
+            "本当に。",
+            "ただいま!",
+            "「ロンドンのうえん」",
+            "Пяу.",
+            "Q やれ",
+        ] {
+            assert!(is_foreign_script(text), "{text}");
+        }
+        for text in [
+            "",
+            "...",
+            "42",
+            "Speram nie będzie.",
+            "¡Súbele!",
+            "go go やれ",
+        ] {
+            assert!(!is_foreign_script(text), "{text}");
+        }
+    }
+
     #[test]
     fn long_loops_are_cut() {
         let mut text = "すごい".repeat(500);
@@ -446,9 +631,11 @@ mod tests {
         assert_eq!(check_audio(&[0.1; 100], &P), Some(RejectReason::TooShort));
         assert_eq!(check_audio(&[0.0; 16_000], &P), Some(RejectReason::Silent));
         assert_eq!(
-            check_audio(&[0.0005; 16_000], &P),
+            check_audio(&[0.000_02; 16_000], &P),
             Some(RejectReason::Silent)
         );
+        // -70 dBFS: the gate of the channel can be as low as this, so the filter must not say no.
+        assert_eq!(check_audio(&[0.000_32; 16_000], &P), None);
         // One loud word in a quiet second is speech.
         let mut audio = vec![0.0; 16_000];
         audio[8_000..9_000].fill(0.05);

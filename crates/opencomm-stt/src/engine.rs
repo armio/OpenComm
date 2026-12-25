@@ -8,6 +8,7 @@ use crate::{
 };
 use opencomm_core::{
     SAMPLE_RATE_HZ,
+    status::ModelBackend,
     traits::{
         CancelToken, ModelSpec, RejectReason, SpeechMargins, SttError, TranscribeOptions,
         Transcriber, TranscriberLoader, Transcript,
@@ -28,6 +29,13 @@ const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// Silence before and after the audio for the second opinion.
 const MARGIN: usize = SAMPLE_RATE_HZ as usize / 2;
+/// Taken off the silence before and after the speech for [`SpeechEngine::is_stable`]. The margins of
+/// the models that need it are longer.
+const TRIM_START: usize = SAMPLE_RATE_HZ as usize / 4;
+const TRIM_END: usize = SAMPLE_RATE_HZ as usize / 5;
+/// The check of the text may add about this much to the delay of a message. A slow computer has no
+/// time for it, and neither has a busy one.
+const CHECK_BUDGET: Duration = Duration::from_secs(1);
 /// Audio up to this length runs with [`SHORT_CONTEXT`].
 const SHORT_AUDIO_MS: u32 = 8_000;
 /// Tokens that a short utterance can use, several times more than anyone can say. Cohere sometimes
@@ -43,7 +51,25 @@ pub struct SpeechLoader;
 
 impl TranscriberLoader for SpeechLoader {
     fn load(&self, spec: &ModelSpec) -> Result<Box<dyn Transcriber>, SttError> {
-        Ok(Box::new(SpeechEngine::load(spec)?))
+        Ok(Box::new(SpeechEngine::load(spec, tc::Backend::Auto)?))
+    }
+
+    fn load_on_processor(&self, spec: &ModelSpec) -> Result<Box<dyn Transcriber>, SttError> {
+        Ok(Box::new(SpeechEngine::load(spec, tc::Backend::Cpu)?))
+    }
+}
+
+/// The library gives the name of the first device, which is "MTL0" on a Mac and "CPU" elsewhere.
+/// `None` for a name that a later version may bring.
+fn backend_kind(name: &str) -> Option<ModelBackend> {
+    let kind = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    match kind.to_ascii_lowercase().as_str() {
+        "metal" | "mtl" | "vulkan" | "cuda" => Some(ModelBackend::Gpu),
+        "cpu" | "blas" | "accel" => Some(ModelBackend::Processor),
+        _ => {
+            tracing::warn!(name, "unknown backend of the speech model");
+            None
+        }
     }
 }
 
@@ -57,10 +83,11 @@ struct SpeechEngine {
     token_rows: bool,
     vocabulary: bool,
     margins: SpeechMargins,
+    backend: Option<ModelBackend>,
 }
 
 impl SpeechEngine {
-    fn load(spec: &ModelSpec) -> Result<Self, SttError> {
+    fn load(spec: &ModelSpec, backend: tc::Backend) -> Result<Self, SttError> {
         static LOGGING: Once = Once::new();
         LOGGING.call_once(tc::init_logging);
 
@@ -68,17 +95,25 @@ impl SpeechEngine {
             path: spec.path.clone(),
             reason,
         };
+        let failed = |error: tc::Error| match error {
+            tc::Error::Backend(reason) => SttError::Backend(reason),
+            error => fail(explain(&error)),
+        };
         check_header(&spec.path).map_err(fail)?;
         let started = Instant::now();
-        let model = load_model(&spec.path).map_err(|e| fail(explain(&e)))?;
-        let capabilities = model.capabilities().map_err(|e| fail(explain(&e)))?;
+        let options = tc::ModelOptions {
+            backend,
+            ..Default::default()
+        };
+        let model = tc::Model::load_with(&spec.path, &options).map_err(failed)?;
+        let capabilities = model.capabilities().map_err(failed)?;
         let session = |n_ctx| {
             let options = tc::SessionOptions {
                 n_threads: i32::from(spec.threads.clamp(1, 16)),
                 n_ctx,
                 ..Default::default()
             };
-            model.session_with(&options).map_err(|e| fail(explain(&e)))
+            model.session_with(&options).map_err(failed)
         };
         let writes_loops = model.arch().starts_with("cohere");
         let filter = match registry::find(&spec.id) {
@@ -94,8 +129,9 @@ impl SpeechEngine {
             token_rows: capabilities.max_timestamp_kind == tc::TimestampKind::Token,
             vocabulary: model.supports(tc::Feature::Vocabulary),
             margins: registry::find(&spec.id).map_or_else(Default::default, |e| e.margins),
+            backend: backend_kind(&model.backend()),
         };
-        engine.warm_up().map_err(|e| fail(explain(&e)))?;
+        engine.warm_up().map_err(failed)?;
         tracing::info!(
             model = spec.id,
             backend = model.backend(),
@@ -138,9 +174,9 @@ impl SpeechEngine {
         }
     }
 
-    /// Cohere answers short music and applause with "Thank you." or "Yeah.". With half a second of
-    /// silence around the same audio it answers nothing, while spoken phrases stay (measured on 190
-    /// clips without speech and 39 spoken ones, with both sizes of the model).
+    /// Cohere answers short music and applause with "Thank you.", "Yeah." or Japanese. With half a
+    /// second of silence around the same audio it answers nothing, while spoken phrases stay
+    /// (measured on 190 clips without speech and 39 spoken ones, with both sizes of the model).
     fn stays_with_silence_around(
         &mut self,
         audio: &[f32],
@@ -154,6 +190,30 @@ impl SpeechEngine {
         }
         // In doubt the message is shown.
         Ok(result.map_or(true, |t| t.text.chars().any(char::is_alphanumeric)))
+    }
+
+    /// Whether the model gives about the same text for audio with a little less silence around it.
+    ///
+    /// Cohere has no confidence value, and this is the only measure found that separates its wrong
+    /// messages from the correct ones.
+    fn is_stable(
+        &mut self,
+        text: &str,
+        audio: &[f32],
+        options: &TranscribeOptions,
+    ) -> Result<bool, SttError> {
+        let end = audio.len().saturating_sub(TRIM_END);
+        let Some(trimmed) = audio
+            .get(TRIM_START..end)
+            .filter(|a| a.len() >= MIN_SAMPLES)
+        else {
+            return Ok(true);
+        };
+        let result = self.run(trimmed, options);
+        if options.cancel.is_cancelled() {
+            return Err(SttError::Cancelled);
+        }
+        Ok(result.map_or(true, |t| !filter::are_different(text, &t.text)))
     }
 
     fn run(&mut self, audio: &[f32], options: &TranscribeOptions) -> tc::Result<tc::Transcript> {
@@ -196,6 +256,10 @@ impl Transcriber for SpeechEngine {
 
     fn margins(&self) -> SpeechMargins {
         self.margins
+    }
+
+    fn backend(&self) -> Option<ModelBackend> {
+        self.backend
     }
 
     fn transcribe(
@@ -241,10 +305,13 @@ impl Transcriber for SpeechEngine {
                 | tc::Error::OutputRepetition { partial, .. },
             ) => (partial.map(|p| *p).unwrap_or_default(), true),
             Err(tc::Error::Aborted { .. }) => return Err(SttError::Cancelled),
+            // The graphics processor. The engine loads the model again.
+            Err(tc::Error::Backend(reason)) => return Err(SttError::Backend(reason)),
             Err(error) => return Err(SttError::Engine(error.to_string())),
         };
         transcript.text = output.text.split_whitespace().collect::<Vec<_>>().join(" ");
         transcript.confidence = confidence(&output.tokens);
+        let foreign = filter::is_foreign_script(&transcript.text);
         let mut verdict = filter::check_text(
             &transcript.text,
             transcript.audio_ms,
@@ -253,14 +320,35 @@ impl Transcriber for SpeechEngine {
         );
         if !matches!(verdict, Verdict::Rejected(_))
             && transcript.confidence.is_none()
-            && filter::needs_second_opinion(&transcript.text)
+            // The answer to foreign text would change nothing when somebody spoke.
+            && (filter::needs_second_opinion(&transcript.text)
+                || foreign && !filter::is_confident(options.speech))
             && !self.stays_with_silence_around(&samples, options)?
         {
             verdict = Verdict::Rejected(RejectReason::Blocklist);
         }
+        if matches!(verdict, Verdict::Good)
+            && !truncated
+            && !foreign
+            && transcript.confidence.is_none()
+            && started.elapsed() <= CHECK_BUDGET
+            && !self.is_stable(&transcript.text, &samples, options)?
+        {
+            verdict = Verdict::Unclear;
+        }
         transcript.decode_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         match verdict {
+            Verdict::Rejected(reason) if filter::was_not_understood(reason, options.speech) => {
+                tracing::debug!(?reason, text = transcript.text, "speech was not understood");
+                transcript.unclear = true;
+                transcript.text.clear();
+            }
             Verdict::Rejected(reason) => transcript.rejected = Some(reason),
+            Verdict::Good | Verdict::Unclear if foreign => {
+                tracing::debug!(text = transcript.text, "text in a foreign script");
+                transcript.unclear = true;
+                transcript.text.clear();
+            }
             Verdict::Good if !truncated => {}
             Verdict::Good | Verdict::Unclear => {
                 transcript.unclear = true;
@@ -302,22 +390,6 @@ fn run_cancellable(
     });
     session.clear_cancel_token();
     result
-}
-
-fn load_model(path: &Path) -> tc::Result<tc::Model> {
-    match tc::Model::load(path) {
-        Err(error @ tc::Error::Backend(_)) => {
-            tracing::warn!(%error, "the graphics processor cannot be used; using the processor");
-            tc::Model::load_with(
-                path,
-                &tc::ModelOptions {
-                    backend: tc::Backend::Cpu,
-                    ..Default::default()
-                },
-            )
-        }
-        result => result,
-    }
 }
 
 /// Catches the common mistakes before the native parser reads the file.
@@ -405,6 +477,17 @@ mod tests {
         assert!(load_error(Some(b"<html>login</html>")).contains("not a GGUF"));
         let damaged = load_error(Some(b"GGUF\x03\0\0\0 and then nothing useful"));
         assert!(damaged.contains("download the model again"), "{damaged}");
+    }
+
+    #[test]
+    fn a_backend_is_the_graphics_processor_or_the_processor() {
+        for name in ["MTL0", "metal"] {
+            assert_eq!(backend_kind(name), Some(ModelBackend::Gpu));
+        }
+        for name in ["CPU", "BLAS"] {
+            assert_eq!(backend_kind(name), Some(ModelBackend::Processor));
+        }
+        assert_eq!(backend_kind("something new"), None);
     }
 
     #[test]

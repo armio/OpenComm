@@ -10,7 +10,7 @@ use opencomm_core::{
     frames::{AudioBlock, FrameMessage, FrameReceiver, StreamId},
     levels::Meters,
     model::{ChannelIndex, UtteranceId},
-    traits::{EngineSettings, SpeechMargins},
+    traits::{EngineSettings, SpeechMargins, SpeechMeasures},
 };
 use opencomm_vad::{Detectors, FrameVad, SAMPLE_RATE, Segmenter, SegmenterConfig, VadEvent};
 use std::{
@@ -24,6 +24,8 @@ use std::{
 
 /// How long a command can wait while no audio arrives.
 const POLL: Duration = Duration::from_millis(50);
+/// How often this thread looks for speech that waited too long.
+const LATE_CHECK: Duration = Duration::from_millis(200);
 
 pub enum Command {
     Apply(EngineSettings),
@@ -121,12 +123,17 @@ impl Outbox {
                         started_at,
                         duration_ms,
                         continued: segment.continued,
+                        speech: SpeechMeasures {
+                            confidence: segment.confidence,
+                            peak_dbfs: segment.peak_dbfs,
+                            noise_floor_dbfs: segment.noise_floor_dbfs,
+                        },
                         samples: segment.samples,
                         queued_at: Instant::now(),
                         delay_before: Duration::from_millis(silence.into()) + behind,
                     });
-                    if let Some((utterance, reason)) = lost {
-                        self.out.dropped(&utterance, reason, None);
+                    if let Some(lost) = lost {
+                        self.out.dropped(lost, None);
                     }
                 }
                 VadEvent::SpeechDiscarded {
@@ -337,18 +344,30 @@ impl Segmentation {
         }
     }
 
+    fn report_late(&self) {
+        for lost in self.outbox.queue.take_late() {
+            self.outbox.out.dropped(lost, None);
+        }
+    }
+
     /// The thread. Returns on `Shutdown` or when the handle is gone.
     pub fn run(&mut self, frames: &FrameReceiver, commands: &Receiver<Command>) {
+        let mut checked = Instant::now();
         loop {
+            if checked.elapsed() >= LATE_CHECK {
+                checked = Instant::now();
+                self.report_late();
+            }
             let mut message = match frames.recv_timeout(POLL) {
                 Ok(message) => Some(message),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => {
                     self.change_stream(None);
                     // No audio can come any more: only the commands are left.
-                    match commands.recv() {
-                        Ok(Command::Shutdown) | Err(_) => return,
+                    match commands.recv_timeout(LATE_CHECK) {
+                        Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
                         Ok(command) => self.command(command),
+                        Err(RecvTimeoutError::Timeout) => {}
                     }
                     continue;
                 }

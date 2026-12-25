@@ -8,6 +8,7 @@
 //!
 //! A URL or a hash never comes from the configuration, only from the registry.
 
+mod disk;
 pub mod engine;
 pub mod filter;
 mod memory;

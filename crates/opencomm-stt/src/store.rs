@@ -1,6 +1,7 @@
 //! Model files and downloads.
 
 use crate::{
+    disk,
     engine::is_gguf,
     memory,
     registry::{self, HUB, REGISTRY, RegistryEntry},
@@ -24,6 +25,8 @@ use std::{
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_RETRY_AFTER_S: u64 = 60;
+/// Stays free on the disk. The session log is on the same one, and the show goes on.
+const DISK_RESERVE: u64 = 500_000_000;
 
 /// Files in the models folder.
 ///
@@ -71,6 +74,7 @@ impl ModelStore {
             HUB.to_owned(),
             REGISTRY,
             RetryPolicy::default(),
+            disk::free,
         )
     }
 
@@ -80,6 +84,7 @@ impl ModelStore {
         hub: String,
         registry: &'static [RegistryEntry],
         retry: RetryPolicy,
+        free_space: fn(&Path) -> Option<u64>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -88,6 +93,7 @@ impl ModelStore {
                 hub,
                 registry,
                 retry,
+                free_space,
                 state: Mutex::default(),
                 changed: Condvar::new(),
             }),
@@ -201,6 +207,8 @@ struct Inner {
     hub: String,
     registry: &'static [RegistryEntry],
     retry: RetryPolicy,
+    /// [`disk::free`], or a number in tests.
+    free_space: fn(&Path) -> Option<u64>,
     /// Never held while an event is sent or a file is read.
     state: Mutex<State>,
     changed: Condvar,
@@ -739,18 +747,32 @@ impl Inner {
         }
 
         if done < entry.size_bytes {
+            self.check_space(entry.size_bytes - done)?;
             let mut response = self.request(entry, done)?;
+            let resumes = response.status().as_u16() == 206;
+            let mut body = response.body_mut().as_reader();
+            let mut start = Vec::new();
+            if !resumes {
+                // A page of a proxy must not replace what is already there.
+                let read = (&mut body).take(4).read_to_end(&mut start);
+                read.map_err(Stop::connection)?;
+                if !is_gguf(&start) {
+                    return Err(Stop::connection(
+                        "the server sent something else than the model",
+                    ));
+                }
+            }
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&part)
                 .map_err(|e| file_error("open", e))?;
-            if response.status().as_u16() != 206 && done > 0 {
+            if !resumes && done > 0 {
                 tracing::info!(model = entry.id, "the server cannot resume; starting again");
                 file.set_len(0).map_err(|e| file_error("shorten", e))?;
                 (done, hasher) = (0, Sha256::new());
             }
-            let mut body = response.body_mut().as_reader();
+            let mut body = start.as_slice().chain(body);
             let mut buffer = vec![0; 256 * 1024];
             let mut last_event: Option<Instant> = None;
             let mut lost = None;
@@ -761,6 +783,11 @@ impl Inner {
                 if last_event.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL) {
                     last_event = Some(Instant::now());
                     self.progress(entry, done);
+                    // Something else can fill the disk during the download.
+                    if (self.free_space)(&self.dir).is_some_and(|free| free < DISK_RESERVE / 2) {
+                        self.shorten(&mut file, done);
+                        return Err(self.disk_full(entry.size_bytes - done));
+                    }
                 }
                 let read = match body.read(&mut buffer) {
                     Ok(0) => break,
@@ -771,8 +798,12 @@ impl Inner {
                         break;
                     }
                 };
-                file.write_all(&buffer[..read])
-                    .map_err(|e| file_error("write", e))?;
+                if let Err(error) = file.write_all(&buffer[..read]) {
+                    if error.kind() == io::ErrorKind::StorageFull {
+                        self.shorten(&mut file, done);
+                    }
+                    return Err(file_error("write", error));
+                }
                 hasher.update(&buffer[..read]);
                 done += read as u64;
                 if done > entry.size_bytes {
@@ -801,6 +832,30 @@ impl Inner {
         }
         self.progress(entry, entry.size_bytes);
         Ok(())
+    }
+
+    fn disk_full(&self, needed: u64) -> Stop {
+        let free = (self.free_space)(&self.dir).unwrap_or(0);
+        Stop::permanent(ModelError::Io(format!(
+            "not enough space on the disk: the download needs {} MB more and leaves {} MB for the session log, but only {} MB are free. Delete something, then start the download again",
+            needed.div_ceil(1_000_000),
+            DISK_RESERVE / 1_000_000,
+            free / 1_000_000,
+        )))
+    }
+
+    fn check_space(&self, needed: u64) -> Result<(), Stop> {
+        match (self.free_space)(&self.dir) {
+            Some(free) if free < needed.saturating_add(DISK_RESERVE) => Err(self.disk_full(needed)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Gives a full disk some space back. The rest of the partial file is still good.
+    fn shorten(&self, file: &mut File, done: u64) {
+        if let Err(error) = file.set_len(done.saturating_sub(DISK_RESERVE)) {
+            tracing::warn!(%error, "cannot shorten the partial download");
+        }
     }
 
     fn progress(&self, entry: &RegistryEntry, done_bytes: u64) {

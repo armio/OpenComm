@@ -4,9 +4,12 @@
 mod common;
 
 use common::{canon, edits};
-use opencomm_core::traits::{
-    CancelToken, ModelSpec, RejectReason, SttError, TranscribeOptions, Transcriber,
-    TranscriberLoader,
+use opencomm_core::{
+    status::ModelBackend,
+    traits::{
+        CancelToken, ModelSpec, RejectReason, SpeechMeasures, SttError, TranscribeOptions,
+        Transcriber, TranscriberLoader,
+    },
 };
 use opencomm_stt::{SpeechLoader, registry};
 use std::{
@@ -361,5 +364,48 @@ fn odd_input_and_cancellation() {
         assert_eq!(result, Err(SttError::Cancelled));
         // The model works after a cancelled run.
         assert!(!model.transcribe(&speech, &options).unwrap().text.is_empty());
+    }
+}
+
+/// The same audio without a word: nothing at all when nobody spoke, "not understood" when the voice
+/// detection is sure of a voice.
+#[test]
+fn speech_without_words_is_not_lost_in_silence() {
+    let Some(models) = folder("OPENCOMM_TEST_MODELS") else {
+        return;
+    };
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = registry::find("cohere-nano").unwrap();
+    let spec = ModelSpec {
+        id: entry.id.into(),
+        path: models.join(entry.file),
+        threads: 2,
+    };
+    if !spec.path.exists() {
+        eprintln!("skipped: {} does not exist", spec.path.display());
+        return;
+    }
+    let mut model = SpeechLoader.load_on_processor(&spec).unwrap();
+    assert_eq!(model.backend(), Some(ModelBackend::Processor));
+    let mut seed = 1u32;
+    let noise: Vec<f32> = (0..24_000)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as f32 / 65_536.0 * 0.02 - 0.01
+        })
+        .collect();
+    for (confidence, unclear) in [(None, false), (Some(0.7), false), (Some(0.95), true)] {
+        let options = TranscribeOptions {
+            speech: confidence.map(|confidence| SpeechMeasures {
+                confidence,
+                peak_dbfs: -40.0,
+                noise_floor_dbfs: -45.0,
+            }),
+            ..Default::default()
+        };
+        let transcript = model.transcribe(&noise, &options).unwrap();
+        assert_eq!(transcript.unclear, unclear, "{confidence:?} {transcript:?}");
+        assert_eq!(transcript.rejected.is_none(), unclear);
+        assert!(!unclear || transcript.text.is_empty());
     }
 }

@@ -292,6 +292,46 @@ fn endless_speech_is_cut_at_the_quietest_point_without_losing_a_sample() {
     assert!(!s.last().unwrap().continues);
 }
 
+/// The automatic gain of an intercom makes the noise in a pause as loud as the speech, so the
+/// quietest point is inside a word.
+#[test]
+fn a_forced_cut_prefers_a_pause_to_a_quieter_word() {
+    struct SignVad;
+    impl FrameVad for SignVad {
+        fn frame_len(&self) -> usize {
+            F
+        }
+        // Negative samples are noise.
+        fn predict(&mut self, f: &[f32]) -> f32 {
+            if f[0] < 0.0 { 0.05 } else { 0.9 }
+        }
+        fn reset(&mut self) {}
+    }
+    let wave = |frames: usize, amp: f32, offset: f32| -> Vec<f32> {
+        let tone = tone(frames, amp);
+        tone.iter()
+            .map(|x| offset.signum() * (x.abs() + 1e-6))
+            .collect()
+    };
+    let mut c = cfg();
+    c.max_segment_ms = 4_000; // 250 frames
+    c.split_search_ms = 2_000;
+    let pause = 180..192;
+    let audio = cat(&[
+        wave(pause.start, 0.3, 1.0),
+        wave(pause.len(), 0.3, -1.0),
+        wave(28, 0.3, 1.0),
+        wave(8, 0.03, 1.0), // a soft consonant, 20 dB below the pause
+        wave(60, 0.3, 1.0),
+    ]);
+    let mut s = Segmenter::new(CH3, SignVad, &c);
+    let mut out = vec![];
+    s.push(&audio, &mut out);
+    s.flush(&mut out);
+    let cut = segments(&out)[0].samples.len() / F;
+    assert!(pause.contains(&cut), "{cut}");
+}
+
 #[test]
 fn soft_limit_uses_a_short_pause() {
     let c = SegmenterConfig {

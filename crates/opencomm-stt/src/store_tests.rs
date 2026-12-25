@@ -26,6 +26,8 @@ enum Reply {
     /// Answers 200 and the whole file, also to a Range request.
     NoRange,
     Page,
+    /// 200 without a length, as from a filtering proxy.
+    EndlessPage,
     Wrong,
 }
 
@@ -61,7 +63,7 @@ fn respond(mut stream: TcpStream, reply: Reply, from: Option<usize>) -> io::Resu
     let from = match reply {
         Reply::NoRange => None,
         Reply::Wrong => {
-            body.iter_mut().for_each(|b| *b ^= 1);
+            body.iter_mut().skip(4).for_each(|b| *b ^= 1);
             from
         }
         _ => from,
@@ -77,6 +79,12 @@ fn respond(mut stream: TcpStream, reply: Reply, from: Option<usize>) -> io::Resu
             return write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlogin"
+            );
+        }
+        Reply::EndlessPage => {
+            return write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<html>blocked</html>"
             );
         }
         _ => {}
@@ -148,12 +156,28 @@ fn never() -> RetryPolicy {
 }
 
 fn store_in(dir: &Path, hub: &str, retry: RetryPolicy) -> (ModelStore, Receiver<ModelEvent>) {
+    store_with_space(dir, hub, retry, |_| None)
+}
+
+fn store_with_space(
+    dir: &Path,
+    hub: &str,
+    retry: RetryPolicy,
+    free_space: fn(&Path) -> Option<u64>,
+) -> (ModelStore, Receiver<ModelEvent>) {
     let (sender, events) = channel();
     let sender = Mutex::new(sender);
     let sink: EventSink<ModelEvent> = Arc::new(move |event| {
         sender.lock().unwrap().send(event).ok();
     });
-    let store = ModelStore::with(dir.join("models"), sink, hub.into(), registry(), retry);
+    let store = ModelStore::with(
+        dir.join("models"),
+        sink,
+        hub.into(),
+        registry(),
+        retry,
+        free_space,
+    );
     (store, events)
 }
 
@@ -269,6 +293,57 @@ fn a_server_without_ranges_starts_again() {
     let f = fixture(vec![Reply::Cut(300_000), Reply::NoRange], quick());
     f.store.start_download("test").unwrap();
     f.assert_downloaded();
+}
+
+#[test]
+fn a_page_without_a_length_does_not_cost_the_partial_file() {
+    let f = fixture(
+        vec![Reply::Cut(600_000), Reply::EndlessPage, Reply::Full],
+        quick(),
+    );
+    f.store.start_download("test").unwrap();
+    assert!(f.failure().message.contains("something else"));
+    f.assert_downloaded();
+    let requests: Vec<_> = f.requests.try_iter().collect();
+    assert_eq!(requests, [None, Some(600_000), Some(600_000)]);
+}
+
+#[test]
+fn a_download_that_does_not_fit_is_refused_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, requests) = serve(vec![Reply::Full]);
+    // The file has 700,004 bytes.
+    let (store, events) =
+        store_with_space(dir.path(), &url, quick(), |_| Some(DISK_RESERVE + 700_003));
+    store.start_download("test").unwrap();
+    let ModelEvent::Failed { error, .. } = next(&events) else {
+        panic!("not refused");
+    };
+    assert!(error.message.contains("not enough space"), "{error:?}");
+    assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+    assert_eq!(requests.try_iter().count(), 0);
+}
+
+#[test]
+fn a_disk_that_fills_up_during_the_download_gets_space_back() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _requests) = serve(vec![Reply::Slow]);
+    let (store, events) = store_with_space(dir.path(), &url, quick(), |_| {
+        Some(if ASKED.fetch_add(1, Relaxed) < 3 {
+            2 * DISK_RESERVE
+        } else {
+            1_000_000
+        })
+    });
+    store.start_download("test").unwrap();
+    let ModelEvent::Failed { error, .. } = next(&events) else {
+        panic!("not stopped");
+    };
+    assert!(error.message.contains("not enough space"), "{error:?}");
+    let part = dir.path().join("models/test-model.gguf.part");
+    assert_eq!(fs::metadata(part).unwrap().len(), 0);
 }
 
 #[test]

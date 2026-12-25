@@ -48,6 +48,7 @@ fn sessions_give_one_message_per_utterance_and_none_on_silent_channels() {
             vad: VadConfig::default(),
             vocabulary: vec![],
             keep_audio: false,
+            max_wait: Duration::from_secs(120),
         };
         let epoch: DateTime<Utc> = DateTime::UNIX_EPOCH;
         let (tx, frames) = frame_channel(256);

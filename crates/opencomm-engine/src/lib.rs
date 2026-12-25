@@ -2,8 +2,11 @@
 //!
 //! - The engine worker reads the [`FrameReceiver`], runs one segmenter per enabled channel, sets the
 //!   speaking flags in [`Meters`], and sends `SpeechStarted` and `SpeechEnded`.
-//! - The transcription thread owns the model and one bounded queue for all channels. When the queue
-//!   is full the oldest utterance is reported as dropped, never lost silently.
+//! - The transcription thread owns the model and one bounded queue that serves the channels in turn.
+//!   When the queue is full, or an utterance waited longer than `EngineSettings::max_wait`, it is
+//!   reported as dropped, never lost silently.
+//! - When the graphics processor fails, the transcription thread loads the model again and repeats
+//!   the utterance, at last on the processor.
 //!
 //! A panic in a detector, a model or an event sink is caught and logged; the utterance is reported
 //! as `EngineError` and the thread goes on.
@@ -29,7 +32,7 @@ use opencomm_core::{
         TranscriberLoader,
     },
 };
-use queue::{Overflow, Queue, Utterance};
+use queue::{Lost, Overflow, Queue};
 use segmentation::{Command, Segmentation};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -137,8 +140,7 @@ impl Engine {
 
 impl EngineControl for Engine {
     fn apply(&self, settings: EngineSettings) {
-        self.queue
-            .set_options(settings.vocabulary.clone(), settings.keep_audio);
+        self.queue.set_options(&settings);
         self.command(Command::Apply(settings));
     }
 
@@ -160,8 +162,8 @@ impl EngineControl for Engine {
 
     fn shutdown(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        for utterance in self.queue.close() {
-            self.out.dropped(&utterance, DropReason::Cancelled, None);
+        for lost in self.queue.close() {
+            self.out.dropped(lost, None);
         }
         let _ = self.commands.send(Command::Shutdown);
         let threads =
@@ -176,6 +178,11 @@ impl EngineControl for Engine {
             } else if thread.join().is_err() {
                 tracing::error!(thread = name, "ended with a panic");
             }
+        }
+        // Still there only when the transcription thread did not end in time. If it ends later, it
+        // finds that the utterance is taken and says nothing.
+        if let Some(head) = self.queue.take_running() {
+            self.out.dropped((head, DropReason::Shutdown), None);
         }
     }
 }
@@ -200,7 +207,7 @@ pub fn run_to_end(
     events: EventSink<EngineEvent>,
 ) -> Result<(), EngineError> {
     let queue = Arc::new(Queue::new(QUEUE_CAPACITY, Overflow::Wait));
-    queue.set_options(settings.vocabulary.clone(), settings.keep_audio);
+    queue.set_options(settings);
     let out = Emitter(events);
     let mut segmentation = Segmentation::new(
         detectors,
@@ -254,7 +261,7 @@ impl Emitter {
         let _ = guarded("event receiver", || (self.0)(event));
     }
 
-    fn dropped(&self, utterance: &Utterance, reason: DropReason, detail: Option<String>) {
+    fn dropped(&self, (utterance, reason): Lost, detail: Option<String>) {
         self.send(EngineEvent::Dropped {
             utterance: utterance.id,
             channel: utterance.channel,

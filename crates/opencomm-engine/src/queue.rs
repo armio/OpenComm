@@ -1,13 +1,22 @@
-//! The queue between segmentation and transcription, shared by all channels, oldest first.
+//! The queue between segmentation and transcription.
+//!
+//! It serves the channels in turn: next is the oldest utterance of the channel that was served least
+//! recently, so one busy channel cannot delay the others. A model to load goes before all utterances.
+//! Live speech that waited longer than the limit is given back instead of being transcribed: a late
+//! "go" is worse than a visible gap, and without the limit every message would be as late as the
+//! whole queue is long.
 
 use chrono::{DateTime, Utc};
 use opencomm_core::{
     events::DropReason,
     model::{ChannelIndex, UtteranceId},
-    status::QueueStatus,
-    traits::{CancelToken, EngineSnapshot, ModelSpec, TranscribeOptions},
+    status::{ModelBackend, QueueStatus},
+    traits::{
+        CancelToken, EngineSettings, EngineSnapshot, ModelSpec, SpeechMeasures, TranscribeOptions,
+    },
 };
 use std::{
+    collections::BTreeMap,
     collections::VecDeque,
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -20,13 +29,44 @@ pub struct Utterance {
     pub started_at: DateTime<Utc>,
     pub duration_ms: u32,
     pub continued: bool,
+    pub speech: SpeechMeasures,
     pub samples: Vec<f32>,
     pub queued_at: Instant,
     /// Time between the end of the speech and `queued_at`.
     pub delay_before: Duration,
 }
 
+impl Utterance {
+    /// Time since the end of the speech.
+    pub fn age(&self, now: Instant) -> Duration {
+        self.delay_before + now.saturating_duration_since(self.queued_at)
+    }
+
+    fn head(&self) -> Head {
+        Head {
+            id: self.id,
+            channel: self.channel,
+            started_at: self.started_at,
+            duration_ms: self.duration_ms,
+        }
+    }
+}
+
+/// What an event about an utterance needs.
+#[derive(Clone, Copy)]
+pub struct Head {
+    pub id: UtteranceId,
+    pub channel: ChannelIndex,
+    pub started_at: DateTime<Utc>,
+    pub duration_ms: u32,
+}
+
+/// An utterance that will not be transcribed, and why. The caller reports it.
+pub type Lost = (Head, DropReason);
+
 pub enum Work {
+    /// These waited too long.
+    TooLate(Vec<Lost>),
     Transcribe {
         utterance: Utterance,
         options: TranscribeOptions,
@@ -35,16 +75,11 @@ pub enum Work {
     Load(ModelSpec),
 }
 
-enum Job {
-    Utterance(Utterance),
-    Load(ModelSpec),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Overflow {
-    /// Live audio: never wait, lose the oldest.
+    /// Live audio: never wait, lose the oldest and what waited too long.
     DropOldest,
-    /// Files: the producer waits, nothing is lost.
+    /// Files: the producer waits, nothing is lost and nothing is too late.
     Wait,
 }
 
@@ -57,21 +92,83 @@ enum Phase {
 }
 
 struct Inner {
-    jobs: VecDeque<Job>,
+    /// Channels without a waiting utterance have no entry.
+    waiting: BTreeMap<ChannelIndex, VecDeque<Utterance>>,
+    /// When each channel was served last, as a count of served utterances.
+    served: BTreeMap<ChannelIndex, u64>,
+    turn: u64,
+    load: Option<ModelSpec>,
     phase: Phase,
     dropped: u64,
-    running: CancelToken,
+    /// The utterance that is being transcribed, until somebody reports its end.
+    running: Option<Head>,
+    cancel: CancelToken,
     loaded_model: Option<String>,
+    backend: Option<ModelBackend>,
     vocabulary: Vec<String>,
     keep_audio: bool,
+    max_wait: Duration,
 }
 
 impl Inner {
-    fn waiting(&self) -> impl Iterator<Item = &Utterance> {
-        self.jobs.iter().filter_map(|job| match job {
-            Job::Utterance(utterance) => Some(utterance),
-            Job::Load(_) => None,
-        })
+    fn depth(&self) -> usize {
+        self.waiting.values().map(VecDeque::len).sum()
+    }
+
+    fn take_first(&mut self, channel: ChannelIndex) -> Option<Utterance> {
+        let queue = self.waiting.get_mut(&channel)?;
+        let first = queue.pop_front();
+        if queue.is_empty() {
+            self.waiting.remove(&channel);
+        }
+        first
+    }
+
+    /// The oldest utterance of the channel that was served least recently.
+    fn take_next(&mut self) -> Option<Utterance> {
+        let now = Instant::now();
+        let channel = self
+            .waiting
+            .iter()
+            .filter_map(|(channel, queue)| Some((channel, queue.front()?)))
+            .min_by_key(|(channel, first)| {
+                let served = self.served.get(channel).copied().unwrap_or(0);
+                (served, std::cmp::Reverse(first.age(now)))
+            })
+            .map(|(channel, _)| *channel)?;
+        self.turn += 1;
+        self.served.insert(channel, self.turn);
+        self.take_first(channel)
+    }
+
+    /// Makes room: the oldest utterance of the channel with the most.
+    fn take_from_longest(&mut self) -> Option<Utterance> {
+        let now = Instant::now();
+        let channel = self
+            .waiting
+            .iter()
+            .filter_map(|(channel, queue)| Some((channel, queue.len(), queue.front()?)))
+            .max_by_key(|(_, count, first)| (*count, first.age(now)))
+            .map(|(channel, ..)| *channel)?;
+        self.take_first(channel)
+    }
+
+    fn take_late(&mut self) -> Vec<Lost> {
+        let (now, limit) = (Instant::now(), self.max_wait);
+        let mut late = Vec::new();
+        for queue in self.waiting.values_mut() {
+            queue.retain(|utterance| {
+                let keep = utterance.age(now) <= limit;
+                if !keep {
+                    late.push((utterance.head(), DropReason::TooLate));
+                }
+                keep
+            });
+        }
+        self.waiting.retain(|_, queue| !queue.is_empty());
+        self.dropped += late.len() as u64;
+        late.sort_by_key(|(head, _)| head.id.0);
+        late
     }
 }
 
@@ -86,13 +183,19 @@ impl Queue {
     pub fn new(capacity: usize, overflow: Overflow) -> Self {
         Self {
             inner: Mutex::new(Inner {
-                jobs: VecDeque::new(),
+                waiting: BTreeMap::new(),
+                served: BTreeMap::new(),
+                turn: 0,
+                load: None,
                 phase: Phase::Open,
                 dropped: 0,
-                running: CancelToken::default(),
+                running: None,
+                cancel: CancelToken::default(),
                 loaded_model: None,
+                backend: None,
                 vocabulary: Vec::new(),
                 keep_audio: false,
+                max_wait: Duration::MAX,
             }),
             changed: Condvar::new(),
             capacity,
@@ -105,13 +208,13 @@ impl Queue {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Returns the utterance that is lost, if any: the oldest one when the queue is full, or this
-    /// one when the queue is closed.
-    pub fn push(&self, utterance: Utterance) -> Option<(Utterance, DropReason)> {
+    /// Returns the utterance that is lost, if any: when the queue is full the oldest one of the
+    /// channel with the most, or this one when the queue is closed.
+    pub fn push(&self, utterance: Utterance) -> Option<Lost> {
         let mut inner = self.lock();
         while self.overflow == Overflow::Wait
             && inner.phase == Phase::Open
-            && inner.waiting().count() >= self.capacity
+            && inner.depth() >= self.capacity
         {
             inner = self
                 .changed
@@ -119,30 +222,40 @@ impl Queue {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         if inner.phase == Phase::Closed {
-            return Some((utterance, DropReason::Cancelled));
+            return Some((utterance.head(), DropReason::Shutdown));
         }
         let mut lost = None;
-        if inner.waiting().count() >= self.capacity
-            && let Some(oldest) = inner
-                .jobs
-                .iter()
-                .position(|job| matches!(job, Job::Utterance(_)))
-            && let Some(Job::Utterance(oldest)) = inner.jobs.remove(oldest)
+        if inner.depth() >= self.capacity
+            && let Some(oldest) = inner.take_from_longest()
         {
             inner.dropped += 1;
-            lost = Some((oldest, DropReason::QueueFull));
+            lost = Some((oldest.head(), DropReason::QueueFull));
         }
-        inner.jobs.push_back(Job::Utterance(utterance));
+        inner
+            .waiting
+            .entry(utterance.channel)
+            .or_default()
+            .push_back(utterance);
         self.changed.notify_all();
         lost
     }
 
+    /// Goes before the utterances. Replaces a load that has not begun.
     pub fn load(&self, spec: ModelSpec) {
         let mut inner = self.lock();
         if inner.phase != Phase::Closed {
-            inner.jobs.push_back(Job::Load(spec));
+            inner.load = Some(spec);
             self.changed.notify_all();
         }
+    }
+
+    /// Takes out what waited too long. The engine worker asks often, so that the report comes in time
+    /// also while one long transcription or a model load runs.
+    pub fn take_late(&self) -> Vec<Lost> {
+        if self.overflow == Overflow::Wait {
+            return Vec::new();
+        }
+        self.lock().take_late()
     }
 
     /// Waits for work. `None` when there will be no more.
@@ -152,22 +265,28 @@ impl Queue {
             if inner.phase == Phase::Closed {
                 return None;
             }
-            if let Some(job) = inner.jobs.pop_front() {
+            if let Some(spec) = inner.load.take() {
+                return Some(Work::Load(spec));
+            }
+            if self.overflow == Overflow::DropOldest {
+                let late = inner.take_late();
+                if !late.is_empty() {
+                    return Some(Work::TooLate(late));
+                }
+            }
+            if let Some(utterance) = inner.take_next() {
                 self.changed.notify_all();
-                return Some(match job {
-                    Job::Load(spec) => Work::Load(spec),
-                    Job::Utterance(utterance) => {
-                        // Under the lock, so `close` always reaches the running transcription.
-                        inner.running = CancelToken::default();
-                        Work::Transcribe {
-                            utterance,
-                            options: TranscribeOptions {
-                                vocabulary: inner.vocabulary.clone(),
-                                cancel: inner.running.clone(),
-                            },
-                            keep_audio: inner.keep_audio,
-                        }
-                    }
+                // Under the lock, so `close` always reaches the running transcription.
+                inner.cancel = CancelToken::default();
+                inner.running = Some(utterance.head());
+                return Some(Work::Transcribe {
+                    options: TranscribeOptions {
+                        vocabulary: inner.vocabulary.clone(),
+                        cancel: inner.cancel.clone(),
+                        speech: Some(utterance.speech),
+                    },
+                    utterance,
+                    keep_audio: inner.keep_audio,
                 });
             }
             if inner.phase == Phase::Finishing {
@@ -180,6 +299,12 @@ impl Queue {
         }
     }
 
+    /// Whoever gets the utterance here reports its end, so that it is reported exactly once: the
+    /// transcription thread, or `shutdown` when that thread does not end in time.
+    pub fn take_running(&self) -> Option<Head> {
+        self.lock().running.take()
+    }
+
     pub fn finish(&self) {
         let mut inner = self.lock();
         if inner.phase == Phase::Open {
@@ -189,40 +314,51 @@ impl Queue {
     }
 
     /// Cancels the running transcription and returns what was still waiting.
-    pub fn close(&self) -> Vec<Utterance> {
+    pub fn close(&self) -> Vec<Lost> {
         let mut inner = self.lock();
         inner.phase = Phase::Closed;
-        inner.running.cancel();
+        inner.load = None;
+        inner.cancel.cancel();
         self.changed.notify_all();
-        std::mem::take(&mut inner.jobs)
-            .into_iter()
-            .filter_map(|job| match job {
-                Job::Utterance(utterance) => Some(utterance),
-                Job::Load(_) => None,
-            })
-            .collect()
+        let mut lost: Vec<Lost> = std::mem::take(&mut inner.waiting)
+            .into_values()
+            .flatten()
+            .map(|utterance| (utterance.head(), DropReason::Shutdown))
+            .collect();
+        lost.sort_by_key(|(head, _)| head.id.0);
+        lost
     }
 
-    pub fn set_options(&self, vocabulary: Vec<String>, keep_audio: bool) {
+    pub fn set_options(&self, settings: &EngineSettings) {
         let mut inner = self.lock();
-        inner.vocabulary = vocabulary;
-        inner.keep_audio = keep_audio;
+        inner.vocabulary = settings.vocabulary.clone();
+        inner.keep_audio = settings.keep_audio;
+        inner.max_wait = settings.max_wait;
     }
 
-    pub fn set_loaded_model(&self, id: Option<String>) {
-        self.lock().loaded_model = id;
+    pub fn set_loaded_model(&self, id: Option<String>, backend: Option<ModelBackend>) {
+        let mut inner = self.lock();
+        inner.loaded_model = id;
+        inner.backend = backend;
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
         let inner = self.lock();
-        let oldest = inner.waiting().next().map(|u| u.queued_at.elapsed());
+        let now = Instant::now();
+        let oldest = inner
+            .waiting
+            .values()
+            .filter_map(|queue| queue.front())
+            .map(|first| first.age(now))
+            .max();
         EngineSnapshot {
             queue: QueueStatus {
-                depth: u32::try_from(inner.waiting().count()).unwrap_or(u32::MAX),
+                depth: u32::try_from(inner.depth()).unwrap_or(u32::MAX),
                 oldest_wait_ms: oldest.map_or(0, crate::millis),
                 dropped: inner.dropped,
             },
             loaded_model: inner.loaded_model.clone(),
+            backend: inner.backend,
         }
     }
 }

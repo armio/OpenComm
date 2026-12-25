@@ -9,7 +9,7 @@ use opencomm_core::{
     },
     levels::Meters,
     model::{ChannelIndex, UtteranceId},
-    status::ModelState,
+    status::{ModelBackend, ModelState},
     traits::{
         EngineChannel, EngineControl, EngineSettings, ModelSpec, RejectReason, SpeechMargins,
         SttError, TranscribeOptions, Transcriber, TranscriberLoader, Transcript,
@@ -49,6 +49,7 @@ type Script = Arc<dyn Fn(&[f32], &TranscribeOptions) -> Result<Transcript, SttEr
 struct Mock {
     id: String,
     script: Script,
+    backend: Option<ModelBackend>,
 }
 impl Transcriber for Mock {
     fn model_id(&self) -> &str {
@@ -63,6 +64,9 @@ impl Transcriber for Mock {
         } else {
             SpeechMargins::default()
         }
+    }
+    fn backend(&self) -> Option<ModelBackend> {
+        self.backend
     }
     fn transcribe(&mut self, a: &[f32], o: &TranscribeOptions) -> Result<Transcript, SttError> {
         let mut transcript = (self.script)(a, o)?;
@@ -84,6 +88,7 @@ impl TranscriberLoader for Loader {
             id => Ok(Box::new(Mock {
                 id: id.into(),
                 script: self.0.clone(),
+                backend: None,
             })),
         }
     }
@@ -114,6 +119,7 @@ fn settings(channels: &[u16]) -> EngineSettings {
         vad: VadConfig::default(),
         vocabulary: vec![],
         keep_audio: false,
+        max_wait: Duration::from_secs(120),
     }
 }
 
@@ -203,6 +209,10 @@ fn source(tx: FrameSender) -> Source {
 
 impl Rig {
     fn new(channels: &[u16], script: Script) -> Self {
+        Self::with_loader(channels, Loader(script))
+    }
+
+    fn with_loader(channels: &[u16], loader: impl TranscriberLoader + 'static) -> Self {
         let (tx, frames) = frame_channel(DEFAULT_FRAME_CAPACITY);
         let (sink, events) = mpsc::channel();
         let sink = Mutex::new(sink);
@@ -210,7 +220,7 @@ impl Rig {
         let engine = Engine::spawn_with_detectors(
             EngineParts {
                 frames,
-                loader: Arc::new(Loader(script)),
+                loader: Arc::new(loader),
                 meters: meters.clone(),
                 events: Arc::new(move |event| {
                     let _ = sink.lock().unwrap().send(event);
@@ -248,6 +258,13 @@ impl Rig {
                 Ok(event) => self.seen.push(event),
                 Err(_) => panic!("no {what} in {:#?}", self.seen),
             }
+        }
+    }
+    fn until_waiting(&self, utterances: u32) {
+        let started = Instant::now();
+        while self.engine.snapshot().queue.depth != utterances {
+            assert!(started.elapsed() < WAIT, "never {utterances} in the queue");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
     fn until_finished(&mut self, utterances: usize) {
@@ -346,7 +363,7 @@ fn gated(answer_when_cancelled: bool) -> (mpsc::Sender<()>, Script) {
 }
 
 #[test]
-fn channels_share_one_queue_and_the_oldest_comes_first() {
+fn channels_share_one_queue_and_new_ones_go_by_age() {
     let (permit, script) = gated(false);
     let mut rig = Rig::with_model(&[1, 2, 3], script);
     rig.source.quiet(1, 100);
@@ -618,7 +635,7 @@ fn shutdown_reports_every_utterance() {
     assert!(started.elapsed() < Duration::from_secs(5));
     let mut dropped = drops(&events);
     dropped.sort_by_key(|d| d.0);
-    assert_eq!(dropped, [1, 2, 3, 4].map(|id| (id, DropReason::Cancelled)));
+    assert_eq!(dropped, [1, 2, 3, 4].map(|id| (id, DropReason::Shutdown)));
 }
 
 #[test]
@@ -649,6 +666,308 @@ fn shutdown_does_not_wait_longer_than_allowed() {
     let started = Instant::now();
     rig.engine.shutdown(Duration::from_millis(100));
     assert!(started.elapsed() < Duration::from_secs(2));
+    // The running utterance is reported before `shutdown` returns, and only once.
+    rig.seen.extend(rig.events.try_iter());
+    assert_eq!(drops(&rig.seen), [(1, DropReason::Shutdown)]);
+    std::thread::sleep(Duration::from_secs(4));
+    rig.seen.extend(rig.events.try_iter());
+    check_pairs(&rig.seen);
+}
+
+fn running(events: &[EngineEvent]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Transcribing { .. }))
+}
+
+#[test]
+fn a_busy_channel_does_not_delay_a_quiet_one() {
+    let (permit, script) = gated(false);
+    let mut rig = Rig::with_model(&[1, 2, 3], script);
+    for _ in 0..5 {
+        rig.source.say(1);
+    }
+    rig.source.say(2);
+    rig.source.say(2);
+    rig.source.say(3);
+    rig.until("a running transcription", running);
+    rig.until_waiting(7);
+    for _ in 0..8 {
+        permit.send(()).unwrap();
+    }
+    rig.until_finished(8);
+    let events = rig.finish();
+    let order: Vec<u16> = texts(&events).iter().map(|t| t.channel.number()).collect();
+    assert_eq!(order, [1, 2, 3, 1, 2, 1, 1, 1]);
+    let first: Vec<u64> = texts(&events)
+        .iter()
+        .filter(|t| t.channel == ch(1))
+        .map(|t| t.utterance.0)
+        .collect();
+    assert_eq!(first, [1, 2, 3, 4, 5], "a channel keeps its order");
+}
+
+#[test]
+fn a_full_queue_drops_from_the_channel_with_the_most() {
+    let (_permit, script) = gated(false);
+    let mut rig = Rig::with_model(&[1, 2], script);
+    rig.source.say(2); // runs
+    rig.until("a running transcription", running);
+    rig.source.say(2); // 2, the oldest that waits
+    for _ in 0..QUEUE_CAPACITY {
+        rig.source.say(1);
+    }
+    rig.until_finished(1);
+    assert_eq!(drops(&rig.seen), [(3, DropReason::QueueFull)]);
+    rig.finish();
+}
+
+#[test]
+fn speech_that_waited_too_long_is_reported_while_another_one_runs() {
+    let (permit, script) = gated(false);
+    let mut rig = Rig::with_model(&[1, 2], script);
+    let mut limited = settings(&[1, 2]);
+    limited.max_wait = Duration::from_millis(1700);
+    rig.source.say(1);
+    rig.until("a running transcription", running);
+    rig.source.say(1);
+    rig.source.say(2);
+    rig.until_waiting(2);
+    // The silence that ended the speech counts: it is part of the delay.
+    let waited = rig.engine.snapshot().queue.oldest_wait_ms;
+    assert!(waited >= 690, "{waited}");
+    let started = Instant::now();
+    rig.engine.apply(limited);
+    // Nobody finishes the running one, and still the others are reported in time.
+    rig.until_finished(2);
+    assert!(started.elapsed() < Duration::from_millis(1700));
+    assert_eq!(
+        drops(&rig.seen),
+        [(2, DropReason::TooLate), (3, DropReason::TooLate)]
+    );
+    let queue = rig.engine.snapshot().queue;
+    assert_eq!(
+        (queue.depth, queue.oldest_wait_ms, queue.dropped),
+        (0, 0, 2)
+    );
+    permit.send(()).unwrap();
+    rig.until_finished(3);
+    // The queue works again.
+    permit.send(()).unwrap();
+    rig.source.say(2);
+    rig.until_finished(4);
+    assert_eq!(texts(&rig.finish()).len(), 2);
+}
+
+#[test]
+fn overload_keeps_the_delay_of_every_message_bounded() {
+    // 0.5 s of speech needs 0.12 s, and 200 utterances arrive at once.
+    let script: Script = Arc::new(|_: &[f32], _: &TranscribeOptions| {
+        std::thread::sleep(Duration::from_millis(120));
+        text("x")
+    });
+    let mut rig = Rig::with_model(&[1, 2, 3, 4], script);
+    let mut limited = settings(&[1, 2, 3, 4]);
+    limited.max_wait = Duration::from_millis(2000);
+    rig.engine.apply(limited);
+    for _ in 0..50 {
+        for channel in 1..=4 {
+            rig.source.say(channel);
+        }
+    }
+    rig.until_finished(200);
+    let events = rig.finish();
+    let (done, lost) = (texts(&events), drops(&events));
+    assert_eq!(done.len() + lost.len(), 200);
+    assert!(!done.is_empty() && !lost.is_empty());
+    // The limit, one transcription, and a slow test machine.
+    let worst = done.iter().map(|t| t.latency_ms).max().unwrap();
+    assert!(worst < 2000 + 120 + 500, "{worst}");
+    for channel in 1..=4 {
+        assert!(done.iter().any(|t| t.channel == ch(channel)));
+    }
+}
+
+#[test]
+fn a_load_goes_before_the_waiting_speech_and_replaces_an_older_load() {
+    let (permit, script) = gated(false);
+    let mut rig = Rig::with_model(&[1], script);
+    for _ in 0..4 {
+        rig.source.say(1);
+    }
+    rig.until("a running transcription", running);
+    rig.until_waiting(3);
+    rig.engine.load_model(spec("slow"));
+    rig.engine.load_model(spec("fast"));
+    for _ in 0..4 {
+        permit.send(()).unwrap();
+    }
+    rig.until_finished(4);
+    let events = rig.finish();
+    let by: Vec<&str> = texts(&events)
+        .iter()
+        .map(|t| t.transcript.text.as_str())
+        .collect();
+    assert_eq!(by, ["m", "fast", "fast", "fast"]);
+    assert!(models(&events).iter().all(|(id, _)| *id != "slow"));
+}
+
+/// Fails with a broken graphics processor. Each load on it gives a transcriber that works for so
+/// many calls as the list says; the processor always works.
+struct Graphics {
+    works_for: Mutex<Vec<usize>>,
+    processor: bool,
+}
+impl TranscriberLoader for Graphics {
+    fn load(&self, spec: &ModelSpec) -> Result<Box<dyn Transcriber>, SttError> {
+        let mut works_for = self.works_for.lock().unwrap();
+        if works_for.is_empty() {
+            return Err(SttError::Backend("no device".into()));
+        }
+        let left = Mutex::new(works_for.remove(0));
+        Ok(Box::new(Mock {
+            id: spec.id.clone(),
+            script: Arc::new(move |_, _| {
+                let mut left = left.lock().unwrap();
+                if *left == 0 {
+                    return Err(SttError::Backend("command buffer failed".into()));
+                }
+                *left -= 1;
+                text("gpu")
+            }),
+            backend: Some(ModelBackend::Gpu),
+        }))
+    }
+    fn load_on_processor(&self, spec: &ModelSpec) -> Result<Box<dyn Transcriber>, SttError> {
+        if !self.processor {
+            return Err(SttError::Engine("out of memory".into()));
+        }
+        Ok(Box::new(Mock {
+            id: spec.id.clone(),
+            script: Arc::new(|_, _| text("cpu")),
+            backend: Some(ModelBackend::Processor),
+        }))
+    }
+}
+fn graphics(works_for: &[usize], processor: bool) -> Graphics {
+    Graphics {
+        works_for: Mutex::new(works_for.to_vec()),
+        processor,
+    }
+}
+fn said(events: &[EngineEvent]) -> Vec<&str> {
+    texts(events)
+        .iter()
+        .map(|t| t.transcript.text.as_str())
+        .collect()
+}
+fn errors(events: &[EngineEvent]) -> Vec<(ModelState, Option<&str>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::Model { state, error, .. } => Some((*state, error.as_deref())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_failed_graphics_processor_is_loaded_again_and_no_speech_is_lost() {
+    use ModelState::*;
+    let mut rig = Rig::with_loader(&[1], graphics(&[1, 100], true));
+    rig.engine.load_model(spec("m"));
+    for _ in 0..3 {
+        rig.source.say(1);
+    }
+    rig.until_finished(3);
+    let snapshot = rig.engine.snapshot();
+    assert_eq!(snapshot.backend, Some(ModelBackend::Gpu));
+    assert_eq!(snapshot.loaded_model.as_deref(), Some("m"));
+    let events = rig.finish();
+    assert_eq!(said(&events), ["gpu", "gpu", "gpu"]);
+    assert_eq!(
+        errors(&events),
+        [
+            (Loading, None),
+            (Ready, None),
+            (Loading, None),
+            (Ready, None)
+        ]
+    );
+}
+
+#[test]
+fn the_processor_takes_over_when_the_graphics_processor_stays_broken() {
+    use ModelState::*;
+    // Broken at once after the second load, or some utterances later, or no second load at all.
+    for (works_for, expected) in [
+        (&[1, 0, 9][..], ["gpu", "cpu", "cpu", "cpu"]),
+        (&[1, 1, 9][..], ["gpu", "gpu", "cpu", "cpu"]),
+        (&[1][..], ["gpu", "cpu", "cpu", "cpu"]),
+    ] {
+        let mut rig = Rig::with_loader(&[1], graphics(works_for, true));
+        rig.engine.load_model(spec("m"));
+        for _ in 0..4 {
+            rig.source.say(1);
+        }
+        rig.until_finished(4);
+        assert_eq!(rig.engine.snapshot().backend, Some(ModelBackend::Processor));
+        let events = rig.finish();
+        assert_eq!(said(&events), expected);
+        assert_eq!(
+            errors(&events).last(),
+            Some(&(Ready, Some("command buffer failed")))
+        );
+    }
+}
+
+#[test]
+fn a_load_without_a_graphics_processor_uses_the_processor_and_says_why() {
+    let mut rig = Rig::with_loader(&[1], graphics(&[], true));
+    rig.engine.load_model(spec("m"));
+    rig.source.say(1);
+    rig.until_finished(1);
+    let events = rig.finish();
+    assert_eq!(said(&events), ["cpu"]);
+    assert_eq!(
+        errors(&events).last(),
+        Some(&(ModelState::Ready, Some("no device")))
+    );
+}
+
+#[test]
+fn when_no_load_works_the_model_is_reported_as_failed() {
+    let mut rig = Rig::with_loader(&[1], graphics(&[0], false));
+    rig.engine.load_model(spec("m"));
+    rig.source.say(1);
+    rig.source.say(1);
+    rig.until_finished(2);
+    let snapshot = rig.engine.snapshot();
+    assert_eq!((snapshot.loaded_model, snapshot.backend), (None, None));
+    let events = rig.finish();
+    assert_eq!(
+        drops(&events),
+        [(1, DropReason::EngineError), (2, DropReason::NoModel)]
+    );
+    assert_eq!(errors(&events).last().unwrap().0, ModelState::Failed);
+}
+
+#[test]
+fn speech_that_was_not_understood_is_delivered_with_an_empty_text() {
+    let script: Script = Arc::new(|_: &[f32], options: &TranscribeOptions| {
+        assert!(options.speech.is_some());
+        Ok(Transcript {
+            unclear: true,
+            ..Transcript::default()
+        })
+    });
+    let mut rig = Rig::with_model(&[1], script);
+    rig.source.say(1);
+    rig.until_finished(1);
+    let events = rig.finish();
+    let done = texts(&events);
+    assert_eq!(done.len(), 1);
+    assert!(done[0].transcript.unclear && done[0].transcript.text.is_empty());
 }
 
 #[test]
@@ -736,11 +1055,16 @@ fn a_file_runs_to_its_end_without_losing_anything() {
             std::thread::sleep(Duration::from_millis(5));
             text("ID")
         }),
+        backend: None,
     };
     run_to_end(
         &frames,
         Box::new(transcriber),
-        &settings(&[1]),
+        // A file is never too late.
+        &EngineSettings {
+            max_wait: Duration::from_millis(1),
+            ..settings(&[1])
+        },
         Detectors::custom(|| Box::new(LevelVad)),
         Arc::new(move |event| sink.lock().unwrap().push(event)),
     )
