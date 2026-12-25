@@ -21,7 +21,7 @@ yet. Do not depend on it in a show.**
 | Where | What is checked |
 |---|---|
 | Linux | The whole path from a recording to the log with the real speech models, the interface, and all automatic tests |
-| Mac in continuous integration (Apple Silicon, virtual audio devices, no person) | Each change is built and tested. The app bundle starts without a window, plays a WAV file, answers on the command line and stops. The [CI runs](https://github.com/armio/opencomm/actions/workflows/ci.yml) show whether that passes at the moment |
+| Mac in continuous integration (Apple Silicon, virtual audio devices, no person) | Each change is built and tested. The app bundle starts without a window, plays a WAV file, answers on the command line and stops. Its window opens for 10 seconds with the demonstration. The [CI runs](https://github.com/armio/opencomm/actions/workflows/ci.yml) show whether that passes at the moment |
 | A real Mac | Nothing yet: no audio interface, Dante Virtual Soundcard, touchscreen, notifications, or speed of the models |
 | Intel Mac | Nothing. `scripts/bundle-macos.sh --universal` exists, but no Intel build has been tried |
 

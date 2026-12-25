@@ -283,7 +283,7 @@ GitHub Actions does this for each change:
 | `scripts/smoke.py` | debug build | the app bundle |
 | Disk image, kept for download | | yes |
 | Tests on virtual audio devices | | yes, two devices of the runner |
-| Window for 10 s | | tried; a failure is shown but does not stop the job |
+| Window for 10 s | | yes, with the demonstration; the picture is an artifact of the run |
 
 The runners have no real audio interface, no touchscreen and no person. What only a real Mac can prove is listed under
 "Status" in the README. The workflow "Speech model on macOS" is started by hand: it downloads the

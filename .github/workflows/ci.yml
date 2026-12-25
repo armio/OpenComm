@@ -118,10 +118,8 @@ jobs:
           retention-days: 30
           compression-level: 0
 
-      # This needs a display with Metal, and nobody knows yet whether the runner has one. For now the
-      # result does not fail the job. Remove continue-on-error once it has passed.
+      # The runner has a display with Metal. The window shows the demonstration, not real audio.
       - name: Open the window for 10 s
-        continue-on-error: true
         timeout-minutes: 3
         run: scripts/smoke.py dist/OpenComm.app/Contents/MacOS/opencomm --window window.png
 
