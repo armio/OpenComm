@@ -1167,3 +1167,257 @@ fn a_session_that_was_not_closed_tells_since_when_the_app_was_not_running() {
     drop(log);
     assert_eq!(home.open(304 + 3 * 60 * 60).interrupted_since(), None);
 }
+
+fn since(id: MessageId) -> TranscriptQuery {
+    TranscriptQuery {
+        since_id: Some(id),
+        ..Default::default()
+    }
+}
+
+/// A client that has the id of a message that was never saved must not wait in silence, and must not
+/// take a new message for one that it has seen.
+#[test]
+fn an_id_that_the_log_jumped_over_was_never_given_out() {
+    const LOST: MessageId = 1_800_000_050;
+    let home = home();
+    write_session(&home, "20270113-080000", 1..=3);
+    // Written by a run without a folder for a while, after the messages up to LOST were lost.
+    write_session(&home, "20270114-080000", LOST + 100..=LOST + 102);
+    let mut log = home.open(0);
+    assert_eq!(add(&mut log, "new", 1).id, LOST + 103);
+    for (id, restarted) in [
+        (0, false),
+        (3, false),
+        (4, true),
+        (LOST, true),
+        (LOST + 98, true),
+        // `last_id` of the run that wrote the file, before its first message.
+        (LOST + 99, false),
+        (LOST + 100, false),
+        (LOST + 103, false),
+        (LOST + 104, true),
+    ] {
+        let reply = query(&log, since(id));
+        assert_eq!(reply.ids_restarted, restarted, "{id}");
+        assert_eq!(reply.messages.is_empty(), restarted || id == LOST + 103);
+        if restarted {
+            assert_eq!(reply.next_since_id, log.last_id());
+        }
+    }
+
+    // The same session goes on, and its ids are known again.
+    drop(log);
+    let log = home.open(2);
+    assert_eq!(log.last_id(), LOST + 103);
+    assert!(log.never_given_out(LOST) && !log.never_given_out(3));
+}
+
+#[test]
+fn ids_in_a_jump_of_this_run_were_never_given_out() {
+    // The log is opened in memory, and its own last id is what a client goes on from.
+    let home = home();
+    write_session(&home, "20270113-080000", 1..=3);
+    let error = SessionLogError::NoMessage(0);
+    let log = SessionLog::open_in_memory(&home.paths, options(&[]), at(0), &error);
+    let last = log.last_id();
+    assert_eq!(last, id_from_time(at(0)));
+    assert!(!log.never_given_out(last) && !log.never_given_out(3));
+    assert!(log.never_given_out(4) && log.never_given_out(last - 1));
+
+    // The disk fills up while the app runs.
+    let mut log = home.open(0);
+    let path = home.file(&log, "jsonl");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let lost = log.append(speech(1, "SM", "lost", 3)).message.id;
+    assert!(log.never_given_out(4) && log.never_given_out(lost - 2));
+    assert!(!log.never_given_out(3) && !log.never_given_out(lost));
+
+    // Counting goes on after a damaged line and a deleted session: those ids were given out.
+    let home = self::home();
+    write_session(&home, "20270113-080000", 1..=3);
+    write_session(&home, "20270114-080000", 40..=43);
+    let log = home.open(0);
+    assert!(!log.never_given_out(20));
+    assert_eq!(ids(&query(&log, since(20)).messages), [40, 41, 42, 43]);
+}
+
+/// Switched on in the middle of a show, or emptied by a crash or a person.
+#[test]
+fn a_new_text_file_holds_the_whole_session() {
+    let home = home();
+    let mut log = home.open(0);
+    add(&mut log, "one", 1);
+    add(&mut log, "two", 2);
+    let formats = [LogFormat::Jsonl, LogFormat::Txt, LogFormat::Srt];
+    log.set_formats(formats.to_vec());
+    add(&mut log, "three", 3);
+    let matches = |log: &SessionLog, format, extension| {
+        let live = fs::read_to_string(home.file(log, extension)).unwrap();
+        assert_eq!(live, export(log, format));
+    };
+    matches(&log, ExportFormat::Txt, "txt");
+    matches(&log, ExportFormat::Srt, "srt");
+
+    // Switched off for a message.
+    log.set_formats(vec![LogFormat::Jsonl]);
+    add(&mut log, "four", 4);
+    log.set_formats(formats.to_vec());
+    add(&mut log, "five", 5);
+    matches(&log, ExportFormat::Txt, "txt");
+    drop(log);
+
+    for (content, now) in [("", 6), ("header", 8)] {
+        let mut log = SessionLog::open(&home.paths, options(&formats), at(now)).unwrap();
+        let header = TextFormat::Txt.header(log.current());
+        let content = if content.is_empty() { "" } else { &header };
+        fs::write(home.file(&log, "txt"), content).unwrap();
+        fs::remove_file(home.file(&log, "srt")).unwrap();
+        add(&mut log, "after a crash", now);
+        add(&mut log, "and on", now + 1);
+        matches(&log, ExportFormat::Txt, "txt");
+        matches(&log, ExportFormat::Srt, "srt");
+    }
+}
+
+#[test]
+fn the_newest_messages_of_a_session_come_in_one_answer() {
+    let home = home();
+    write_session(&home, "20270113-080000", 1..=3);
+    let more = RECENT_MESSAGES as u64 + 10;
+    write_session(&home, "20270115-080000", 4..=3 + more);
+    let mut log = home.open(more as i64);
+    let new = add(&mut log, "new", more as i64);
+    assert_eq!(new.id, more + 4);
+
+    // From memory.
+    assert!(!log.reader().needs_disk(Some(100)));
+    let reply = log.reader().newest(Some(100)).unwrap();
+    assert_eq!(
+        ids(&reply.messages),
+        (more - 95..=more + 4).collect::<Vec<_>>()
+    );
+    // All of this session and nothing of the one before, also what is not saved yet.
+    let path = home.file(&log, "jsonl");
+    let aside = home.paths.config_dir.join("aside");
+    fs::rename(&path, &aside).unwrap();
+    fs::create_dir(&path).unwrap();
+    let unsaved = log.append(speech(1, "SM", "unsaved", 1)).message.id;
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&aside, &path).unwrap();
+    let reader = log.reader();
+    assert!(reader.needs_disk(None));
+    let reply = reader.newest(None).unwrap();
+    assert_eq!(
+        ids(&reply.messages),
+        (4..=more + 4).chain([unsaved]).collect::<Vec<_>>()
+    );
+    assert_eq!((reply.next_since_id, reply.has_more), (unsaved, false));
+    assert_eq!(reply.session_id, log.current().id);
+}
+
+#[test]
+fn the_last_messages_with_a_keyword_come_from_old_sessions_too() {
+    let home = home();
+    let mut log = home.open(0);
+    let mut mention = |text: &str, sender: &str, keyword: bool, seconds| {
+        let mut new = speech(1, sender, text, seconds);
+        if keyword {
+            let keyword = "audio".to_owned();
+            new.keywords = vec![KeywordHit {
+                keyword,
+                start: 0,
+                end: 5,
+            }];
+        }
+        let id = log.append(new).message.id;
+        if seconds % 10 == 0 {
+            log.start_session(None, at(seconds)).unwrap();
+        }
+        id
+    };
+    let first = mention("audio one", "SM", true, 1);
+    mention("nothing", "SM", false, 10);
+    let second = mention("audio two", "Light \"FOH\"", true, 11);
+    let third = mention("audio three", "SM", true, 20);
+    drop(log);
+    write_session(&home, "20270116-080000", 5..=RECENT_MESSAGES as u64 + 20);
+    let mut log = home.open(90_000);
+    let keywords = |limit| TranscriptQuery {
+        keywords_only: true,
+        limit: Some(limit),
+        ..Default::default()
+    };
+    assert_eq!(ids(&query(&log, keywords(2)).messages), [second, third]);
+    assert_eq!(
+        ids(&query(&log, keywords(9)).messages),
+        [first, second, third]
+    );
+    let mut new = speech(1, "SM", "audio four", 90_001);
+    new.keywords = vec![KeywordHit {
+        keyword: "audio".into(),
+        start: 0,
+        end: 5,
+    }];
+    let fourth = log.append(new).message.id;
+    assert!(!log.prepare_query(&keywords(1), |_| None).needs_disk());
+    assert_eq!(
+        ids(&query(&log, keywords(3)).messages),
+        [second, third, fourth]
+    );
+    let from_start = TranscriptQuery {
+        since_id: Some(first),
+        ..keywords(1)
+    };
+    let reply = query(&log, from_start);
+    assert_eq!((ids(&reply.messages), reply.has_more), (vec![second], true));
+
+    // A name that nobody has or had is told, and one from an old session is no mistake.
+    let named = |name: &str| TranscriptQuery {
+        channels: vec![ChannelSelector::Name(name.into())],
+        ..keywords(9)
+    };
+    let reply = query(&log, named("light \"foh\""));
+    assert_eq!(
+        (ids(&reply.messages), reply.warnings),
+        (vec![second], vec![])
+    );
+    let reply = query(&log, named("Lihgt"));
+    assert!(reply.messages.is_empty());
+    assert_eq!(reply.warnings.len(), 1);
+    assert!(
+        reply.warnings[0].contains("\"Lihgt\""),
+        "{:?}",
+        reply.warnings
+    );
+    assert!(query(&log, named("OpenComm")).warnings.is_empty());
+    // A channel in the configuration that said nothing yet.
+    let reply = log.query(&named("Video"), |_| Some(channel(7)));
+    assert!(reply.warnings.is_empty());
+}
+
+/// Files of older versions do not say it, and the limits may change.
+#[test]
+fn late_messages_are_late_when_they_are_read_again() {
+    let home = home();
+    let mut log = home.open(0);
+    let mut new = speech(1, "SM", "late", 1);
+    new.latency_ms = Some(9000);
+    assert!(log.append(new).message.late);
+    add(&mut log, "in time", 2);
+    let path = home.file(&log, "jsonl");
+    drop(log);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches(",\"late\":true").count(), 1);
+    fs::write(&path, text.replace(",\"late\":true", "")).unwrap();
+    let mut log = home.open(3);
+    let late: Vec<bool> = query(&log, since(0))
+        .messages
+        .iter()
+        .map(|m| m.late)
+        .collect();
+    assert_eq!(late, [true, false]);
+    assert!(log.set_flagged(1, true).unwrap().late);
+    assert!(export(&log, ExportFormat::Json).contains("\"late\": true"));
+}

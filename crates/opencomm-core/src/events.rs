@@ -30,7 +30,8 @@ pub enum CaptureEvent {
     /// Sent on every change of the status, including each new `reason`.
     State(CaptureStatus),
     /// The device is not there although capture is wanted: it disappeared, stopped sending audio,
-    /// its driver does not answer, or it could not be opened within 10 s after `start`. A device that
+    /// its driver does not answer, or it could not be opened in the time that
+    /// [`CaptureControl::start`](crate::traits::CaptureControl::start) allows. A device that
     /// is slow but has not failed is only `CaptureStatus::slow` before that. Followed by `State` with
     /// `Reconnecting` and the same `failure`.
     ///
@@ -284,6 +285,12 @@ pub enum AppEvent {
     /// `config.toml` was edited and is invalid; the active configuration stays. Empty when the file
     /// is valid again.
     ConfigInvalid(Vec<ConfigIssue>),
+    /// `Status::config_unused` or `Status::config_only_defaults` changed. Comes after the
+    /// `ConfigInvalid` or `ConfigChanged` of the same moment.
+    ConfigFileState {
+        unused: Vec<ConfigIssue>,
+        only_defaults: bool,
+    },
     SessionChanged(SessionMeta),
     UnreadChanged(u32),
     Alert(Alert),

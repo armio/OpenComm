@@ -1,0 +1,550 @@
+# Sentences and the keywords that must be found in them, for the test `keywords_are_found_in_calls`.
+# One in each line: the keywords with ";" between them, the sentence, and the hits in the order of the
+# text, or "-" for none. A keyword that is not in the sentence can still be configured, and that counts:
+# "cue four two" is Q42 when there is a Q42, and Q4 when there is none.
+
+# --- Numbers and cues in every form ---
+Q42|cue 42|Q42
+Q42|cue four two|Q42
+Q42|Q cuarenta y dos|Q42
+Q42|cue número cuarenta y dos|Q42
+Q42|Cue number 42, go.|Q42
+Q42|cue forty-two point five|-
+Q42|cue 42.5|-
+Q42|cue 142|-
+Q42|cue 42 segundos|-
+Q42|en 42 minutos|-
+Q42|cue cuatrocientos veinte|-
+Q42|cue 420|-
+Q42|pie 4 2|Q42
+Q42|pie cuarenta y dos|Q42
+Q42|Standby para el pie 42.|Q42
+Q42|el año 1942|-
+Q42|son las 4 y 42|-
+Q42|A las 7:42 empezamos|-
+Q42|channel 42 is dead|-
+Q42|canal cuarenta y dos no suena|-
+Q42|cue a cuarenta y dos|-
+Q42|Q-42, go|Q42
+Q42|Q 42 go|Q42
+Q42|cue 42 go|Q42
+Q42|cue 42 a tu señal|Q42
+Q42|cue cuarenta y dos ya|Q42
+Q42|cue 42 y 43|Q42
+Q42|cues 42 and 43|Q42
+Q42|cues 42 to 45|Q42
+Q42|cue 41 and 42|-
+Q42|LX cue 42|Q42
+Q42|LXQ42|Q42
+Q42|LX Q forty two go|Q42
+Q42|sound cue 42 in one minute|Q42
+Q42|cue 42 in 2 minutes|Q42
+Q42|cue 42 en dos minutos|Q42
+Q42|cue 42 two minutes|Q42
+Q42|cue cuarenta y dos dos minutos|Q42
+Q42|cue 42, dos minutos|Q42
+Q42|cue 42 five seconds|Q42
+Q42|cue forty two two minutes|Q42
+Q42|cue 42 of the second act|Q42
+Q42|cue 42 more light|Q42
+Q42|cue 42, more light|Q42
+Q42|cue 42 one more time|Q42
+Q42|cue 42 otra vez|Q42
+Q42|cue 42 a la una|Q42
+Q42|cue 42 three two one go|Q42
+Q42|cue 42 tres dos uno go|Q42
+Q42|cue forty two three two one go|Q42
+Q42|cue cuarenta y dos tres dos uno dale|Q42
+Q42|cue 42 5 4 3 2 1|Q42
+Q42|cue 42 A|Q42
+Q42|cue 42a|-
+Q42|cue 42 punto cinco|-
+Q42|cue cuarenta y dos coma cinco|-
+Q42|cue cuarenta y dos y medio|-
+Q42|cue 42 point|Q42
+Q42|cue 42 punto|Q42
+Q42|cue 42. Point the light at him.|Q42
+Q42|queue 42|Q42
+Q42|kiu 42|-
+Q42|cu 42|-
+Q42|Cue cuarentaidós|-
+Q42|cue cuarentidos|-
+Q42|cue 4-2|Q42
+Q42|cue 4, 2|-
+Q42|cue 42nd|-
+Q42|the 42nd cue|-
+Q42|go cue forty two standby cue forty three|Q42
+Q42|cue 42 43 44|Q42
+Q42|cue cuarenta dos|Q42
+Q42|cue 40 2|-
+Q42|cue forty, two people waiting|-
+Q42|cue 42 hours|-
+Q42|cue 42 times|-
+Q42|cue 42 veces|-
+Q42|cue 42 metros|Q42
+Q42|cue 42 grados|Q42
+Q42|cue 42 percent|Q42
+Q42|42|-
+Q42|el cue que sigue es el 42|-
+Q42|the next cue is 42|-
+Q42|cue is 42|-
+Q42|cue: 42|Q42
+Q42|Cue. 42.|Q42
+Q42|cue twenty one forty two|-
+Q42|cue one forty two|-
+Q42|cue ciento cuarenta y dos|-
+Q42|cue uno cuarenta y dos|-
+Q42|cue mil cuarenta y dos|-
+Q42|cue one hundred forty two|-
+Q42|cue one hundred and forty-two|-
+Q42|cue 42 hundred|-
+Q42|cue 1,042|-
+Q42|cue 42,000|-
+Q42|cue 042|Q42
+Q42|cue no. 42|Q42
+Q42|cue núm. 42|Q42
+Q42|cue #42|Q42
+Q42|cue el 42|-
+Q42|me duele el pie, 42 personas|-
+Q42|estoy al pie 42 minutos|-
+Q42|calza un pie 42|Q42
+Q42|pie 42 de zapato|Q42
+Q120|cue one twenty|Q120
+Q120|cue uno veinte|Q120
+Q120|cue ciento veinte|Q120
+Q120|cue one hundred twenty|Q120
+Q120|cue one two zero|Q120
+Q120|cue one two oh|Q120
+Q120|cue 1 20|Q120
+Q120|cue 120|Q120
+Q120|cue one twenty one|-
+Q120|cue one twenty point five|-
+Q1|cue one twenty|Q1
+Q1|cue uno veinte|Q1
+Q1|give the cue one more time|-
+Q1|cue one, go|Q1
+Q1|cue one go|Q1
+Q1|cue 1 go|Q1
+Q1|cue uno dale|Q1
+Q1|cue one two three go|Q1
+Q1|cue 1, 2 and 3|Q1
+Q1|cue 1, 2|Q1
+Q1|cue one, two, three|Q1
+Q1|cue uno, dos y tres|Q1
+Q1|cue one in five|Q1
+Q1|cue one in 5 minutes|Q1
+Q1|cue one at a time|Q1
+Q1|cue one of the dancers|Q1
+Q1|cue one second|-
+Q1|cue one stand by cue two stand by|Q1
+Q1|cue one, thirty seconds|Q1
+Q1|cue one thirty seconds|Q1
+Q1|cue 1 30 seconds|Q1
+Q1|cue one five minutes|Q1
+Q1|cue uno cinco minutos|Q1
+Q1|cue uno en cinco|Q1
+Q1|cue one a|Q1
+Q1|cue 1 A|Q1
+Q1|cue 1.5|-
+Q1|cue one point five|-
+Q1|cue one and a half|-
+Q1|cue uno y dos|Q1
+Q1|cue one and two|Q1
+Q1|cues one and two|Q1
+Q1|cues one through five|Q1
+Q2|cue dos veces|-
+Q2|Repite el cue dos veces|-
+Q2|pon el soporte al pie dos segundos|-
+Q2|cue two people|-
+Q2|cue two guitars|Q2
+Q2|cue two more|-
+Q2|cue dos personas|-
+Q2|dale pie dos compases antes|-
+Q2|cue two bars before|-
+Q2|cue two beats early|-
+Q2|the cue two pages later|Q2
+Q2|el cue dos páginas después|Q2
+Q5|dame el pie cinco minutos antes|-
+Q5|cue five, five minutes|Q5
+Q5|cue five five minutes|Q5
+Q5|cue cinco en cinco minutos|Q5
+Q5|pie cinco|Q5
+Q5|cue 5 at 5|Q5
+Q10|cue ten|Q10
+Q10|cue diez|Q10
+Q10|cue one zero|Q10
+Q10|cue uno cero|Q10
+Q10|cue ten go in ten seconds|Q10
+Q10|cue diez diez segundos|Q10
+Q10|cue ten fifteen|Q10
+Q10|cue 10 15|Q10
+Q10|a las diez|-
+Q21|cue veintiuno|Q21
+Q21|cue veintiún|-
+Q21|cue veinte y uno|Q21
+Q21|cue twenty one go|Q21
+Q21|cue two one|Q21
+Q21|cue dos uno|Q21
+Q100|cue one hundred|Q100
+Q100|cue a hundred|Q100
+Q100|cue cien|Q100
+Q100|cue one oh oh|Q100
+Q101|cue one oh one|Q101
+Q101|cue ciento uno|Q101
+Q101|cue ciento un|-
+Q105|cue one o five|Q105
+Q105|cue one-oh-five|Q105
+Q105|cue uno cero cinco|Q105
+Q200|cue doscientos|Q200
+Q200|cue two hundred|Q200
+Q17|LX Q seventeen|Q17
+Q17|cue dieciséis y diecisiete|-
+Q17|cue diez y siete|-
+Q16|cue diez y seis|-
+Q1500|cue fifteen hundred|Q1500
+Q1500|cue mil quinientos|Q1500
+Q1500|cue one five zero zero|Q1500
+Q1015|cue mil quince|Q1015
+Q2024|cue twenty twenty-four|Q2024
+Q1|cue 1|Q1
+Q42.5|cue 42.5|Q42.5
+Q42.5|cue forty-two point five|Q42.5
+Q42.5|cue cuarenta y dos y medio|Q42.5
+Q42.5|cue 42,5|Q42.5
+Q42.5|cue 42|-
+Q42.5|cue 42.50|Q42.5
+CH12|CH twelve|CH12
+CH12|channel 12|-
+CH12|ch 12 is hot|CH12
+CH1|CH 1 2|CH1
+mic 1|mic 1 2|mic 1
+mic 1|mic 1, 2|mic 1
+mic 1|mic 1 is dead|mic 1
+mic 1|mic one two check|mic 1
+mic 1|micro 1|-
+mic 1|mic 12|-
+mic 1|mic one, check|mic 1
+mic 1|mic one one two|mic 1
+mic 1|check mic one two one two|mic 1
+Q42;Q420|cue four twenty|Q420
+Q42;Q420|cue cuatro veinte|Q420
+standby|stand by|standby
+standby|Ya están prevenidos los de seguridad|standby
+standby|Atento, que viene el cliente.|standby
+standby|I stand by what I said|standby
+standby|Put the stand by the drum riser|standby
+standby|Prevenidos con el telón|standby
+Q42|sesión de 42 cue points|-
+Q42|dos veces el cue 42|Q42
+Q42|cue 42 dos veces|Q42
+Q42|run cue 42 two more times|Q42
+Q42|cue cuarenta y dos una vez más|Q42
+Q42|stand by cue 42 thirty seconds|Q42
+Q42|cue forty two thirty seconds|Q42
+Q42|cue cuarenta y dos treinta segundos|Q42
+Q42|cue forty-two in thirty|Q42
+Q42|cue 42 at bar 16|Q42
+Q42|cue 42 9 seconds|Q42
+Q42|cue 42 10 seconds|Q42
+Q42|cue 42 20 minutos|Q42
+Q5|Cue 5, 3, 2, 1, go.|Q5
+Q5|Cue 5 in 3 2 1 go|Q5
+Q5|cue five three two one go|Q5
+Q5|cue 5 3 2 1 go|Q5
+Q5|cue cinco tres dos uno dale|Q5
+Q12|cue 12 3 2 1 go|Q12
+Q12|cue twelve three two one go|Q12
+Q12|cue doce tres dos uno|Q12
+Q12|cue 12, go. Cue 13, standby.|Q12
+Q5|cue five ten seconds|Q5
+Q5|cue five twenty seconds|Q5
+Q5|cue 5 20 seconds|Q5
+Q5|cue cinco veinte segundos|Q5
+Q5|cue 5 at 20|Q5
+Q5|cue 5 1 minute|Q5
+Q5|cue five one minute|Q5
+Q5|cue five one more time|Q5
+Q5|cue five six and seven|Q5
+Q5|cue five six|Q5
+Q5|cue 5 6 7|Q5
+Q7|cue siete ocho y nueve|Q7
+Q15|cue fifteen sixteen|Q15
+Q15|cue quince dieciséis|Q15
+Q15|cue 15 16|Q15
+Q15|cue fifteen sixteen and seventeen|Q15
+Q3|cue three four measures|Q3
+Q3|cue tres cuatro compases|Q3
+Q3|Cue three. Four people on stage.|Q3
+Q3|cue three two people waiting|Q3
+Q3|cue tres dos personas|Q3
+Q3|cue three one minute|Q3
+Q3|cue three one minute warning|Q3
+Q42|cue 42 second time|Q42
+Q42|cue 42 segundo acto|Q42
+Q1|cue one second verse|Q1
+Q1|cue uno segundo acto|Q1
+Q1|cue one time out|Q1
+Q1|cue one hour call|Q1
+Q10|cue 10 more or less|Q10
+Q10|cue 10 more smoke|Q10
+Q10|cue 10 of act two|Q10
+Q10|cue ten of the first act|Q10
+Q4|cue 4 hundred|-
+Q4|cue 4th|-
+Q42|cue cuarenta y dos y cuarenta y tres|Q42
+Q42|cue forty-two and forty-three|Q42
+Q43|cue forty-two and forty-three|-
+Q42|cue 42 and a half|-
+Q4|cue four and a half|-
+Q4|cue four half|Q4
+Q4|cue 4 and 5|Q4
+Q4|cue four or five|Q4
+Q4|cue cuatro o cinco|Q4
+Q4|cue four to five|Q4
+Q42|cue 42 punto y aparte|Q42
+Q42|cue 42 coma dale|Q42
+Q42|cue 42 con 5|Q42
+Q42|cue 42/43|Q42
+Q42|cue 42-43|Q42
+Q42|cue 42:30|Q42
+Q42|cue 42-A|Q42
+Q42|cue 42.A|Q42
+Q42|cue 42.|Q42
+Q42|cue 42. 5 minutes|Q42
+Q42|cue 42.. go|Q42
+Q42|cue 42?|Q42
+Q42|¿cue 42?|Q42
+Q42|cue 42...go|Q42
+Q42|Cue forty. Two more.|-
+Q40|Cue forty. Two more.|Q40
+Q40|cue forty, two minutes|Q40
+Q40|cue forty two minutes|-
+Q42|cue forty two minutes|-
+Q42|cue 42 minutes|-
+Q42|cue 42 times two|-
+Q42|sesenta y dos cue 42|Q42
+Q42|cue cero cuarenta y dos|Q42
+Q42|cue 4 two|Q42
+Q42|Q four two go|Q42
+Q42|cue four-two|Q42
+Q42|cue cuatro-dos|Q42
+Q42|cue cuatro, dos|-
+Q4|cue cuatro, dos personas|Q4
+Q42|Cue 4 dos|Q42
+Q4|cue four two two|Q4
+Q42|cue four two two|Q42
+Q422|cue four two two|Q422
+Q42|cue número cuatro dos|Q42
+Q42|el cue número 42 está listo|Q42
+Q42|cue numero 42 y medio|-
+Q42|cue 42 y media luz|Q42
+Q42|cue cuarenta y dos y media luz arriba|Q42
+Q42|cue 42 punto dos|-
+Q42.2|cue 42 punto dos|Q42.2
+Q1942|cue mil novecientos cuarenta y dos|Q1942
+Q1|Cue one oh yes|Q1
+Q1|cue one oh no wait|Q1
+Q1|cue one oh|Q1
+standby 42|standby 42|standby 42
+act 1|act one two minutes|act 1
+act 1|act one scene two|act 1
+act 1|act 1 2|act 1
+FOH|F O H|FOH
+RF 5|rf 5 6|RF 5
+canal 3|canal 3 4 y 5|canal 3
+canal 3|canal tres cuatro y cinco|canal 3
+canal 3|canal 3 dos veces|canal 3
+canal 3|canal tres dos veces|canal 3
+track 4|track 4 of 10|track 4
+track 4|track four more bass|track 4
+
+# --- Countdowns, english ---
+Q5;Q53|cue five three two one go|Q5
+Q5|Q five three two one go.|Q5
+Q5|Standby cue five. Five four three two one go.|Q5
+Q5|cue five five four three two one go|Q5
+Q5;Q54|cue 5 4 3 2 1 go|Q5
+Q8|cue eight three two one|Q8
+Q3|cue three two one go|Q3
+Q3;Q321|cue three two one go|Q3
+Q321|cue three two one|Q321
+Q421|LX cue four two one, go|Q421
+Q4;Q421|cue four two one go|Q4
+Q2;Q21|cue two one|Q21
+Q2|cue two one go|Q2
+Q42|cue four two three two one go|Q42
+Q4;Q42|cue four two three two one go|Q42
+Q42;Q4232|cue four two three two one|Q42
+Q105|cue one oh five three two one go|Q105
+Q12;Q1211|cue twelve eleven ten nine eight seven six five four three two one|Q12
+Q117|cue one seventeen three two one go|Q117
+Q4.5|cue four point five three two one go|Q4.5
+Q4.5|cue 4.5 3 2 1 go|Q4.5
+Q4;Q4.5|cue four point five|Q4.5
+Q4|cue four point five|-
+Q5|and cue five in five four three two one|Q5
+Q10|cue ten three two one go|Q10
+Q10|cue ten nine eight seven|Q10
+Q40|cue forty three two one go|-
+Q43|cue forty three two one go|Q43
+Q5|cue five, three, two, one, go|Q5
+Q5|cue 5... 3... 2... 1... go|Q5
+
+# --- Countdowns, spanish and mixed ---
+Q7|cue siete tres dos uno va|Q7
+Q7;Q73|pie siete tres dos uno, va|Q7
+Q15|cue quince tres dos uno dale|Q15
+Q32|cue treinta y dos tres dos uno|Q32
+Q9|standby cue nueve, tres dos uno go|Q9
+Q9|Prevenidos con el cue nueve cinco cuatro tres dos uno ya|Q9
+Q12|luces cue doce three two one go|Q12
+Q8|cue 8 cinco cuatro tres dos uno|Q8
+Q102|cue ciento dos tres dos uno|Q102
+Q6.5|cue seis y medio tres dos uno|Q6.5
+
+# --- Lists of cues ---
+Q14|standby cues fourteen fifteen and sixteen|Q14
+Q14|LX cue fourteen fifteen|Q14
+Q14;Q15|cues 14 and 15 go|Q14;Q15
+Q42;Q43|Standby on cues forty two and forty three|Q42;Q43
+Q42;Q43|prevenidos cues cuarenta y dos y cuarenta y tres|Q42;Q43
+Q42;Q43;Q44|cues 42, 43 and 44|Q42;Q43;Q44
+Q42;Q43;Q3|cues 42 and 43, 3, 2, 1, go|Q42;Q43
+Q5|cues 42 and 5 minutes to go|-
+Q3|cues 42, 3, 2, 1, go|-
+Q43|cue 42 and 43 people|-
+Q6|cue six seven and eight are together|Q6
+Q6;Q67|cue six seven|Q67
+Q20|cue twenty twenty one go|Q20
+Q30|cue treinta treinta y uno|Q30
+Q56|cue 5 6|Q56
+Q5;Q9|cue five go cue nine standby|Q5;Q9
+
+# --- Numbers beside times and counts ---
+Q3;Q32|cue three two minutes|Q3
+Q32|cue three two minutes|-
+Q3;Q31|cue three one minute|Q3
+Q3|standby cue three one minute please|Q3
+Q31;Q3|cue three one second|Q3
+Q7|Q7 20 minutes|Q7
+Q7|cue seven thirty seconds to go|Q7
+Q7;Q730|cue seven thirty|Q730
+Q7;Q730|cue seven thirty seconds|Q7
+Q4;Q42|cue four two two minutes|Q42
+Q4|cue four two and a half minutes|Q4
+Q5|cue 5 2.5 minutes|Q5
+Q4|cue 4 8 bars|Q4
+Q4|cue four eight bars|Q4
+Q4|cue cuatro ocho compases|Q4
+Q4|cue cuatro dieciséis tiempos|Q4
+Q8|give me the cue eight bars before the chorus|-
+Q8|dame el cue ocho compases antes|-
+Q16|cue 16 beats out|-
+Q6|cue six four beats later|Q6
+Q3|repite el cue tres veces|-
+Q3|cue tres dos veces|Q3
+Q3|cue tres una vez más|Q3
+Q9|cue nine one more time|Q9
+Q9|cue nueve otra vez|Q9
+Q1|cue one one more time|Q1
+Q1|run the cue one more time please|-
+Q2|run the cue two more times|-
+Q2|cue two of them are missing|-
+Q2|faltan en el cue dos de ellos|-
+Q2|cue dos de la segunda parte|Q2
+Q2|cue two of act one|Q2
+Q1|cue 1 of 3|-
+Q1|cue uno de tres|-
+Q42|cue 42 de la segunda canción|Q42
+Q42|cue 42 más luz en el centro|Q42
+Q42|cue 42 más humo|Q42
+Q42|cue 42 more haze please|Q42
+Q3|cue three more blue|Q3
+Q3|cue three more people on stage left|Q3
+Q3|cue tres más despacio|Q3
+Q1|cue one second.|-
+Q1|cue one second, please|-
+Q1|cue one second chorus go|Q1
+Q1|cue uno segundo coro|Q1
+Q1|cue uno segundo|-
+Q1|cue one minute|-
+Q1|cue one bar|-
+Q2|cue two second verse|Q2
+Q30|cue 30 people in the wings|-
+Q30|Cue 30. People in the wings|Q30
+Q4|LXQ4 two people on stage|Q4
+Q4|Q4 2 minutes|Q4
+Q4|Q4 Two people on stage.|Q4
+Q4|pie cuatro dos personas en escena|Q4
+Q12|cue twelve five minutes everybody|Q12
+Q42|cue 42 30 segundos|Q42
+Q100|cue one hundred ten seconds|-
+Q100|cue one hundred, ten seconds|Q100
+
+# --- Standbys and ends of a clause ---
+Q17|standby LX cue seventeen.|Q17
+standby;Q17|Standby cue 17|standby;Q17
+standby;Q17|atentos, cue diecisiete|standby;Q17
+Q17|sound cue seventeen standing by|Q17
+Q42|that was cue four two.|Q42
+Q42|Was that the cue? 42 people are waiting|-
+Q4|LX four, sound cue four. Go.|Q4
+Q4|on my cue, four, three, two, one|Q4
+
+# --- Number words ---
+Q42|cue number 42|Q42
+Q42|cue no. 42 go|Q42
+Q42|cue número 42 dale|Q42
+Q42|no, not the cue. No. 42 is dead|-
+Q42|cue no 42|-
+Q100|LX cue a hundred go|Q100
+Q105|cue a hundred and five|Q105
+Q100|the cue a hundred people wait for|-
+Q105|cue one oh five go|Q105
+Q4|cue 4 o 5|Q4
+Q4;Q405|cue cuatro o cinco|Q4
+Q42|cue 4-2 go|Q42
+
+# --- Channels, mics and other words before a number ---
+CH5|CH five three two one check|CH5
+CH12|CH 12 13 and 14|CH12
+CH12;CH1|CH one two is dead|CH12
+mic 3|mic three two one two|mic 3
+canal 7|canal siete ocho y nueve abiertos|canal 7
+canal 7|canal 7 dos minutos|canal 7
+act 2|act two one minute|act 2
+A2|sube a 2 3 decibeles|-
+A2|A2 3 minutes|A2
+RF 5|RF five six are dropping|RF 5
+Q42|42 3 2 1|-
+Q1|cue 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1|-
+Q5|cue 5 4 3 2|Q5
+Q5|cue five six hundred|Q5
+Q2|cue two thousand people|-
+Q2|cue two, thousand people|Q2
+Q42;Q42.5|cue 42 y media dale|Q42.5
+Q42|cue cuarenta y dos y media.|-
+Q42|cue 42 coma media luz|Q42
+43|cues 42 and 43|43
+Q4;Q4.5|cue four point five two minutes|Q4.5
+Q5|cue one o five|-
+
+# --- A cue and its countdown written as one number ---
+Q5|Q5321 go.|Q5
+Q5|Cue 5321 dale.|Q5
+Q42|Q42321 go.|Q42
+Q42|cue number 42321 go|Q42
+Q5|cue 54321 go|Q5
+Q5;Q5321|Q5321 go.|Q5321
+Q5321;Q5|Q5321 go.|Q5321
+Q5;Q53|Q5321 go.|Q5
+Q4|cue 421|-
+Q3|cue 321|-
+Q42|cue 4221|-
+Q5|cue 5321.5|-
+Q5|cue 5321 people|-
+Q5|cue 53210|-
+Q5|cue 15321|-
+CH5|CH 5321|-
+CH5|CH5321|-
+act 5|act 5321|-

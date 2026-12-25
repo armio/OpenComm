@@ -194,6 +194,12 @@ pub enum SystemMarker {
     /// it now. Nothing was heard in between. `time` is the new start and `duration_ms` is how long
     /// the app was not running, exact to a few seconds.
     AppNotRunning,
+    /// Nothing is transcribed from here on: capture is wanted, but no channel is enabled. One when that
+    /// begins, also when capture starts like this.
+    NoChannelOn,
+    /// Capture is wanted and a channel is enabled again after NoChannelOn. `duration_ms` is how long no
+    /// channel was enabled.
+    ChannelOn,
 }
 
 /// Why audio or speech gave no text. The UI shows a translated text for each.
@@ -287,6 +293,12 @@ pub struct Message {
     /// is worse than a doubtful one. Such a hit is doubtful too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unclear: bool,
+    /// The text came late: more than 8 s after the last word, or more than 12 s after the first one. An
+    /// old call is no new call, so do not act on it as if it was just said. Left out when false.
+    // Always the result of `is_late`: `into_message` sets it, and so does everything that reads a
+    // session file, whatever the file says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late: bool,
 }
 
 impl Message {
@@ -306,7 +318,7 @@ impl Message {
 
     /// The text came more than [`LATE_AFTER_MS`] after the last word, or more than
     /// [`LATE_AFTER_FIRST_WORD_MS`] after the first one. The UI shows a tag, so that nobody takes an
-    /// old call for a new one.
+    /// old call for a new one, and agents read the same in `late`.
     pub fn is_late(&self) -> bool {
         self.latency_ms.is_some_and(|ms| {
             let first_word = self.duration_ms.saturating_add(ms);
@@ -353,7 +365,7 @@ impl NewMessage {
     }
 
     pub fn into_message(self, id: MessageId, session_id: SessionId) -> Message {
-        Message {
+        let mut message = Message {
             id,
             session_id,
             time: self.time,
@@ -370,7 +382,10 @@ impl NewMessage {
             flagged: false,
             continued: self.continued,
             unclear: self.unclear,
-        }
+            late: false,
+        };
+        message.late = message.is_late();
+        message
     }
 }
 
@@ -427,6 +442,27 @@ mod tests {
         assert!(!message.is_late());
         message.duration_ms = 11_500;
         assert!(message.is_late());
+    }
+
+    /// Agents have no other way to see that a call is old without knowing the two limits.
+    #[test]
+    fn agents_read_the_same_as_the_tag_in_the_window() {
+        for (duration_ms, latency_ms, late) in [
+            (1000, Some(LATE_AFTER_MS), false),
+            (1000, Some(LATE_AFTER_MS + 1), true),
+            (9600, Some(2341), false),
+            (11_500, Some(2341), true),
+            (60_000, None, false),
+        ] {
+            let mut new = NewMessage::system(SystemMarker::CaptureStarted, Utc::now(), "go");
+            new.kind = MessageKind::Speech;
+            new.duration_ms = duration_ms;
+            new.latency_ms = latency_ms;
+            let message = new.into_message(1, SessionId::from_time(Utc::now(), 1));
+            assert_eq!(message.late, late, "{duration_ms} {latency_ms:?}");
+            let json = serde_json::to_value(&message).unwrap();
+            assert_eq!(json.get("late").is_some(), late);
+        }
     }
 
     #[test]

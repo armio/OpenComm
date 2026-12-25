@@ -32,6 +32,8 @@ struct Token {
     joined_by: Option<char>,
     /// The first word, or a punctuation mark such as `.` or `,` is before it.
     starts_clause: bool,
+    /// Only a comma, with or without spaces, is before it.
+    after_comma: bool,
 }
 
 impl Token {
@@ -75,6 +77,7 @@ fn tokens(text: &str) -> Vec<Token> {
                 joined_by,
                 starts_clause: tokens.is_empty()
                     || separator.contains(['.', ',', ';', ':', '!', '?', '¡', '¿', '…', '\n']),
+                after_comma: separator.trim() == ",",
             });
             separator.clear();
         }
@@ -733,6 +736,8 @@ mod tests {
             ),
             ("only digits", "1 ".repeat(5000)),
             ("only cues", "cue 1 20 ".repeat(3000)),
+            ("only lists of cues", "cues 1 2 and 3, 4 ".repeat(1500)),
+            ("only countdowns", "cue 5 3 2 1 ".repeat(3000)),
         ] {
             let start = std::time::Instant::now();
             let hits = matcher.find(&text).len();
@@ -740,6 +745,30 @@ mod tests {
             println!("{name}: {hits} hits in {time:?}");
             assert!(time.as_secs() < 20, "{name}: {time:?}");
         }
+    }
+
+    /// A missed call is worse than a doubtful alert, so a change of the matcher must not lose one of
+    /// these without a reason.
+    #[test]
+    fn keywords_are_found_in_calls() {
+        let mut wrong = Vec::new();
+        let mut count = 0;
+        let lines = include_str!("text/keyword_calls.txt").lines();
+        for line in lines.filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            let [keywords, text, expected] = line.split('|').collect::<Vec<_>>()[..] else {
+                panic!("not three parts: {line}");
+            };
+            let matcher = matcher(&keywords.split(';').collect::<Vec<_>>());
+            let hits = matcher.find(text);
+            let hits: Vec<_> = hits.iter().map(|hit| hit.keyword.as_str()).collect();
+            let expected: Vec<_> = expected.split(';').filter(|name| *name != "-").collect();
+            if hits != expected {
+                wrong.push(format!("{line}: found {hits:?}"));
+            }
+            count += 1;
+        }
+        assert!(count > 480, "{count}");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// How people and models say a number, and what it must not be taken for.

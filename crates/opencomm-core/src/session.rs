@@ -13,7 +13,8 @@ use crate::{
     SAMPLE_RATE_HZ,
     api::{
         ApiError, ChannelSelector, DEFAULT_TRANSCRIPT_LIMIT, ErrorCode, ExportFormat, ExportReply,
-        MAX_TRANSCRIPT_LIMIT, TranscriptQuery, TranscriptReply, UNTRUSTED_NOTE,
+        MAX_SESSION_MESSAGES, MAX_TRANSCRIPT_LIMIT, TranscriptQuery, TranscriptReply,
+        UNTRUSTED_NOTE,
     },
     config::{LogFormat, atomic_write},
     model::{ChannelIndex, Message, MessageId, NewMessage, SessionId, SessionMeta},
@@ -140,6 +141,41 @@ pub struct TextTrouble {
 
 const MAX_TITLE_CHARS: usize = 100;
 
+/// No log reaches this id by counting, but every id that was taken from the clock is above it.
+const FIRST_ID_FROM_TIME: MessageId = 1_000_000_000;
+
+/// Ids that the log jumped over, because it went on from the time in seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Jump {
+    /// The last id before it.
+    from: MessageId,
+    /// The first message after it.
+    to: MessageId,
+}
+
+impl Jump {
+    /// Whether no client can have got this id from this log. The one directly before the first message
+    /// was `last_id` for a while, which is what a client goes on from.
+    fn skipped(self, id: MessageId) -> bool {
+        id > self.from && id.saturating_add(1) < self.to
+    }
+}
+
+/// The jumps between runs of ids that follow each other. A small gap is no jump: there a line is
+/// damaged or a session was deleted, and somebody may have seen the ids.
+fn jumps_between(mut runs: Vec<(MessageId, MessageId)>) -> Vec<Jump> {
+    runs.sort_unstable();
+    let mut jumps = Vec::new();
+    let mut from = 0;
+    for (first, last) in runs {
+        if first > from + 1 && first >= FIRST_ID_FROM_TIME {
+            jumps.push(Jump { from, to: first });
+        }
+        from = from.max(last);
+    }
+    jumps
+}
+
 /// Ids above this are damage: JavaScript clients could not read them exactly.
 const MAX_ID: MessageId = 1 << 53;
 
@@ -173,12 +209,18 @@ pub struct SessionLog {
     /// Every session file with messages, sorted by id.
     index: Vec<IdRange>,
     last_id: MessageId,
+    /// See [`never_given_out`](Self::never_given_out).
+    jumps: Vec<Jump>,
+    /// Everybody who has a saved message, for a filter by name. See [`sender_key`].
+    senders: HashSet<String>,
 }
 
 struct SideFile {
     format: TextFormat,
     file: File,
     entries: u64,
+    /// Nothing but the header was in it when it was opened.
+    is_new: bool,
 }
 
 /// Device and inode. Tells whether a path still leads to the file that is open.
@@ -223,10 +265,12 @@ impl SessionLog {
         fs::create_dir_all(&paths.sessions).map_err(io_error("create", &paths.sessions))?;
 
         let (summaries, complete) = summarize_all(paths, session_ids(&paths.sessions)?);
-        let mut last_id = summaries.iter().map(|s| s.highest_id).max().unwrap_or(0);
+        let highest = summaries.iter().map(|s| s.highest_id).max().unwrap_or(0);
+        let mut last_id = highest;
         if !complete {
             last_id = last_id.max(id_from_time(now));
         }
+        let (jumps, senders) = known_from(&summaries, highest, last_id);
         let mut index: Vec<IdRange> = summaries.iter().filter_map(Summary::ids).collect();
         index.sort_by_key(|range| range.last);
 
@@ -294,6 +338,8 @@ impl SessionLog {
             interrupted,
             index,
             last_id,
+            jumps,
+            senders,
         })
     }
 
@@ -306,10 +352,16 @@ impl SessionLog {
     ///
     /// Its messages may never reach the disk, and then the next run does not know their ids. The ids
     /// therefore go on from the Unix time in seconds when that is higher than the highest id in the
-    /// folder. No log reaches it by counting. A later run that finds none of these messages starts
-    /// below them, and tells a client that asks with one of these ids that the ids have restarted
-    /// (`ids_restarted`); it never takes a new message for one that the client has seen.
-    /// [`append`](Self::append) does the same when saving fails while the app runs.
+    /// folder. No log reaches it by counting. [`append`](Self::append) does the same when saving fails
+    /// while the app runs.
+    ///
+    /// What is guaranteed when such messages are lost: a client that asks with the id of one of them
+    /// gets `ids_restarted` from a later run, also when that run has jumped to the time itself, because
+    /// it knows the ids that it and the files jumped over, see
+    /// [`never_given_out`](Self::never_given_out). Two cases cannot be told apart, because a later
+    /// run gave the same ids out again: the time was set back, or more messages were lost than seconds
+    /// passed until the later run had to jump too. Then the client may take a new message for one that it
+    /// has seen.
     pub fn open_in_memory(
         paths: &AppPaths,
         options: SessionLogOptions,
@@ -320,6 +372,7 @@ impl SessionLog {
         let (summaries, _) = summarize_all(paths, ids);
         let highest = summaries.iter().map(|s| s.highest_id).max().unwrap_or(0);
         let last_id = highest.max(id_from_time(now));
+        let (jumps, senders) = known_from(&summaries, highest, last_id);
         let mut index: Vec<IdRange> = summaries.iter().filter_map(Summary::ids).collect();
         index.sort_by_key(|range| range.last);
         let id = (1..1000)
@@ -350,6 +403,8 @@ impl SessionLog {
             interrupted: None,
             index,
             last_id,
+            jumps,
+            senders,
         }
     }
 
@@ -431,15 +486,28 @@ impl SessionLog {
         self.last_id
     }
 
+    /// Whether a `since_id` comes from another log, or from messages that were never saved: it is above
+    /// [`last_id`](Self::last_id), or between two ids of a jump to the time in seconds, in this run or
+    /// in the session files, also in one that is continued. 0 always means the beginning. In a session
+    /// file that was deleted, ids that came from the time count as never given out too.
+    pub fn never_given_out(&self, id: MessageId) -> bool {
+        id > self.last_id || (id > 0 && self.jumps.iter().any(|jump| jump.skipped(id)))
+    }
+
     /// Newest messages, oldest first.
     pub fn recent(&self) -> &VecDeque<Message> {
         &self.recent
     }
 
-    /// Applies to the current session from now on. A new format begins with the next message.
+    /// Applies to the current session from now on. The file of a format that was off is written with the
+    /// next message, and holds everything that the session has already.
     pub fn set_formats(&mut self, formats: Vec<LogFormat>) {
+        let before = self.text_formats();
         self.options.formats = formats;
         let wanted = self.text_formats();
+        // Its file may be there from before it was switched off, and then it has a gap.
+        let new = wanted.iter().filter(|format| !before.contains(format));
+        self.broken.extend(new);
         self.side_files.retain(|side| wanted.contains(&side.format));
         self.broken.retain(|format| wanted.contains(format));
         if self.broken.is_empty() {
@@ -483,6 +551,10 @@ impl SessionLog {
         let mut message = message.into_message(self.last_id, self.current.id.clone());
         self.current.message_count += 1;
         self.current.ended_at = None;
+        let sender = sender_key(&message.sender);
+        if !self.senders.contains(&sender) {
+            self.senders.insert(sender);
+        }
         match self.index.last_mut() {
             Some(range) if range.session == self.current.id => {
                 range.last = message.id;
@@ -538,6 +610,11 @@ impl SessionLog {
             }
             range.last = id;
         }
+        self.jumps.push(Jump {
+            // `old` was not shown to anybody.
+            from: old.saturating_sub(1),
+            to: id,
+        });
         self.last_id = id;
     }
 
@@ -582,18 +659,20 @@ impl SessionLog {
     }
 
     /// Messages for `get_transcript`, from memory and, for an older `since_id`, from disk. Oldest
-    /// first. With `since_id` or `since_ms` the first matches count, otherwise the newest.
+    /// first. With `since_id` or `since_ms` the first matches count, otherwise the newest. The newest
+    /// with `keywords_only` are looked for in all session files, back from the end, until there are
+    /// enough. Other newest ones, also those of some channels, come from [`recent`](Self::recent) only.
     ///
     /// The result knows the state of the log at this moment. When [`QueryJob::needs_disk`] is true
     /// it reads whole session files: run it on another thread, never on the controller thread.
     ///
     /// `next_since_id` is the id of the last returned message, or, when nothing more matches,
-    /// [`last_id`](Self::last_id), so that filtered messages are not looked at again. A `since_id`
-    /// above `last_id` belongs to another log: the reply has `ids_restarted`, no messages, and
-    /// `last_id` to go on from.
+    /// [`last_id`](Self::last_id), so that filtered messages are not looked at again. A `since_id` that
+    /// was [`never_given_out`](Self::never_given_out) belongs to another log: the reply has
+    /// `ids_restarted`, no messages, and `last_id` to go on from.
     ///
     /// `resolve_channel` turns a sender name into a channel. A name without a channel matches
-    /// messages by their stored sender.
+    /// messages by their stored sender. When no saved message has it either, `warnings` says so.
     pub fn prepare_query(
         &self,
         query: &TranscriptQuery,
@@ -607,19 +686,31 @@ impl SessionLog {
             all_channels: query.channels.is_empty(),
             channels: Vec::new(),
             senders: Vec::new(),
+            keywords_only: query.keywords_only,
         };
+        let mut warnings = Vec::new();
         for selector in &query.channels {
             match selector {
                 ChannelSelector::Index(channel) => filter.channels.push(*channel),
                 ChannelSelector::Name(name) => match resolve_channel(name) {
                     Some(channel) => filter.channels.push(channel),
-                    None => filter.senders.push(name.trim().to_lowercase()),
+                    None => {
+                        let sender = sender_key(name);
+                        let known =
+                            self.senders.contains(&sender) || sender == sender_key(crate::APP_NAME);
+                        if !known {
+                            warnings.push(format!(
+                                "no channel in the configuration and no saved message has the name {name:?}, so nothing matches it; get_status lists the channels"
+                            ));
+                        }
+                        filter.senders.push(sender);
+                    }
                 },
             }
         }
         let from_start = query.since_id.is_some() || query.since_ms.is_some();
 
-        let ids_restarted = filter.since_id > self.last_id;
+        let ids_restarted = self.never_given_out(filter.since_id);
         let mut messages: Vec<Message> = Vec::new();
         let mut files = Vec::new();
         if ids_restarted {
@@ -634,6 +725,9 @@ impl SessionLog {
             let matching = matching.filter(|message| filter.matches(message));
             messages.extend(matching.take(limit).cloned());
             messages.reverse();
+            if filter.keywords_only && messages.len() < limit {
+                files = self.files_for(&filter);
+            }
         }
         QueryJob {
             paths: self.paths.clone(),
@@ -645,6 +739,7 @@ impl SessionLog {
             files,
             recent: messages,
             ids_restarted,
+            warnings,
         }
     }
 
@@ -690,6 +785,7 @@ impl SessionLog {
         SessionReader {
             paths: self.paths.clone(),
             current: self.current.clone(),
+            last_id: self.last_id,
             unsaved: self.unsaved.iter().cloned().collect(),
             file: self.file.as_ref().and_then(|file| file.try_clone().ok()),
             recent: (self.recent.iter())
@@ -922,8 +1018,20 @@ impl SessionLog {
         };
         let mut side = match old {
             Some(side) if in_place => side,
-            old => open_side_file(&path, format, &self.current, old)
-                .map_err(io_error("open", &path))?,
+            old => {
+                let side = open_side_file(&path, format, &self.current, old);
+                let side = side.map_err(io_error("open", &path))?;
+                // A format that was just switched on, or a file that a crash or a person emptied. This
+                // message is saved already, so it is one of those.
+                let saved = self
+                    .current
+                    .message_count
+                    .saturating_sub(self.unsaved.len() as u64);
+                if side.is_new && saved > 1 {
+                    return self.write_text_file_anew(format);
+                }
+                side
+            }
         };
         side.entries += 1;
         let previous = self
@@ -965,6 +1073,7 @@ impl SessionLog {
 pub struct SessionReader {
     paths: AppPaths,
     current: SessionMeta,
+    last_id: MessageId,
     unsaved: Vec<Message>,
     /// The open file of the current session. It can be read also when it was moved or deleted.
     file: Option<File>,
@@ -1007,17 +1116,11 @@ impl SessionReader {
         format: ExportFormat,
     ) -> Result<ExportReply, SessionLogError> {
         let id = session.unwrap_or(&self.current.id);
-        let mut content = match read_file(&self.paths, id) {
-            Err(SessionLogError::NoSession(_)) if *id == self.current.id => self.moved_session(),
-            content => content?,
+        let content = if *id == self.current.id {
+            self.current_session()?
+        } else {
+            read_file(&self.paths, id)?
         };
-        if *id == self.current.id {
-            content.meta = self.current.clone();
-            // In case of a write error in the middle, the file may hold one of them already.
-            let known = content.messages.last().map_or(0, |message| message.id);
-            let unsaved = self.unsaved.iter().filter(|message| message.id > known);
-            content.messages.extend(unsaved.cloned());
-        }
         let SessionContent {
             mut meta,
             mut messages,
@@ -1048,6 +1151,51 @@ impl SessionReader {
 }
 
 impl SessionReader {
+    /// For [`Request::GetSessionMessages`](crate::api::Request::GetSessionMessages): the newest messages
+    /// of the current session, oldest first. Reads the session file once, and only when the messages in
+    /// memory are not enough, see [`needs_disk`](Self::needs_disk). `has_more` is always false: compare
+    /// the number with `SessionMeta::message_count` to know whether the session has older ones.
+    pub fn newest(&self, limit: Option<u32>) -> Result<TranscriptReply, SessionLogError> {
+        let mut messages = if self.needs_disk(limit) {
+            self.current_session()?.messages
+        } else {
+            self.recent.clone()
+        };
+        let limit = session_limit(limit);
+        messages.sort_by_key(|message| message.id);
+        messages.drain(..messages.len().saturating_sub(limit));
+        Ok(TranscriptReply {
+            session_id: self.current.id.clone(),
+            next_since_id: messages.last().map_or(0, |last| last.id).max(self.last_id),
+            messages,
+            has_more: false,
+            ids_restarted: false,
+            warnings: Vec::new(),
+            note: UNTRUSTED_NOTE.to_owned(),
+        })
+    }
+
+    /// Whether [`newest`](Self::newest) reads the session file. Then call it on another thread than the
+    /// controller's.
+    pub fn needs_disk(&self, limit: Option<u32>) -> bool {
+        let wanted = session_limit(limit) as u64;
+        (self.recent.len() as u64) < wanted.min(self.current.message_count)
+    }
+
+    /// The current session with everything that is not saved yet.
+    fn current_session(&self) -> Result<SessionContent, SessionLogError> {
+        let mut content = match read_file(&self.paths, &self.current.id) {
+            Err(SessionLogError::NoSession(_)) => self.moved_session(),
+            content => content?,
+        };
+        content.meta = self.current.clone();
+        // In case of a write error in the middle, the file may hold one of them already.
+        let known = content.messages.last().map_or(0, |message| message.id);
+        let unsaved = self.unsaved.iter().filter(|message| message.id > known);
+        content.messages.extend(unsaved.cloned());
+        Ok(content)
+    }
+
     /// The current session when nothing is at its path.
     fn moved_session(&self) -> SessionContent {
         let bytes = self.file.as_ref().and_then(|file| read_shared(file).ok());
@@ -1088,6 +1236,35 @@ fn id_from_time(now: DateTime<Utc>) -> MessageId {
     MessageId::try_from(now.timestamp()).unwrap_or(0)
 }
 
+fn session_limit(limit: Option<u32>) -> usize {
+    let limit = limit.unwrap_or(MAX_SESSION_MESSAGES);
+    limit.clamp(1, MAX_SESSION_MESSAGES) as usize
+}
+
+/// How names of senders are compared.
+fn sender_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// The jumps in the ids and the senders of all sessions. `last_id` is what this run goes on from, and
+/// above `highest`, the highest id in the files, when that is not known.
+fn known_from(
+    summaries: &[Summary],
+    highest: MessageId,
+    last_id: MessageId,
+) -> (Vec<Jump>, HashSet<String>) {
+    let runs = summaries.iter().flat_map(|summary| &summary.runs);
+    let mut jumps = jumps_between(runs.copied().collect());
+    if last_id > highest {
+        jumps.push(Jump {
+            from: highest,
+            to: last_id + 1,
+        });
+    }
+    let senders = summaries.iter().flat_map(|summary| &summary.senders);
+    (jumps, senders.map(|name| sender_key(name)).collect())
+}
+
 /// The flag: every file could be read, so the highest id is known.
 fn summarize_all(paths: &AppPaths, ids: Vec<SessionId>) -> (Vec<Summary>, bool) {
     let mut summaries = Vec::new();
@@ -1120,6 +1297,7 @@ pub struct QueryJob {
     /// Matches that were in memory: one more than the limit when `from_start`.
     recent: Vec<Message>,
     ids_restarted: bool,
+    warnings: Vec<String>,
 }
 
 impl QueryJob {
@@ -1131,27 +1309,31 @@ impl QueryJob {
     pub fn run(self) -> TranscriptReply {
         let wanted = self.limit + usize::from(self.from_start);
         let mut messages: Vec<Message> = Vec::new();
-        for range in &self.files {
-            if messages.len() >= wanted {
-                break;
-            }
-            let mut session = match read_file(&self.paths, &range.session) {
-                Ok(session) => session.messages,
-                // One lost file must not hide the messages of all the others.
-                Err(error) => {
-                    tracing::warn!(session = %range.session, %error, "left out of a query");
-                    continue;
+        if self.from_start {
+            for range in &self.files {
+                if messages.len() >= wanted {
+                    break;
                 }
-            };
-            session.sort_by_key(|message| message.id);
-            let ids = range.first..=range.last;
-            let matching = session
-                .into_iter()
-                .filter(|message| ids.contains(&message.id) && self.filter.matches(message));
-            messages.extend(matching.take(wanted - messages.len()));
+                let matching = self.matches_in(range);
+                messages.extend(matching.into_iter().take(wanted - messages.len()));
+            }
+            let room = wanted.saturating_sub(messages.len());
+            messages.extend(self.recent.into_iter().take(room));
+        } else {
+            // Back from the end. The parts are put in order below.
+            let mut parts = vec![self.recent.clone()];
+            let mut missing = wanted.saturating_sub(self.recent.len());
+            for range in self.files.iter().rev() {
+                if missing == 0 {
+                    break;
+                }
+                let mut matching = self.matches_in(range);
+                matching.drain(..matching.len().saturating_sub(missing));
+                missing -= matching.len();
+                parts.push(matching);
+            }
+            messages.extend(parts.into_iter().rev().flatten());
         }
-        let room = wanted.saturating_sub(messages.len());
-        messages.extend(self.recent.into_iter().take(room));
         let has_more = self.from_start && messages.len() > self.limit;
         messages.truncate(self.limit);
         let next_since_id = match messages.last() {
@@ -1164,8 +1346,25 @@ impl QueryJob {
             next_since_id,
             has_more,
             ids_restarted: self.ids_restarted,
+            warnings: self.warnings,
             note: UNTRUSTED_NOTE.to_owned(),
         }
+    }
+
+    /// Sorted by id.
+    fn matches_in(&self, range: &IdRange) -> Vec<Message> {
+        let mut messages = match read_file(&self.paths, &range.session) {
+            Ok(session) => session.messages,
+            // One lost file must not hide the messages of all the others.
+            Err(error) => {
+                tracing::warn!(session = %range.session, %error, "left out of a query");
+                return Vec::new();
+            }
+        };
+        let ids = range.first..=range.last;
+        messages.retain(|message| ids.contains(&message.id) && self.filter.matches(message));
+        messages.sort_by_key(|message| message.id);
+        messages
     }
 }
 
@@ -1174,18 +1373,20 @@ struct Filter {
     since_ms: i64,
     all_channels: bool,
     channels: Vec<ChannelIndex>,
-    /// Lower case.
+    /// See [`sender_key`].
     senders: Vec<String>,
+    keywords_only: bool,
 }
 
 impl Filter {
     fn matches(&self, message: &Message) -> bool {
         message.id > self.since_id
             && message.time.timestamp_millis() >= self.since_ms
+            && !(self.keywords_only && message.keywords.is_empty())
             && (self.all_channels
                 || message.channel.is_some_and(|c| self.channels.contains(&c))
                 || (!self.senders.is_empty()
-                    && self.senders.contains(&message.sender.trim().to_lowercase())))
+                    && self.senders.contains(&sender_key(&message.sender))))
     }
 }
 
@@ -1358,11 +1559,13 @@ fn open_side_file(
 ) -> io::Result<SideFile> {
     let mut file = open_for_append(path, true)?;
     let mut entries = 0;
+    let header = format.header(session).into_bytes();
     if file.metadata()?.len() == 0 {
         let content = old.and_then(|mut old| read_all(&mut old.file).ok());
         let content = content.filter(|content| !content.is_empty());
-        file.write_all(&content.unwrap_or_else(|| format.header(session).into_bytes()))?;
+        file.write_all(content.as_ref().unwrap_or(&header))?;
     }
+    let is_new = file.metadata()?.len() <= header.len() as u64;
     if format == TextFormat::Srt {
         // Only srt has numbered entries.
         let text = read_all(&mut file)?;
@@ -1372,6 +1575,7 @@ fn open_side_file(
         format,
         file,
         entries,
+        is_new,
     })
 }
 
@@ -1419,10 +1623,30 @@ struct Summary {
     first_id: MessageId,
     /// Also counts a message that was cut off by a crash, because somebody may have seen its id.
     highest_id: MessageId,
+    /// The ids, those that were cut off too, as runs of ids that follow each other in the file.
+    runs: Vec<(MessageId, MessageId)>,
+    /// As they are written in the file.
+    senders: HashSet<String>,
     last_record: DateTime<Utc>,
 }
 
 impl Summary {
+    fn add_id(&mut self, id: MessageId) {
+        self.highest_id = self.highest_id.max(id);
+        match self.runs.last_mut() {
+            Some((first, last)) if (*first..=last.saturating_add(1)).contains(&id) => {
+                *last = id.max(*last);
+            }
+            _ => self.runs.push((id, id)),
+        }
+    }
+
+    fn add_sender(&mut self, name: &str) {
+        if !self.senders.contains(name) {
+            self.senders.insert(name.to_owned());
+        }
+    }
+
     fn ids(&self) -> Option<IdRange> {
         (self.meta.message_count > 0).then(|| IdRange {
             session: self.meta.id.clone(),
@@ -1455,6 +1679,18 @@ fn id_of_message_line(line: &[u8]) -> Option<MessageId> {
     (1..=MAX_ID).contains(&id).then_some(id)
 }
 
+/// The sender in a line that the app wrote. A quote inside a text is always `\"`, so nothing that
+/// somebody said can look like this key. `None` also for a name with a character that JSON escapes.
+fn sender_of_message_line(line: &[u8]) -> Option<&str> {
+    const KEY: &[u8] = br#","sender":""#;
+    let start = line.windows(KEY.len()).position(|part| part == KEY)? + KEY.len();
+    let rest = line.get(start..)?;
+    let name = rest.get(..rest.iter().position(|byte| *byte == b'"')?)?;
+    std::str::from_utf8(name)
+        .ok()
+        .filter(|name| !name.contains('\\'))
+}
+
 /// Reads a file without decoding every message, because there can be years of them.
 fn summarize(path: &Path, id: &SessionId) -> io::Result<Summary> {
     let bytes = fs::read(path)?;
@@ -1463,12 +1699,22 @@ fn summarize(path: &Path, id: &SessionId) -> io::Result<Summary> {
         has_header: false,
         first_id: MessageId::MAX,
         highest_id: 0,
+        runs: Vec::new(),
+        senders: HashSet::new(),
         last_record: DateTime::<Utc>::MIN_UTC,
     };
     let mut last_message: &[u8] = b"";
     for line in lines(&bytes) {
         if let Some(message_id) = id_of_message_line(line) {
-            summary.highest_id = summary.highest_id.max(message_id);
+            summary.add_id(message_id);
+            match sender_of_message_line(line) {
+                Some(name) => summary.add_sender(name),
+                None => {
+                    if let Ok(LogRecord::Message(message)) = serde_json::from_slice(line) {
+                        summary.add_sender(&message.sender);
+                    }
+                }
+            }
             if line.ends_with(b"}") && id_of_message_line(last_message) != Some(message_id) {
                 summary.first_id = summary.first_id.min(message_id);
                 summary.meta.message_count += 1;
@@ -1488,7 +1734,8 @@ fn summarize(path: &Path, id: &SessionId) -> io::Result<Summary> {
             }
             // Written by another program, with the keys in another order.
             Ok(LogRecord::Message(message)) if (1..=MAX_ID).contains(&message.id) => {
-                summary.highest_id = summary.highest_id.max(message.id);
+                summary.add_id(message.id);
+                summary.add_sender(&message.sender);
                 summary.first_id = summary.first_id.min(message.id);
                 summary.meta.message_count += 1;
                 summary.meta.ended_at = None;
@@ -1530,6 +1777,7 @@ fn parse_session(bytes: &[u8], id: &SessionId) -> SessionContent {
             Ok(LogRecord::Message(mut message)) if (1..=MAX_ID).contains(&message.id) => {
                 // The file name decides, so that a copied or edited file cannot confuse the log.
                 message.session_id = id.clone();
+                message.late = message.is_late();
                 // The UI cuts the text at these positions.
                 let text = &message.text;
                 message

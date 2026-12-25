@@ -28,6 +28,32 @@ pub fn parse_toml(text: &str) -> Result<Config, Vec<ConfigIssue>> {
     })
 }
 
+/// Like [`parse_toml`], for a file that the user has already. A limit that a newer version added must not
+/// make it invalid: what is above the limits of keywords and their aliases is left out, and named in the
+/// second part, with paths and lines as in the file. A change still has to respect them.
+pub fn read_toml(text: &str) -> Result<(Config, Vec<ConfigIssue>), Vec<ConfigIssue>> {
+    let mut issues = match parse_toml(text) {
+        Ok(config) => return Ok((config, Vec::new())),
+        Err(issues) => issues,
+    };
+    let Ok(document) = Document::parse(text) else {
+        return Err(issues);
+    };
+    let mut found = Vec::new();
+    let mut value = item_value(document.as_item(), "", &mut found);
+    let mut unused = check::leave_out(&mut value);
+    if let Ok(config) = check::read(value, found) {
+        for issue in &mut unused {
+            let offset = locate(&document, &issue.path);
+            issue.line = offset.map(|offset| line_of(text, offset));
+        }
+        return Ok((config, unused));
+    }
+    // Only what makes the file invalid.
+    issues.retain(|issue| !check::is_left_out(issue));
+    Err(issues)
+}
+
 fn line_of(text: &str, offset: usize) -> u32 {
     let before = &text.as_bytes()[..offset.min(text.len())];
     let breaks = before.iter().filter(|byte| **byte == b'\n').count();
@@ -110,7 +136,7 @@ fn toml_value(value: &TomlValue, path: &str, issues: &mut Vec<ConfigIssue>) -> V
     }
 }
 
-/// The raw content of a file that [`parse_toml`] accepts.
+/// The raw content of a file that [`read_toml`] accepts.
 pub(super) fn raw_value(text: &str) -> Value {
     match Document::parse(text) {
         Ok(document) => item_value(document.as_item(), "", &mut Vec::new()),
@@ -153,7 +179,7 @@ pub(super) fn edit_toml(text: &str, target: &Map<String, Value>, want: &Config) 
         edit_table(document.as_table_mut(), &target);
         edit_channels(document.as_table_mut(), old, channels);
         let edited = document.to_string();
-        if parse_toml(&edited).is_ok_and(|config| config == *want) {
+        if read_toml(&edited).is_ok_and(|(config, _)| config == *want) {
             return edited;
         }
         tracing::warn!("cannot edit config.toml in place; writing it new without its comments");

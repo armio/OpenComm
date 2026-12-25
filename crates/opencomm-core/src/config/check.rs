@@ -96,6 +96,80 @@ pub fn keyword_problem(text: &str) -> Option<String> {
     }
 }
 
+/// Takes out of an untyped document what is above [`MAX_ALIASES`] and [`MAX_KEYWORD_CHARS`], and names it.
+/// Without its word, a keyword goes on with its first alias. The paths are those before.
+pub(super) fn leave_out(document: &mut Value) -> Vec<ConfigIssue> {
+    let mut unused = Vec::new();
+    let is_long = |text: &str| text.chars().count() > MAX_KEYWORD_CHARS;
+    let keywords = document
+        .get_mut("alerts")
+        .and_then(|a| a.get_mut("keywords"));
+    let Some(keywords) = keywords.and_then(Value::as_array_mut) else {
+        return unused;
+    };
+    let mut i = 0;
+    keywords.retain_mut(|keyword| {
+        let path = format!("alerts.keywords[{i}]");
+        i += 1;
+        let mut note = |path: String, message: String| unused.push(ConfigIssue::new(path, message));
+        let quoted = |text: &str| format!("{:?}", text::truncate(text, 30));
+        let aliases = keyword.get_mut("aliases").and_then(Value::as_array_mut);
+        let mut first = None;
+        if let Some(aliases) = aliases {
+            let mut j = 0;
+            aliases.retain(|alias| {
+                let long = alias.as_str().filter(|alias| is_long(alias));
+                if let Some(alias) = long {
+                    let name = quoted(alias);
+                    note(
+                        format!("{path}.aliases[{j}]"),
+                        format!("not used: {name} has more than {MAX_KEYWORD_CHARS} characters"),
+                    );
+                }
+                j += 1;
+                long.is_none()
+            });
+            let count = aliases.len();
+            if count > MAX_ALIASES {
+                let names = aliases
+                    .drain(MAX_ALIASES..)
+                    .filter_map(|alias| alias.as_str().map(quoted));
+                let names = names.collect::<Vec<_>>().join(", ");
+                note(
+                    format!("{path}.aliases"),
+                    format!("only the first {MAX_ALIASES} of {count} are used; not used: {names}"),
+                );
+            }
+            first = aliases.first().and_then(Value::as_str).map(str::to_owned);
+        }
+        let word = keyword.get("word").unwrap_or(keyword).as_str();
+        let Some(word) = word.filter(|word| is_long(word)).map(quoted) else {
+            return true;
+        };
+        let long = format!("not used: {word} has more than {MAX_KEYWORD_CHARS} characters");
+        match (keyword.as_object_mut(), first) {
+            (Some(table), Some(first)) => {
+                if let Some(aliases) = table.get_mut("aliases").and_then(Value::as_array_mut) {
+                    aliases.remove(0);
+                }
+                note(path, format!("{long}; the keyword is now {first:?}"));
+                table.insert("word".into(), first.into());
+                true
+            }
+            _ => {
+                note(path, long);
+                false
+            }
+        }
+    });
+    unused
+}
+
+/// Whether [`leave_out`] solves this problem.
+pub(super) fn is_left_out(issue: &ConfigIssue) -> bool {
+    issue.path.starts_with("alerts.keywords[") && issue.message.contains("at most")
+}
+
 /// Checks everything that the types cannot express, and returns every problem, not only the first.
 ///
 /// - `channels`: at most [`MAX_CHANNELS`]; no index twice; names 1 to [`MAX_CHANNEL_NAME_CHARS`]

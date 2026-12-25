@@ -35,7 +35,11 @@ impl CaptureState {
 pub enum DeviceFailure {
     /// The audio system does not list the device. Only this may be called "not connected".
     NotConnected,
-    /// The device is there but cannot be opened or started. `reason` says why.
+    /// Two or more inputs have the configured name, and none has the saved id. The app never guesses: the user must choose one. All of them are connected.
+    Ambiguous,
+    /// The system reports that another program has taken the device for itself. Never a guess from an open that failed.
+    InUse,
+    /// The device is there but cannot be opened or started, for any other reason. `reason` has the words of the system.
     CannotOpen,
     /// The device is there and was open, but it sends no audio, or it stopped with an error.
     NoAudio,
@@ -183,7 +187,7 @@ pub enum ProblemKind {
     Download,
     /// Capture could not start.
     Capture,
-    /// The configured input device gives no audio. `error.code` is device_not_found when it is not connected; otherwise it is there but does not open or sends nothing, and the message says why.
+    /// The configured input device gives no audio. `error.code` is device_not_found when it is not connected, and device_ambiguous when several inputs have its name: choose one by its id with set_input. Otherwise it is there but does not open or sends nothing, and the message says why.
     InputDevice,
     /// Capture is wanted, but no input device is set. Nothing is heard.
     NoInputDevice,
@@ -271,6 +275,12 @@ pub struct Status {
     pub config_revision: u64,
     /// Not empty when `config.toml` on disk is invalid: the app keeps the last valid configuration.
     pub config_issues: Vec<ConfigIssue>,
+    /// true when the app runs only with the built-in defaults, because `config.toml` is invalid and there is no valid copy of it. The channels and keywords of the user are not in use, and there is nothing to restore: the user must correct the lines in config_issues by hand, or delete the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_only_defaults: bool,
+    /// Parts of the valid `config.toml` that are not used, because they are above a limit, for example the 21st alias of a keyword. The next change removes them from the file; its backup keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_unused: Vec<ConfigIssue>,
     pub mcp_http: McpHttpStatus,
     pub permissions: Permissions,
     /// Everything that is wrong now, oldest first, at most one of each kind. Empty when all is well.

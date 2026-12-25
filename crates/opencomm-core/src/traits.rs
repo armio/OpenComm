@@ -75,6 +75,12 @@ pub trait CaptureControl: Send + Sync {
     /// after 10 s `DeviceLost` is sent, also when the device was never there. A device that has sent
     /// audio since this call counts as lost, and its driver as stuck, after 3 s.
     ///
+    /// A device can need more than 10 s for its first buffer. When a try ends because this time is over,
+    /// the next one gets 20 s, and each one after that 30 s, so such a device runs in the end. The first
+    /// audio, a `start` after a `stop` and a `start` for another device set it back to 10 s. A try that
+    /// ends with an error of the system does not make the next one longer. The reports do not change:
+    /// `slow` after 3 s, `DeviceLost` 10 s after the call and only once.
+    ///
     /// Each call into the audio driver (open, check, close) runs with a time limit, on a thread that
     /// may be left behind. When the limit passes, `CaptureStatus::driver_stuck` becomes true, with
     /// the reason "the audio driver does not answer", and `DeviceLost` is sent if it was not yet. The
@@ -296,10 +302,18 @@ pub struct TranscribeOptions {
     pub speech: Option<SpeechMeasures>,
     /// Allows a second decode of the same speech with a little less audio around it. When the two
     /// texts say different things, the transcript is `unclear`. A short text is decoded a third time
-    /// before it is marked. `transcribe` returns after the check.
+    /// before it is marked, so a check can take up to three times as long. `transcribe` returns after
+    /// the check.
+    ///
+    /// When `other_speech` begins to wait, no further decode begins, and a running one is told to stop. The
+    /// speech library can stop only before it takes in the audio and between the words that it writes, so
+    /// on a processor most of a running decode still goes on. A check that was stopped gives no answer:
+    /// the transcript is the first text, without this mark.
     ///
     /// The transcriber leaves the second decode out when
     /// - `other_speech` is waiting, asked directly before the second decode begins,
+    /// - the first decode took more than about a second, so on a slow computer mostly short commands are
+    ///   checked,
     /// - `margins` leave too little to cut. It never removes more than a part of them, so no speech is
     ///   ever cut, or
     /// - it has another reason, such as a first text that is unclear already.

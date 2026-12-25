@@ -12,7 +12,7 @@ mod document;
 mod store;
 
 pub use check::{from_value, keyword_problem, validate, warnings};
-pub use document::{parse_toml, render_toml};
+pub use document::{parse_toml, read_toml, render_toml};
 pub use store::{ConfigChange, ConfigStore, ConfigStoreError, ReloadOutcome, atomic_write};
 
 use crate::{DEFAULT_MODEL_ID, model::ChannelIndex};
@@ -30,7 +30,7 @@ pub const AUTO_OUTPUT: &str = "auto";
 pub const DEFAULT_MCP_PORT: u16 = 47823;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
 pub const MAX_KEYWORDS: usize = 100;
-/// Of one keyword.
+/// Of one keyword. A file can have more, from an older version; see [`read_toml`].
 pub const MAX_ALIASES: usize = 20;
 /// Of a keyword or an alias. With the other limits it keeps the search in a message quick.
 pub const MAX_KEYWORD_CHARS: usize = 60;
@@ -167,7 +167,7 @@ pub struct TranscriptionConfig {
     /// Seconds that speech may wait for its transcription, 3 to 120. Older speech is not transcribed; the log says how much was lost on which channel. A low value keeps the log current when the model is too slow.
     #[schemars(range(min = 3, max = 120))]
     pub max_wait_s: u16,
-    /// Transcribe a message a second time, with slightly different audio, and mark it as unclear when the two texts say different things. It costs up to twice the time, so it is skipped while other speech is waiting. false: never.
+    /// Transcribe a message a second time, with slightly different audio, and mark it as unclear when the two texts say different things. A short message is transcribed a third time before it is marked, so a check can take up to three times as long. Other speech goes first: the check is left out when the first transcription took more than about a second or other speech waits, and it is broken off when other speech arrives. The part that is running then may still need most of its time, so other speech can wait up to about a second for it. A message without a complete check is not marked for this reason. On a slow computer mostly short commands are checked. false: never.
     pub double_check: bool,
 }
 
@@ -377,7 +377,7 @@ pub struct AlertsConfig {
     pub dock: bool,
     /// Silences sound, notifications and the Dock bounce. The flash and the unread count stay.
     pub muted: bool,
-    /// Words that raise the stronger alert, also in unclear messages: a text, or a table with word, aliases and exact. At most 100, each with at most 20 aliases. Matches whole words, ignores case, accents and punctuation, so FOH also matches F-O-H and F.O.H. Also matches other spellings of the speech model: standby = "stand by", CH12 = "CH 12" = "CH twelve", Q42 = "cue 42" = "pie 42" = "cue four two" = "cue cuarenta y dos", but not "cue 42.5" or "cue 42 seconds". standby also matches the Spanish calls "prevenidos" and "atentos". A keyword with exact = true has none of these other spellings.
+    /// Words that raise the stronger alert, also in unclear messages: a text, or a table with word, aliases and exact. At most 100, each with at most 20 aliases. Matches whole words, ignores case, accents and punctuation, so FOH also matches F-O-H and F.O.H. Also matches other spellings of the speech model: standby = "stand by", CH12 = "CH 12" = "CH twelve", Q42 = "cue 42" = "pie 42" = "cue four two" = "cue cuarenta y dos", but not "cue 42.5" or "cue 42 seconds". Of several numbers in a row, the longest beginning that is a keyword counts, without a countdown or a time at the end: "cue four two" is Q42, or Q4 without a keyword Q42; "cue five three two one" is Q5; "cue three two minutes" is Q3. In doubt a cue is reported. standby also matches the Spanish calls "prevenidos" and "atentos". A keyword with exact = true has none of these other spellings.
     #[schemars(length(max = 100))]
     pub keywords: Vec<Keyword>,
     pub sound: SoundConfig,

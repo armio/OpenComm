@@ -1,8 +1,8 @@
 //! `config.toml` on disk.
 
 use super::{
-    ChannelConfig, Config, ConfigEffect, ConfigIssue, document, from_value, json_schema,
-    merge_patch, parse_toml, render_toml, warnings,
+    ChannelConfig, Config, ConfigEffect, ConfigIssue, check, document, from_value, json_schema,
+    merge_patch, read_toml, render_toml, warnings,
 };
 use crate::{
     api::{ApiError, ErrorCode, SetInput, UpdateConfig},
@@ -37,6 +37,11 @@ use std::{
 /// - Two things make no copy: what the store writes by itself (the default file, the name of the
 ///   device), and a repeated change of the same single values, for example a slider that moves. For
 ///   those, the copy from before the first change stays.
+/// - A limit of a newer version makes no file invalid. What is above it is not used, see
+///   [`unused`](Self::unused), and stays in the file until the next change that is asked for. That one
+///   always makes a copy in the first group.
+/// - When neither the file nor the last good copy can be read, the running settings are not the user's.
+///   They are never written over the file, see [`only_defaults`](Self::only_defaults).
 /// - Muting works also while the file is invalid or cannot be written, see
 ///   [`set_muted`](Self::set_muted).
 /// - `input.device_name` belongs to `input.device`. When a change or an edit by hand sets another
@@ -47,6 +52,13 @@ pub struct ConfigStore {
     active: Arc<Config>,
     /// Problems of the file on disk. Empty when `active` comes from it.
     issues: Vec<ConfigIssue>,
+    /// What the file on disk has above the limits.
+    unused: Vec<ConfigIssue>,
+    /// `active` is only the built-in defaults, because neither the file nor its last good copy could be
+    /// read.
+    defaults: bool,
+    /// No file was there when it was read last.
+    missing: bool,
     /// The newest copy that this store made, and the values that changed after it.
     last_backup: Option<(Vec<String>, PathBuf)>,
     /// `active.alerts.muted` is not in the file yet. Holds the value of the last valid file.
@@ -103,6 +115,10 @@ pub enum ConfigStoreError {
         code: ErrorCode,
         issues: Vec<ConfigIssue>,
     },
+    /// The file is invalid and only the built-in defaults could replace it, see
+    /// [`ConfigStore::only_defaults`]. The code is `config_file_invalid` too.
+    #[error("config.toml is invalid, and there is no valid copy of it")]
+    OnlyDefaults { issues: Vec<ConfigIssue> },
     #[error("the configuration changed in the meantime; its revision is now {current}")]
     Conflict { current: u64 },
     #[error("{action} {path}: {source}")]
@@ -119,12 +135,16 @@ impl From<ConfigStoreError> for ApiError {
         match error {
             ConfigStoreError::Invalid { code, issues } => {
                 let hint = if code == ErrorCode::ConfigFileInvalid {
-                    "fix the listed lines in config.toml, or repeat the call with replace_invalid_file"
+                    "ask the user: correct the listed lines in config.toml, or restore the settings in use \
+                     with the button in the window or with \"opencomm config restore\""
                 } else {
                     "fix the listed values; nothing was changed"
                 };
                 Self::new(code, message).issues(issues).hint(hint)
             }
+            ConfigStoreError::OnlyDefaults { issues } => Self::new(ErrorCode::ConfigFileInvalid, message)
+                .issues(issues)
+                .hint("correct the listed lines in config.toml by hand, or delete the file to start with the defaults"),
             ConfigStoreError::Conflict { .. } => {
                 Self::new(ErrorCode::Conflict, message).hint("call get_config and try again")
             }
@@ -144,6 +164,8 @@ enum Disk {
     Valid {
         text: String,
         config: Box<Config>,
+        /// See [`read_toml`].
+        unused: Vec<ConfigIssue>,
     },
 }
 
@@ -166,7 +188,7 @@ fn read_disk(path: &Path) -> Disk {
             ".",
             "the file is empty; delete it and restart to get the defaults",
         )]),
-        Ok(text) => parse_toml(text).map(|config| (text.to_owned(), config)),
+        Ok(text) => read_toml(text).map(|(config, unused)| (text.to_owned(), config, unused)),
         Err(error) => {
             let before = &bytes[..error.valid_up_to()];
             let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
@@ -176,9 +198,10 @@ fn read_disk(path: &Path) -> Disk {
         }
     };
     match result {
-        Ok((text, config)) => Disk::Valid {
+        Ok((text, config, unused)) => Disk::Valid {
             text,
             config: Box::new(config),
+            unused,
         },
         Err(issues) => Disk::Invalid {
             bytes: Some(bytes),
@@ -192,6 +215,8 @@ impl ConfigStore {
     /// An invalid or empty one is left as it is, reported by [`issues`](Self::issues), and replaced
     /// in memory by the last good copy, or by the defaults without one. Also writes
     /// `config.schema.json`. Write errors are logged.
+    ///
+    /// Look at [`unused`](Self::unused) and [`only_defaults`](Self::only_defaults) too.
     pub fn open(paths: &AppPaths) -> Self {
         if let Err(error) = fs::create_dir_all(&paths.config_dir) {
             tracing::error!(%error, folder = %paths.config_dir.display(), "cannot create the config folder");
@@ -200,8 +225,15 @@ impl ConfigStore {
             &paths.config_schema_file(),
             &format!("{:#}\n", json_schema()),
         );
+        let mut defaults = false;
+        let mut left_out = Vec::new();
         let (active, issues) = match read_disk(&paths.config_file()) {
-            Disk::Valid { text, config } => {
+            Disk::Valid {
+                text,
+                config,
+                unused,
+            } => {
+                left_out = unused;
                 let mut config = *config;
                 let mut text = text;
                 // Somebody may have edited the file while the app was closed.
@@ -224,7 +256,10 @@ impl ConfigStore {
             Disk::Invalid { issues, .. } => {
                 let config = match read_disk(&paths.last_good_config_file()) {
                     Disk::Valid { config, .. } => *config,
-                    _ => Config::default(),
+                    _ => {
+                        defaults = true;
+                        Config::default()
+                    }
                 };
                 (config, issues)
             }
@@ -233,6 +268,9 @@ impl ConfigStore {
             paths: paths.clone(),
             active: Arc::new(active),
             issues,
+            unused: left_out,
+            defaults,
+            missing: false,
             last_backup: None,
             muted_on_disk: None,
         }
@@ -246,6 +284,21 @@ impl ConfigStore {
         &self.issues
     }
 
+    /// What the valid file on disk has above a limit of this version, for example the 21st alias of a
+    /// keyword. It is not used, and gone after the next change. The messages name it.
+    pub fn unused(&self) -> &[ConfigIssue] {
+        &self.unused
+    }
+
+    /// The file is invalid and there was no valid copy of it, so the running settings are only the
+    /// built-in defaults. [`restore_file`](Self::restore_file) and `replace_invalid_file` are refused
+    /// then with [`ConfigStoreError::OnlyDefaults`], so offer them nowhere: name the lines in
+    /// [`issues`](Self::issues), and say that the user can correct them by hand or delete the file.
+    /// Ends when the file is valid or gone.
+    pub fn only_defaults(&self) -> bool {
+        self.defaults && !self.missing && !self.issues.is_empty()
+    }
+
     pub fn paths(&self) -> &AppPaths {
         &self.paths
     }
@@ -253,13 +306,25 @@ impl ConfigStore {
     /// Reads the file again after a hint from the watcher. A file that is missing or empty for a
     /// moment, as some editors cause, is `Invalid`, not a reset to the defaults.
     pub fn reload(&mut self) -> ReloadOutcome {
-        let (mut text, mut config) = match read_disk(&self.paths.config_file()) {
-            Disk::Valid { text, config } => (text, *config),
+        let disk = read_disk(&self.paths.config_file());
+        self.missing = matches!(disk, Disk::Missing);
+        let (mut text, mut config) = match disk {
+            Disk::Valid {
+                text,
+                config,
+                unused,
+            } => {
+                self.unused = unused;
+                self.defaults = false;
+                (text, *config)
+            }
             Disk::Invalid { issues, .. } => {
+                self.unused.clear();
                 self.issues = issues;
                 return ReloadOutcome::Invalid(self.issues.clone());
             }
             Disk::Missing => {
+                self.unused.clear();
                 self.issues = vec![ConfigIssue::new(
                     ".",
                     "the file is missing; the last configuration stays active",
@@ -314,6 +379,7 @@ impl ConfigStore {
         let error = match self.update(&update) {
             Err(
                 error @ (ConfigStoreError::Io { .. }
+                | ConfigStoreError::OnlyDefaults { .. }
                 | ConfigStoreError::Invalid {
                     code: ErrorCode::ConfigFileInvalid,
                     ..
@@ -337,7 +403,8 @@ impl ConfigStore {
 
     /// Writes the active configuration when the file is invalid or missing, and keeps the broken file
     /// as a backup, which the change names. The comments of the last valid file come back too. When
-    /// the file is valid, because somebody repaired it in the meantime, it is used as it is.
+    /// the file is valid, because somebody repaired it in the meantime, it is used as it is. Refused
+    /// while there is nothing to restore, see [`only_defaults`](Self::only_defaults).
     pub fn restore_file(&mut self) -> Result<ConfigChange, ConfigStoreError> {
         self.update(&UpdateConfig {
             replace_invalid_file: true,
@@ -365,7 +432,10 @@ impl ConfigStore {
 
     /// The text of the active configuration, with the comments of the last valid file when possible.
     fn active_text(&self) -> String {
-        if let Disk::Valid { text, mut config } = read_disk(&self.paths.last_good_config_file()) {
+        if let Disk::Valid {
+            text, mut config, ..
+        } = read_disk(&self.paths.last_good_config_file())
+        {
             config.alerts.muted = self.active.alerts.muted;
             if *config == *self.active {
                 return with_muted(&text, &config);
@@ -396,6 +466,8 @@ impl ConfigStore {
             return Ok(None);
         }
         base.previous = None;
+        // Nobody asked for this change, so it must not lose anything.
+        base.keep_unused = true;
         let input = json!({ "device": id, "device_name": name });
         let mut change = self.patch(base, Map::from_iter([("input".into(), input)]), false)?;
         let device = |effect: &ConfigEffect| *effect == ConfigEffect::CaptureRestart;
@@ -492,18 +564,27 @@ impl ConfigStore {
 
     /// The configuration that an edit starts from.
     fn base(&mut self, replace_invalid: bool) -> Result<Base, ConfigStoreError> {
-        match read_disk(&self.paths.config_file()) {
+        let disk = read_disk(&self.paths.config_file());
+        self.missing = matches!(disk, Disk::Missing);
+        match disk {
             Disk::Valid {
                 mut text,
                 mut config,
+                unused,
             } => {
+                self.unused = unused;
                 self.save_muted(&mut config, &mut text);
                 Ok(Base {
                     previous: Some(text.clone().into_bytes()),
                     text,
                     config: *config,
                     must_write: false,
+                    keep_unused: false,
                 })
+            }
+            Disk::Invalid { issues, .. } if self.defaults => {
+                self.issues = issues.clone();
+                Err(ConfigStoreError::OnlyDefaults { issues })
             }
             Disk::Invalid { issues, .. } if !replace_invalid => {
                 self.issues = issues.clone();
@@ -516,6 +597,7 @@ impl ConfigStore {
                 text: self.active_text(),
                 config: Config::clone(&self.active),
                 must_write: true,
+                keep_unused: false,
                 previous: match disk {
                     Disk::Invalid { bytes, .. } => bytes,
                     _ => None,
@@ -536,8 +618,12 @@ impl ConfigStore {
         let names_device = patch
             .get("input")
             .is_some_and(|input| input.get("device_name").is_some());
-        let mut target = document::raw_value(&base.text);
-        merge_patch(&mut target, &Value::Object(patch));
+        let patch = Value::Object(patch);
+        let raw = document::raw_value(&base.text);
+        let mut target = raw.clone();
+        // What is above a limit already does not stop this change. What the change itself adds does.
+        let unused = check::leave_out(&mut target);
+        merge_patch(&mut target, &patch);
         if !names_device
             && let Ok(new) = from_value(target.clone())
             && has_stale_name(&base.config, &new)
@@ -545,6 +631,10 @@ impl ConfigStore {
             remove_name(&mut target);
         }
         let want = from_value(target.clone()).map_err(invalid)?;
+        if base.keep_unused {
+            target = raw;
+            merge_patch(&mut target, &patch);
+        }
 
         let mut change = self.change_to(want);
         let write = base.must_write || base.config != *change.new;
@@ -560,21 +650,28 @@ impl ConfigStore {
                 text = document::edit_toml(&text, target, &change.new);
             }
             if let Some(previous) = &base.previous {
-                change.backup = Some(self.back_up(previous, &change.changed, base.must_write)?);
+                // No other copy has what gets lost.
+                let always = base.must_write || !unused.is_empty();
+                change.backup = Some(self.back_up(previous, &change.changed, always)?);
             }
             let path = self.paths.config_file();
             atomic_write(&path, text.as_bytes()).map_err(io_error("cannot write", &path))?;
             self.muted_on_disk = None;
+            if !base.keep_unused {
+                self.unused.clear();
+            }
         } else {
             change.backup = edited;
         }
         write_if_changed(&self.paths.last_good_config_file(), &text);
         self.active = change.new.clone();
         self.issues.clear();
+        self.defaults = false;
+        self.missing = false;
         Ok(change)
     }
 
-    /// `always`: the file was invalid, so no other copy has its text.
+    /// `always`: this change loses more than `changed` says, and no other copy has it.
     fn back_up(
         &mut self,
         text: &[u8],
@@ -646,7 +743,7 @@ fn is_minor(changed: &[String]) -> bool {
 /// Before `config.last-good.toml` is overwritten with `new`: copies it when its settings differ. A
 /// problem is only logged, because `new` is in the file already and nothing can stop it.
 fn keep_last_good(paths: &AppPaths, new: &Config) -> Option<PathBuf> {
-    let Disk::Valid { text, config } = read_disk(&paths.last_good_config_file()) else {
+    let Disk::Valid { text, config, .. } = read_disk(&paths.last_good_config_file()) else {
         return None;
     };
     let mut changed = Vec::new();
@@ -738,7 +835,7 @@ fn remove_old_backups(base: &Path, newest: &Path, minor: bool) {
 
 /// `text` with `alerts.muted` as in `config`, which is what `text` holds otherwise.
 fn with_muted(text: &str, config: &Config) -> String {
-    if parse_toml(text).is_ok_and(|found| found.alerts.muted == config.alerts.muted) {
+    if read_toml(text).is_ok_and(|(found, _)| found.alerts.muted == config.alerts.muted) {
         return text.to_owned();
     }
     let mut target = document::raw_value(text);
@@ -786,6 +883,8 @@ struct Base {
     config: Config,
     /// The file is missing or gets replaced, so it is written also without a change.
     must_write: bool,
+    /// What is above a limit stays in the file.
+    keep_unused: bool,
     /// Content of the file, for the backup. `None` when it is missing or cannot be read.
     previous: Option<Vec<u8>>,
 }
@@ -927,7 +1026,7 @@ fn follow_links(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{api::ChannelPatch, model::ChannelIndex};
+    use crate::{api::ChannelPatch, config::parse_toml, model::ChannelIndex};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     struct Home {
@@ -1404,6 +1503,166 @@ mod tests {
             assert!(store.active().channels.is_empty());
             assert!(hold(&home, CHANNEL), "{way}: {:?}", backups(&home));
         }
+    }
+
+    /// Written by a version without these limits: 25 aliases, and words with 75 characters.
+    fn old_file() -> String {
+        let aliases: Vec<String> = (1..=25).map(|i| format!("\"alias {i}\"")).collect();
+        let long = "x".repeat(75);
+        format!(
+            "# my show\n[alerts]\nkeywords = [\n  \"audio\",\n  {{ word = \"FOH\", aliases = [{}] }},\n  \"{long}\",\n  {{ word = \"{long}\", aliases = [\"{long}\", \"monitor\", \"wedge\"] }},\n]\n[[channels]]\nindex = 3\nname = \"Director\"\n",
+            aliases.join(", ")
+        )
+    }
+
+    fn unused(store: &ConfigStore) -> Vec<(&str, Option<u32>)> {
+        let unused = store.unused().iter();
+        unused
+            .map(|issue| (issue.path.as_str(), issue.line))
+            .collect()
+    }
+
+    /// The app must not start with the defaults, without the channels of the show, after an update.
+    #[test]
+    fn a_file_above_a_newer_limit_is_used_up_to_the_limit() {
+        let text = old_file();
+        assert!(parse_toml(&text).is_err());
+        let home = home(Some(&text));
+        let mut store = ConfigStore::open(&home.paths);
+        assert_eq!(store.issues(), &[]);
+        assert!(!store.only_defaults());
+        assert_eq!(store.active().channels[0].name, "Director");
+        let keywords = &store.active().alerts.keywords;
+        let words: Vec<&str> = keywords.iter().map(|k| k.word.as_str()).collect();
+        assert_eq!(words, ["audio", "FOH", "monitor"]);
+        assert_eq!(keywords[1].aliases.len(), 20);
+        assert_eq!(keywords[1].aliases[19], "alias 20");
+        assert_eq!(keywords[2].aliases, ["wedge"]);
+        assert_eq!(
+            unused(&store),
+            [
+                ("alerts.keywords[1].aliases", Some(5)),
+                ("alerts.keywords[2]", Some(6)),
+                ("alerts.keywords[3].aliases[0]", Some(7)),
+                ("alerts.keywords[3]", Some(7)),
+            ]
+        );
+        let message = &store.unused()[0].message;
+        assert!(
+            message.contains("20 of 25") && message.contains("\"alias 21\""),
+            "{message}"
+        );
+        assert!(store.unused()[3].message.contains("\"monitor\""));
+
+        // What the app does by itself loses nothing, and neither does looking.
+        assert_eq!(home.text(), text);
+        assert_eq!(home.last_good(), text);
+        assert!(matches!(store.reload(), ReloadOutcome::Unchanged));
+        let preview = UpdateConfig {
+            dry_run: true,
+            ..patch(json!({ "ui": { "font_scale": 1.5 } }))
+        };
+        store.update(&preview).unwrap();
+        assert_eq!((home.text(), store.unused().len()), (text.clone(), 4));
+
+        // A change writes the file, and the copy has everything.
+        let change = store
+            .update(&patch(json!({ "ui": { "font_scale": 1.5 } })))
+            .unwrap();
+        assert_eq!(change.changed, ["ui.font_scale"]);
+        let backup = change.backup.unwrap();
+        assert!(!backup.to_string_lossy().ends_with(MINOR));
+        assert_eq!(fs::read_to_string(backup).unwrap(), text);
+        assert_eq!(parse_toml(&home.text()).unwrap(), **store.active());
+        assert!(home.text().starts_with("# my show"));
+        assert_eq!(store.unused(), &[]);
+    }
+
+    #[test]
+    fn the_name_of_the_device_is_saved_without_losing_what_is_above_a_limit() {
+        let text = format!("{}[input]\ndevice = \"dante\"\n", old_file());
+        let home = home(Some(&text));
+        let mut store = ConfigStore::open(&home.paths);
+        store.remember_device("id-1", "Dante").unwrap().unwrap();
+        assert!(home.text().contains("alias 25"), "{}", home.text());
+        assert!(home.text().contains("device_name = \"Dante\""));
+        assert_eq!(store.unused().len(), 4);
+        assert_eq!(store.reload(), ReloadOutcome::Unchanged);
+    }
+
+    /// A new value above a limit is refused as before, and other mistakes make a file invalid.
+    #[test]
+    fn a_change_must_respect_the_limits() {
+        let home = home(Some(&old_file()));
+        let mut store = ConfigStore::open(&home.paths);
+        let aliases: Vec<String> = (0..21).map(|i| format!("a{i}")).collect();
+        let wanted = json!({ "alerts": { "keywords": [{ "word": "FOH", "aliases": aliases }] } });
+        let (code, paths) = issues(store.update(&patch(wanted)));
+        assert_eq!(code, ErrorCode::InvalidConfig);
+        assert_eq!(paths, ["alerts.keywords[0].aliases"]);
+
+        home.write(&old_file().replace("index = 3", "index = 0"));
+        let ReloadOutcome::Invalid(issues) = store.reload() else {
+            panic!("a wrong input number must be reported");
+        };
+        // Not the limits: they do not have to be corrected.
+        let paths: Vec<&str> = issues.iter().map(|issue| issue.path.as_str()).collect();
+        assert_eq!(paths, ["channels[0].index"]);
+        assert_eq!(store.active().channels[0].name, "Director");
+    }
+
+    /// The running settings are not the user's: writing them over the file would lose the show.
+    #[test]
+    fn built_in_defaults_never_replace_a_broken_file() {
+        let broken = "[[channels]]\nindex = 1\nname = \"Director\"\n[alerts\n";
+        let home = home(Some(broken));
+        let mut store = ConfigStore::open(&home.paths);
+        assert!(store.only_defaults());
+        for replace_invalid_file in [false, true] {
+            let update = UpdateConfig {
+                replace_invalid_file,
+                ..patch(json!({ "ui": { "font_scale": 1.5 } }))
+            };
+            let error = ApiError::from(store.update(&update).unwrap_err());
+            assert_eq!(error.code, ErrorCode::ConfigFileInvalid);
+            assert_eq!(error.issues[0].line, Some(4));
+            let hint = error.hint.unwrap();
+            assert!(
+                hint.contains("delete the file") && !hint.contains("restore"),
+                "{hint}"
+            );
+        }
+        assert!(matches!(
+            store.restore_file(),
+            Err(ConfigStoreError::OnlyDefaults { .. })
+        ));
+        assert_eq!(home.text(), broken);
+        // Muting must work in a show, whatever the file is.
+        assert!(store.set_muted(true).unwrap().applied);
+        store.set_muted(false).unwrap();
+
+        // Deleting the file is one way out.
+        fs::remove_file(home.paths.config_file()).unwrap();
+        assert!(matches!(store.reload(), ReloadOutcome::Invalid(_)));
+        assert!(!store.only_defaults());
+        home.write(broken);
+        store.reload();
+        assert!(store.only_defaults());
+        fs::remove_file(home.paths.config_file()).unwrap();
+        store.restore_file().unwrap();
+        assert!(!store.only_defaults());
+
+        // Correcting it is the other one. Then there is something to restore.
+        let home = self::home(Some(broken));
+        let mut store = ConfigStore::open(&home.paths);
+        home.write(&broken.replace("[alerts\n", ""));
+        assert!(matches!(store.reload(), ReloadOutcome::Changed(_)));
+        assert!(!store.only_defaults());
+        home.write(broken);
+        assert!(matches!(store.reload(), ReloadOutcome::Invalid(_)));
+        assert!(!store.only_defaults());
+        store.restore_file().unwrap();
+        assert!(home.text().contains("Director"));
     }
 
     /// The broken file stays while the alerts are muted, and the next valid one gets the value.
