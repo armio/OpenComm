@@ -72,6 +72,41 @@ fn a_home_that_cannot_exist_still_gives_a_message() {
     assert!(stderr.contains(&*home.to_string_lossy()), "{stderr}");
 }
 
+/// The app must transcribe also when nothing can be saved, and save again as soon as it can.
+#[test]
+fn an_unusable_folder_for_sessions_is_a_problem_and_no_end() {
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    fs::write(&sessions, "").unwrap();
+    let mut app = App::start(home.path());
+    let problem = |app: &mut App| {
+        if let Some(status) = app.0.as_mut().unwrap().try_wait().unwrap() {
+            panic!("the app ended: {status}");
+        }
+        let status = Command::new(env!("CARGO_BIN_EXE_opencomm"))
+            .args(["--json", "status"])
+            .env("OPENCOMM_HOME", home.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&status.stdout).into_owned();
+        status
+            .status
+            .success()
+            .then(|| text.contains(r#""kind": "log""#) || text.contains(r#""kind":"log""#))
+    };
+    let mut wait_for = |wanted: bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while problem(&mut app) != Some(wanted) {
+            assert!(Instant::now() < end, "the log problem is not {wanted}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    wait_for(true);
+    fs::remove_file(&sessions).unwrap();
+    wait_for(false);
+    assert!(fs::read_dir(&sessions).unwrap().count() > 0);
+}
+
 /// The terminal closes: the session has to end like with every other way to quit.
 #[test]
 fn a_closed_terminal_ends_the_app_in_order() {

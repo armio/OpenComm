@@ -132,17 +132,21 @@ impl AppPaths {
 
     /// Creates all folders. The config and run folders are made private to the user, because they
     /// hold the token and the socket.
+    ///
+    /// Without the folders for sessions, clips and logs the app still works, so they give no error
+    /// here: messages stay in memory, and the status names the problem.
     pub fn create(&self) -> io::Result<()> {
-        for dir in [
-            &self.config_dir,
-            &self.models,
-            &self.sessions,
-            &self.clips,
-            &self.logs,
-            &self.run,
-        ] {
+        let make = |dir: &PathBuf| {
             std::fs::create_dir_all(dir)
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
+        };
+        for dir in [&self.logs, &self.sessions, &self.clips] {
+            if let Err(error) = make(dir) {
+                tracing::error!("cannot create a folder: {error}");
+            }
+        }
+        for dir in [&self.config_dir, &self.models, &self.run] {
+            make(dir)?;
         }
         for dir in [&self.config_dir, &self.run] {
             use std::os::unix::fs::PermissionsExt;
