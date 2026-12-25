@@ -4,11 +4,12 @@ use objc2_core_audio::{
     AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
     AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyScope,
     AudioObjectPropertySelector, AudioObjectRemovePropertyListener, kAudioDevicePropertyDataSource,
-    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreamConfiguration,
-    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBuiltIn,
-    kAudioHardwarePropertyDevices, kAudioHardwarePropertyTranslateUIDToDevice,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+    kAudioDevicePropertyHogMode, kAudioDevicePropertyNominalSampleRate,
+    kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyTransportType,
+    kAudioDeviceTransportTypeBuiltIn, kAudioHardwarePropertyDevices,
+    kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
+    kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
 use objc2_core_foundation::CFString;
@@ -167,6 +168,20 @@ pub fn nominal_rate(device: AudioObjectID) -> Option<f64> {
             kAudioDevicePropertyNominalSampleRate,
             kAudioObjectPropertyScopeGlobal,
             0f64,
+        )
+    }
+}
+
+/// The process that holds a device for itself, -1 when it is free. Only read: a write would take the
+/// device away from the show.
+pub fn hog_owner(device: AudioObjectID) -> Option<i32> {
+    // SAFETY: the property is a `pid_t`, a 32 bit integer.
+    unsafe {
+        property(
+            device,
+            kAudioDevicePropertyHogMode,
+            kAudioObjectPropertyScopeGlobal,
+            -1i32,
         )
     }
 }

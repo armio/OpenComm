@@ -208,7 +208,31 @@ fn choose(
 fn open_error(error: cpal::Error) -> OpenError {
     match error.kind() {
         ErrorKind::PermissionDenied => OpenError::PermissionDenied,
+        // `EBUSY` of ALSA: a hardware input opens only once.
+        ErrorKind::DeviceBusy => OpenError::InUse(error.to_string()),
         _ => OpenError::Failed(error.to_string()),
+    }
+}
+
+/// The program that holds a device for itself. `owner` is the hog mode of the device: the id of a
+/// process, or -1 when the device is free.
+#[cfg(any(test, target_os = "macos"))]
+fn another_program(owner: Option<i32>, ours: u32) -> Option<u32> {
+    let owner = u32::try_from(owner?).ok()?;
+    (owner != 0 && owner != ours).then_some(owner)
+}
+
+/// CoreAudio gives only a number when a device does not start, so this asks who holds the device.
+/// It only reads.
+#[cfg(target_os = "macos")]
+fn explain(id: &str, error: OpenError) -> OpenError {
+    let OpenError::Failed(reason) = error else {
+        return error;
+    };
+    let owner = crate::macos::device_from_uid(uid(id)).and_then(crate::macos::hog_owner);
+    match another_program(owner, std::process::id()) {
+        Some(process) => OpenError::InUse(format!("process {process} holds the device ({reason})")),
+        None => OpenError::Failed(reason),
     }
 }
 
@@ -250,10 +274,11 @@ impl Opener for DeviceOpener {
         }
         let (mut sink, reader, stats) = rt_ring(format.channels, format.ring_frames());
         sink.watch_pauses(format.sample_rate);
-        let guard = start(&device, &id.to_string(), &current, sink, stats.clone())?;
+        let id = id.to_string();
+        let guard = start(&device, &id, &current, sink, stats.clone())?;
         Ok(OpenStream {
             format,
-            id: id.to_string(),
+            id,
             name,
             started_at: Utc::now(),
             reader,
@@ -283,7 +308,7 @@ fn start(
     stats: Arc<StreamStats>,
 ) -> Result<Box<dyn Send>, OpenError> {
     let unit = crate::auhal::InputUnit::open(uid(id), current.format, sink, stats)
-        .map_err(OpenError::Failed)?;
+        .map_err(|error| explain(id, OpenError::Failed(error)))?;
     Ok(Box::new(unit))
 }
 
@@ -428,6 +453,27 @@ mod tests {
             OpenError::NotFound("Dante Virtual Soundcard".into()).to_string(),
             "Dante Virtual Soundcard is not available"
         );
+    }
+
+    #[test]
+    fn only_the_system_says_that_another_program_has_the_device() {
+        let error = |kind| open_error(cpal::Error::new(kind));
+        assert!(matches!(
+            error(ErrorKind::DeviceBusy),
+            OpenError::InUse(reason) if !reason.is_empty()
+        ));
+        for kind in [
+            ErrorKind::UnsupportedConfig,
+            ErrorKind::BackendError,
+            ErrorKind::DeviceNotAvailable,
+        ] {
+            assert!(matches!(error(kind), OpenError::Failed(_)), "{kind:?}");
+        }
+
+        assert_eq!(another_program(Some(4711), 42), Some(4711));
+        for owner in [None, Some(-1), Some(0), Some(42)] {
+            assert_eq!(another_program(owner, 42), None, "{owner:?}");
+        }
     }
 
     #[test]

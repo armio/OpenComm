@@ -50,7 +50,8 @@ pub struct Timing {
     pub loss_report: Duration,
     pub poll: Duration,
     /// Until the first audio after a start, some devices need long to open and to send something.
-    /// So long the device is not lost, the driver is not stuck and the stream stays open.
+    /// So long the device is not lost, the driver is not stuck and the stream stays open. A stream
+    /// that stayed silent gives the next one more time, see [`Supervisor::silence_limit`].
     pub first: Duration,
     /// A device that takes longer to open and to send its first audio is slow, which is no failure.
     pub slow: Duration,
@@ -229,7 +230,7 @@ pub struct Supervisor {
     attempt: Option<Attempt>,
     /// The attempt takes long, but nothing is wrong yet.
     slow: bool,
-    /// Streams in a row that opened and sent nothing.
+    /// Streams that opened and sent nothing in time, since the start or the last audio.
     mute_streams: u32,
     /// The device list changed while a call was running.
     devices_changed: bool,
@@ -369,9 +370,11 @@ impl Supervisor {
                 Answer::Done(Err(error)) => {
                     let kind = match &error {
                         OpenError::NotFound(_) => DeviceFailure::NotConnected,
-                        OpenError::Ambiguous(_)
-                        | OpenError::PermissionDenied
-                        | OpenError::Failed(_) => DeviceFailure::CannotOpen,
+                        OpenError::Ambiguous(_) => DeviceFailure::Ambiguous,
+                        OpenError::InUse(_) => DeviceFailure::InUse,
+                        OpenError::PermissionDenied | OpenError::Failed(_) => {
+                            DeviceFailure::CannotOpen
+                        }
                     };
                     self.fail(Failure::NeverRan, kind, error.to_string(), None);
                     None
@@ -812,14 +815,20 @@ impl Supervisor {
         }
     }
 
-    /// How long a stream may take for its first audio. A device that had run counts as lost after
-    /// `stall`, but one that needs longer after each opening would then be closed again and again.
+    /// How long a stream may take for its first audio: 10, 20, then 30 s, or 3, 6, 10, 20, then 30 s
+    /// for a device that had run. With a fixed time, a device that always needs longer would be closed
+    /// again and again and never run.
     fn silence_limit(&self) -> Duration {
-        if self.is_first() {
-            return self.timing.first;
+        let Timing { first, stall, .. } = self.timing;
+        let mut limit = if self.is_first() { first } else { stall };
+        for _ in 0..self.mute_streams.min(16) {
+            limit = if limit < first {
+                (limit * 2).min(first)
+            } else {
+                (limit + first).min(first * 3)
+            };
         }
-        let factor = 1u32 << self.mute_streams.min(16);
-        (self.timing.stall * factor).min(self.timing.first.max(self.timing.stall))
+        limit
     }
 
     /// `first` is the time of the first audio.
@@ -1160,13 +1169,33 @@ mod tests {
         meters: Arc<Meters>,
     }
 
+    fn timing() -> Timing {
+        let ms = Duration::from_millis;
+        Timing {
+            first_retry: ms(40),
+            max_retry: ms(100),
+            stall: ms(1000),
+            healthy: Duration::from_secs(60),
+            settle: ms(10),
+            loss_report: ms(200),
+            poll: ms(5),
+            first: ms(2000),
+            slow: ms(600),
+            driver: ms(400),
+            close: ms(300),
+        }
+    }
+
     fn rig() -> Rig {
+        rig_with(timing())
+    }
+
+    fn rig_with(timing: Timing) -> Rig {
         let (tx, events) = mpsc::channel();
         let (sink, frames) = frame_channel(1000);
         let meters = Arc::new(Meters::new());
         let opener = FakeOpener::default();
         let factory = opener.clone();
-        let ms = Duration::from_millis;
         let capture = AudioCapture::with_opener(
             Arc::new(move || Box::new(factory.clone())),
             CaptureParts {
@@ -1177,19 +1206,7 @@ mod tests {
                 }),
                 thread_init: Arc::new(|| {}),
             },
-            Timing {
-                first_retry: ms(40),
-                max_retry: ms(100),
-                stall: ms(1000),
-                healthy: Duration::from_secs(60),
-                settle: ms(10),
-                loss_report: ms(200),
-                poll: ms(5),
-                first: ms(2000),
-                slow: ms(600),
-                driver: ms(400),
-                close: ms(300),
-            },
+            timing,
         );
         Rig {
             capture,
@@ -1791,6 +1808,75 @@ mod tests {
         assert_eq!(lost_devices(&more), 0);
     }
 
+    /// A driver that needs 15 s where a try ends after 10 s.
+    #[test]
+    fn a_device_that_always_needs_longer_runs_at_the_second_try() {
+        let ms = Duration::from_millis;
+        let rig = rig_with(Timing {
+            first: ms(600),
+            slow: ms(200),
+            ..timing()
+        });
+        for _ in 0..2 {
+            rig.device_is_there();
+        }
+        let start = Instant::now();
+        rig.start(DVS, &[1]);
+        let first = rig.stream();
+        assert!(rig.is_closed(&first));
+        assert!(start.elapsed() >= ms(600));
+        let mut second = rig.stream();
+        thread::sleep(ms(900));
+        second.play(480);
+        let events = rig.until(|s| s.state == CaptureState::Running);
+        // The reports are those of a device that never starts.
+        assert_eq!(events.iter().filter(|e| is_slow(e)).count(), 1);
+        assert_eq!(lost_devices(&events), 1);
+        assert!(matches!(rig.event(), CaptureEvent::DeviceRecovered { .. }));
+        assert_eq!(rig.opener.attempts.lock().unwrap().len(), 2);
+
+        // A new start begins with the short time again.
+        rig.capture.stop();
+        rig.device_is_there();
+        rig.start(DVS, &[1]);
+        let mute = rig.stream();
+        let opened = Instant::now();
+        assert!(rig.is_closed(&mute));
+        assert!(opened.elapsed() < ms(1100), "{:?}", opened.elapsed());
+    }
+
+    #[test]
+    fn the_time_for_the_first_audio_grows_to_30_s() {
+        let opener = FakeOpener::default();
+        let opener: OpenerFactory = Arc::new(move || Box::new(opener.clone()));
+        let parts = CaptureParts {
+            sink: Arc::new(frame_channel(1).0),
+            meters: Arc::default(),
+            events: Arc::new(|_| {}),
+            thread_init: Arc::new(|| {}),
+        };
+        let (_commands, queue) = mpsc::channel();
+        let shared = Arc::default();
+        let mut supervisor = Supervisor::new(opener, parts, Timing::default(), shared, queue);
+        for (had_audio, expected) in [
+            (false, [10, 20, 30, 30, 30, 30]),
+            (true, [3, 6, 10, 20, 30, 30]),
+        ] {
+            supervisor.outage = Some(Outage {
+                since: Duration::ZERO,
+                at: Utc::now(),
+                had_audio,
+                reported: false,
+                grace: Instant::now(),
+            });
+            let limits = [0, 1, 2, 3, 4, u32::MAX].map(|silent| {
+                supervisor.mute_streams = silent;
+                supervisor.silence_limit().as_secs()
+            });
+            assert_eq!(limits, expected);
+        }
+    }
+
     #[test]
     fn a_device_that_comes_back_slowly_gets_more_time_with_each_attempt() {
         let rig = rig();
@@ -1817,15 +1903,15 @@ mod tests {
         let has = |failure| move |s: &CaptureStatus| s.failure == Some(failure);
         rig.start(DVS, &[1]);
         rig.until(has(DeviceFailure::NotConnected));
-        for error in [
-            OpenError::Failed("cannot start: error -10875".into()),
-            OpenError::Ambiguous("Rio".into()),
-            OpenError::PermissionDenied,
+        let failed = OpenError::Failed("cannot start: error -10875".into());
+        for (error, failure) in [
+            (OpenError::Ambiguous("Rio".into()), DeviceFailure::Ambiguous),
+            (OpenError::InUse("busy".into()), DeviceFailure::InUse),
+            (failed, DeviceFailure::CannotOpen),
+            (OpenError::PermissionDenied, DeviceFailure::CannotOpen),
         ] {
             refuse(error.clone());
-            rig.until(|s| {
-                s.failure == Some(DeviceFailure::CannotOpen) && s.reason == Some(error.to_string())
-            });
+            rig.until(|s| s.failure == Some(failure) && s.reason == Some(error.to_string()));
         }
         let event = loop {
             let event = rig.event();

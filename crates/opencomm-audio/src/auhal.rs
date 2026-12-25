@@ -645,12 +645,20 @@ mod tests {
             let input = listed.iter().find(|input| input.id == id);
             assert_eq!(input.map(|input| input.channels), channels, "{id}");
         }
+        if listed.is_empty() {
+            log!("SKIPPED: this computer has no audio input, so no buffer limit is proven");
+            return;
+        }
+        let mut proven = 0;
         for input in &listed {
             let format = StreamFormat {
                 sample_rate: input.sample_rate_hz,
                 channels: input.channels,
             };
             let uid = input.id.split_once(':').expect("a CoreAudio id").1;
+            // Shows whether the system answers.
+            let owner = macos::device_from_uid(uid).and_then(macos::hog_owner);
+            log!("{:?}: hog mode {owner:?} (-1 is free)", input.name);
             let (sink, _reader, stats) = rt_ring(format.channels, format.ring_frames());
             let unit = match InputUnit::open(uid, format, sink, stats) {
                 Ok(unit) => unit,
@@ -679,6 +687,12 @@ mod tests {
             );
             assert_eq!(status, 0);
             assert!(frames >= LEAST_BUFFER_FRAMES, "{frames}");
+            proven += 1;
         }
+        log!(
+            "{proven} of {} inputs with a proven buffer limit",
+            listed.len()
+        );
+        assert!(proven > 0, "no input could be opened");
     }
 }

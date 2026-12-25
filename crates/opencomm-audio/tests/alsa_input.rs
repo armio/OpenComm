@@ -5,14 +5,22 @@
 
 use opencomm_audio::{AudioCapture, CaptureParts, CpalDevices, InputSource};
 use opencomm_core::{
+    api::DeviceList,
     frames::{AudioBlock, FrameMessage, frame_channel},
     levels::Meters,
     model::ChannelIndex,
+    status::{CaptureState, DeviceFailure},
     traits::{AudioDevices, CaptureControl, CaptureRequest},
 };
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 const NAME: &str = "opencomm_test";
+const TWIN: &str = "opencomm_twin";
 const WANTED: usize = 20;
 
 #[test]
@@ -29,8 +37,15 @@ fn every_channel_of_a_device_arrives_under_its_number() {
     let bindings: String = (0..4)
         .map(|n| format!("bindings.{n} {{ slave a channel {n} }}\n"))
         .collect();
+    // Two interfaces of the same model.
+    let twins: String = (1..=2)
+        .map(|n| {
+            format!("pcm.{TWIN}{n} {{ type null hint {{ show on description \"Twin box\" }} }}\n")
+        })
+        .collect();
     let text = format!(
         r#"<confdir:alsa.conf>
+{twins}
 pcm.{NAME} {{
   type file
   file /dev/null
@@ -111,4 +126,33 @@ pcm.{NAME} {{
             assert!(checked > 0, "channel {number} had only gaps");
         }
     }
+    two_inputs_with_the_name_are_ambiguous(&list);
+}
+
+/// The saved id is gone, and closing other programs would not help: the user has to choose.
+fn two_inputs_with_the_name_are_ambiguous(list: &DeviceList) {
+    let twins = list.inputs.iter().filter(|d| d.name == "Twin box");
+    assert_eq!(twins.count(), 2, "{list:#?}");
+    let capture = AudioCapture::new(
+        InputSource::Device,
+        CaptureParts {
+            sink: Arc::new(frame_channel(10).0),
+            meters: Arc::new(Meters::new()),
+            events: Arc::new(|event| println!("{event:?}")),
+            thread_init: Arc::new(|| {}),
+        },
+    );
+    capture.start(CaptureRequest {
+        device: "alsa:gone".into(),
+        device_name: Some("Twin box".into()),
+        channels: vec![],
+    });
+    let end = Instant::now() + Duration::from_secs(5);
+    while capture.status().failure.is_none() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let status = capture.status();
+    assert_eq!(status.state, CaptureState::Reconnecting);
+    assert_eq!(status.failure, Some(DeviceFailure::Ambiguous));
+    assert!(status.reason.is_some_and(|r| r.contains("\"Twin box\"")));
 }

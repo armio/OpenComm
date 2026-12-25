@@ -32,6 +32,9 @@ pub enum OpenError {
     Ambiguous(String),
     #[error("microphone access is denied")]
     PermissionDenied,
+    /// The system says that another program has the device for itself. Never a guess.
+    #[error("{0}")]
+    InUse(String),
     #[error("{0}")]
     Failed(String),
 }
