@@ -143,9 +143,13 @@ product of Audinate with its own licence. Nobody has tried this combination yet.
 
 ### Keywords with numbers
 
-A keyword such as `Q42` also finds "cue 42", "cue forty two", "cue four two", "cue number 42" and "pie cuarenta
-y dos". When a text can be read in two ways and one of them is a call of your keyword, OpenComm raises the
-alert, because a missed call is worse than a false one. The rules:
+A keyword such as `Q42` also finds "cue 42", "cue forty two", "cue four two", "cue number 42", "the next cue is
+42", "el cue es el 42" and "pie cuarenta y dos". When a text can be read in two ways and one of them is a call of
+your keyword, OpenComm raises the alert, because a missed call is worse than a false one.
+
+These words count as the cue word: Q, cue, queue and pie, with their plurals, and also "kiu", "kiú", "kyu", "kius" and
+"Hugh", because the speech models write these for a spoken "cue". "Hugh" counts only directly before a number, so a
+person called Hugh in "Hugh 5" raises `Q5`. The rules:
 
 - **One number stays whole.** "Cue 42" and "cue forty two" never raise `Q4`, and "cue 42.5" does not raise `Q42`.
 - **Separate numbers:** the longest beginning that is one of your keywords counts. "Cue four two" is `Q42`,
@@ -155,19 +159,27 @@ alert, because a missed call is worse than a false one. The rules:
   can write it, is `Q5` too.
 - **A time** does not either: "cue three two minutes" is `Q3`, and "cue twenty five minutes" is `Q20`.
 - **A count is no call:** "cue 42 seconds", "cue 42 times", "cue one more time" and "cue two of them" raise nothing.
-  Other nouns make a count only at the end of the sentence: "cue two bars." raises nothing, but "cue 12 people are
-  clear" is `Q12`.
-- **A letter:** `Q42A` finds "Q 42 A" and "cue forty two A". A letter that stands alone must be a capital in the
-  text. `Q42` is found there too, unless `Q42A` is also a keyword.
-- **Several cues:** "cues 5, 6 and 7" and "cue 42 and 43" raise each of them. "Cues 42 to 45" and "from cue 42 to
-  cue 45" raise all your cues in between, for up to 100 numbers.
+  Bars, beats, measures and people (compases, tiempos, personas) make a count only at the end of the sentence: "cue
+  two bars." raises nothing, but "cue 12 people are clear" is `Q12`. After "is" or "es" they always do: "the cue is 8
+  bars long" raises nothing. No other noun makes a count: "cue 3 mics" raises `Q3`, and "cue 42 and 3 mics" raises
+  `Q42` and `Q3`, if you have these keywords.
+- **A letter:** `Q42A` finds "Q 42 A", "Q42/A" and "cue forty two A". A letter that stands alone must be a capital in
+  the text. `Q42` is found there too, unless `Q42A` is also a keyword.
+- **Several cues:** "cues 5, 6 and 7", "cue 5, 6 and 7" and "cue 42 and 43" raise each of them. "Cues 42 to 45" and
+  "from cue 42 to cue 45" raise all your cues in between, for up to 100 numbers. If the model writes "cue five six and
+  seven" without a comma and `Q56` is one of your keywords, `Q56` and `Q7` are raised.
 
 These calls are still missed:
 
-- A cue whose word "cue" or "pie" the model does not write. This happens often in Spanish, see
-  [Speech models](#speech-models).
-- Words and numbers that the model joins in a way that no rule covers, such as "cuetres".
-- The second number in "cue 42 or 43", and the others in "cue 42 to 45" without "cues" or "from".
+- A cue whose word the model writes as something else, such as "Que cinco" or "Yo cinco". This happens often in
+  Spanish, see [Speech models](#speech-models). These are ordinary words before a number, so they do not count.
+- Words and numbers that the model joins in a way that no rule covers: "Kiutras" for "cue tres", or "Q2321" for "cue
+  veinte, tres, dos, uno".
+- Another word between the cue and its number: "cue uh 42", "cue el 42", "cue a cuarenta y dos", "cue number is 42".
+  Also "the next cues are 42 and 43"; "the next cue is 42" is found.
+- The letter in "cue forty-two, A" or "cue 42. A", where a comma or a full stop stands before it. That is `Q42`.
+- "Cues between 42 and 45", completely. The second number in "cue 42 or 43" and "cue 42 then 43". The others in "cue
+  42 to 45" and "cue numbers 42 to 45", without "cues" or "from", and in "cue 5, 6, 7", without "cues" or "and".
 - Lists of anything but cues: "mics 3 and 4" does not find `mic 3`. With `LX 42` as the keyword, "LX cues 42 and
   43" is not found; use `Q42`.
 
@@ -198,7 +210,9 @@ and goes on trying. It never opens another input.
 OpenComm finds an input by its id. Some interfaces get another id in another socket, so when the id is gone, it
 takes the only input with the same name. Once it has seen two inputs with that name at the same time, it
 remembers this, also after a restart, and goes by the id only: if your input is gone, it says so, and you
-choose. It cannot know about a second one that it never saw together with the first. So with two interfaces of
+choose. That stays so when you choose the other one, or the same one again. It ends when you choose an input with
+another name. The price is that OpenComm asks you once more when such an interface comes back in another socket.
+It cannot know about a second one that it never saw together with the first. So with two interfaces of
 the same model, connect both before you choose one.
 
 ### When the log cannot be saved
@@ -207,8 +221,12 @@ If the disk is full or the folder cannot be written, OpenComm says so, keeps the
 saves them as soon as it can. Until then they are lost if the app closes. From the first such message, the
 message ids go on from a much higher number, so that an agent does not mistake later messages for old ones.
 When only a text file cannot be written, nothing is lost: it is written again, complete, from the session.
-After a crash the session goes on, with a line that says for how long OpenComm was not running, and its text
-files are written again from the session too. What you typed into them by hand is gone then.
+
+After a crash, the session goes on if OpenComm starts again within two hours of the last message. A line says for
+how long it was not running, and the text files are written again from the session. What you typed into them by hand
+is gone then. After more than two hours a new session begins, and a text file of the old one can lack messages. The
+session itself has them all: `opencomm session list` shows its id, and `opencomm export txt --session <id>` writes the
+whole text.
 
 ## Speech models
 
@@ -288,12 +306,26 @@ So more than half of the badly wrong messages have no mark, and on a slow or bus
 are the hardest: "Go" can become "Yeah" without a mark. Keywords raise their alert in unclear messages too,
 because a missed call is worse than a doubtful alert.
 
-**The word "cue" can be lost, and then no keyword finds the call.** "Cue cinco" often becomes "Pues cinco". Of
-24 clips of a cue with a countdown in synthetic voices, such as "cue five, three, two, one, go", the default
-model raised the alert in 10 of 12 in English, but only in 3 of 12 in Spanish. Parakeet Ultra had 11 and 2.
-It is not only the countdown: of 186 clips of 31 kinds of calls, chosen because they are hard, the default model
-raised it in 102 of 126 in English and in 9 of 60 in Spanish. Its text had "cue" or "Q" in 119 of them, and 110 of
-these raised it.
+**The word "cue" can be lost, and then no keyword finds the call.** In Spanish that is about half of the calls. The
+numbers are clips that raised every expected keyword, without noise, in one run of each model. All voices are
+synthetic: no real crew has been recorded yet.
+
+| Calls | Cohere Transcribe 2.0 | Parakeet Ultra |
+|---|---|---|
+| English, a cue with a countdown: "cue five, three, two, one, go" | 10 of 12 | 11 of 12 |
+| English, chosen because they are hard, with the 12 above | 106 of 126 | 102 of 126 |
+| Spanish, chosen because they are hard, "cue" said as crews do ("kiu") | 31 of 60 | 36 of 60 |
+| Spanish, plain calls with "kiu": "luces cue veinte, va" | 34 of 60 | 35 of 60 |
+| Spanish, with "pie" | 16 of 30 | 17 of 30 |
+
+When the model hears the Spanish word, it usually writes "Q", and then the alert nearly always comes (144 of 152
+clips). Otherwise it writes "que" or "yo", or joins the word with the number. The voice matters as much as the word:
+with the default model, one voice had 33 of 40 calls and another one 10 of 40. The two models are too close to say
+which is better for Spanish. Earlier versions of this page said 9 of 60 for the hard Spanish calls, and 3 of 12
+for those with a countdown. Those voices read "cue" by Spanish rules, "kwe", which no crew says.
+
+So try it with the people who will call your show, and compare "cue" with "pie":
+[check 13](docs/first-run-on-a-mac.md#13-calls-that-are-hard) of the list for a real Mac says how.
 Confirm anything that matters on comms.
 
 ## Development

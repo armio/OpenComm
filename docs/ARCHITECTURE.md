@@ -112,13 +112,22 @@ these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of t
 - Some models write the cue and the countdown as one number, "Q5321 go". From four digits on, and only after a cue,
   the part before the countdown counts when no other keyword is found there.
 - Before a unit the last number belongs to the unit: "cue three two minutes" is Q3, "cue twenty five minutes" Q20.
-- A number before a unit of time or "times" is a count and no call. So are "one more time" and "two of them". Other
-  nouns, and "of" with a number, make a count only at the end of the clause: "cue two bars." and "1 of 3" are none,
-  but "cue 12 people are clear", "cue 5 of 12 is ready" and "cue 42 of the second act" are calls.
-- One letter behind the number belongs to the cue: "cue 42 A" is Q42A. Behind a space it must be a capital, and "a",
-  "y", "o", "e" and "I" are always words. Q42 is found there only when Q42A is no keyword.
-- After "cues" or "pies" every number of a list is a cue. After one "cue" the numbers behind "and", "y" and "&" are.
-  A range ("cues 42 to 45", "from cue 42 to cue 45") is every keyword whose number lies in it, up to 100 numbers.
+- A number before a unit of time or "times" is a count and no call. So are "one more time" and "two of them". Bars,
+  beats, measures and people (compases, tiempos, personas), and "of" with a number, make a count only at the end of
+  the clause: "cue two bars." and "1 of 3" are none, but "cue 12 people are clear", "cue 5 of 12 is ready" and "cue 42
+  of the second act" are calls. No other noun makes a count: "cue 42 and 3 mics" is Q42 and Q3.
+- The words for a cue are Q, cue, queue and pie, their plurals, and what the models write for them: "kiu", "kiú",
+  "kyu", "kius" and, directly before a number, "Hugh". Never "que", "yo", "you", "pues", "fue" or "kilo", which are
+  ordinary words before a number.
+- "Number", "numbers", "número", "números", "no.", "is", "es" and "es el" can stand between the cue and its number.
+  After "is" and "es" a number that counts is never a cue: "the cue is 8 bars long".
+- One letter behind the number belongs to the cue: "cue 42 A", "Q42.A" and "Q42/A" are Q42A. Unless it hangs on the
+  digit it must be a capital, not before an apostrophe ("C'mon"), and "a", "y", "o", "e" and "I" are always words. Q42
+  is found there only when Q42A is no keyword.
+- After "cues" or "pies" every number of a list is a cue. After one "cue" the numbers behind "and", "y" and "&" are,
+  and with them those before the "and" that commas separate: "cue 5, 6 and 7". Without commas the joined number goes
+  first: "Q five six and seven" is Q56 and Q7 if there is a Q56, otherwise Q5, Q6 and Q7. A range
+  ("cues 42 to 45", "from cue 42 to cue 45") is every keyword whose number lies in it, up to 100 numbers.
   The hits of a range share one place in the text.
 
 Ordinary speech needs about a millisecond with the longest list of keywords. The worst texts and lists that anybody
@@ -201,8 +210,12 @@ full case, atomics, and `EventSink` functions that return at once.
    the app opens none of them and the user must choose (`DeviceFailure::Ambiguous`). Once the app has seen two
    inputs with the name at the same time, it saves `input.device_name_shared = true`. From then on only the id
    counts, also after a restart and when one of the two is left: it opens no other input and saves no other id.
-   A new choice of the input removes the mark. A second input that was never seen together with the first
-   cannot be known. `DeviceList::find_input_device` is the only place with this rule.
+   The mark is knowledge about the name. It stays when an input with the same name is chosen, also the same
+   one again, whoever chooses it. It goes when an input with another name is chosen, or none. While it is set,
+   a device that is given by its name and not by its id is not opened: the answer is `device_ambiguous`. Only
+   the input that the app had open goes on, and can be opened again when it comes back. A request for
+   `device_name_shared = false` is ignored, with a warning. A second input that was never seen together with
+   the first cannot be known. `DeviceList::find_input_device` is the only place with this rule.
 7. Alert tones play only on the output that the user chose. `auto` means the internal speakers of the
    Mac. When the output is missing there is no sound. Nothing plays on the system default output,
    which may feed the PA.
@@ -260,7 +273,9 @@ it again with the whole session in it, and a marker says so. Text and CSV files 
 their UTC offset, in CSV in the column `utc_offset`. When only a text file cannot be written, the
 problem is `TextFiles`: the session is safe, and the file is made again from it, without a gap, as soon
 as that works. A text file that is new or empty although its session has messages is made from the session too. So is
-every text file of a session that goes on after a crash, because lines may be missing in the middle of it.
+every text file of a session that goes on after a crash, because lines may be missing in the middle of it. A session
+that is too old to go on (two hours after its last record) keeps its text files as they are; an export has every
+message.
 
 Message ids go up, also across restarts, as long as messages are saved. A message that cannot be saved may be
 gone after a crash, and then the next run does not know its id. So after messages that could not be saved,
@@ -323,6 +338,9 @@ UI --> UpdateConfig ---------------------+        |
   out the copy with the channels. Files with other names are never deleted. What the app writes for
   itself, the id of a device that came back, makes no copy, and neither does a repeated change of the
   same value, such as mute on and off. Only `input.device_name_shared` is written with a copy.
+  If the file is invalid or cannot be written, this mark counts in memory at once, also for the next start of the
+  capture, and is saved with the next valid load or successful write. Until then it is kept in
+  `config.last-good.toml`, so only a restart while that cannot be written either loses it.
 - Muting works while the file is invalid or cannot be written. It is then only in memory until the next
   valid save. `RestoreConfigFile` writes the running configuration back and keeps the broken file as a
   copy. It is for the user, not for agents: over MCP this request and `replace_invalid_file` are always

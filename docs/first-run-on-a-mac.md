@@ -2,7 +2,8 @@
 
 Nobody has run OpenComm on a real Mac with an audio interface, Dante or a touchscreen. This list is for
 the first person who does. **Do it on a system that is not in a show, and with the PA off.** The checks
-that protect a show come first. If one of the checks 1 to 10 fails, stop there and report it. You need
+that protect a show come first. If one of the checks 1 to 10 fails, stop there and report it. A text that is
+only cut off, or a step that you cannot do, is something to write down and not a reason to stop. You need
 not do the whole list: every single result helps. Checks 1 to 20 are meant for one sitting: 2 to 9 and 11
 need the audio devices, 12 to 20 one input with speech on it. Check 21 takes a whole show day.
 
@@ -45,8 +46,13 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
   notifications only after you have answered that. Until then the state is "Opening the input". After you
   allow it, the meter moves.
 - **Then:** switch the permission off in System Settings, Privacy & Security, Microphone, and start again.
-  OpenComm must say that macOS blocks the audio input, and must not show "Listening" over silence.
-- **Report:** both dialogs, their order, and what the window said.
+  OpenComm must say that macOS blocks the audio input, and must not show "Listening" over silence. Switch it on
+  again.
+- **Then:** press Start, make the overlay window as small as possible, set "Text size" to its largest and the
+  language to Spanish, and download the default model in the settings under Speech. The overlay shows this state only
+  while OpenComm listens and no other model is loaded. You must be able to read all of it, without a break inside a
+  word, and after the download "Escuchando", without a restart of the app. Set the text size and the language back.
+- **Report:** both dialogs, their order, what the window said, and a picture of a state that is cut off.
 
 ### 2. A USB interface keeps its settings
 
@@ -73,6 +79,8 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
   language Spanish. You must be able to read the whole state, "Abriendo la entrada" and then "Sigue abriendo".
   While it says "Sigue abriendo", press Stop, then Start, and then quit with Cmd-Q. Each must work within a
   second, also when the device never sends audio. Set the text size and the language back.
+- **If the device opens too quickly** to read "Still opening" or to press anything while it shows, write that down
+  and go on: the check has not failed. A text that is cut off is a report, not a reason to stop.
 - **Report:** the version of Dante Virtual Soundcard, its channel count, how many seconds the slow
   start took, and a picture of a state that is cut off.
 
@@ -121,18 +129,29 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
   another socket. Do the same by stopping and starting Dante Virtual Soundcard.
 - **Expect:** within a few seconds there is an alert, a band that names the device, and a line in the log.
   OpenComm does not open another input. When the device is back, it goes on by itself with the same
-  channels, and the log says how long it was gone.
-- **Then:** if you have two interfaces of the same model, connect both, choose one, and press Start. Note the line
-  `device` in `config.toml`. Unplug only the chosen one and wait a minute: OpenComm says that it is not
-  connected, or asks you to choose, and never shows "Listening" on the other one. Quit, open OpenComm again with
-  only the other one connected, and press Start: the same, and the line `device` has not changed. Plug the chosen
-  one into its old socket: OpenComm goes on with it. In another socket it can have a new id. Then OpenComm
-  asks you to choose.
+  channels, and the log says how long it was gone. This is so in the other socket too, as long as you have only one
+  interface of this model, and `config.toml` has no line `device_name_shared = true` afterwards.
+- **Then:** if you have two interfaces of the same model, A and B, do these steps in this order and look at
+  `config.toml` after each:
+  1. Connect only A, choose it, and press Start. Plug in B while OpenComm listens. Within a few seconds the file has
+     the line `device_name_shared = true`, and the audio goes on without a gap.
+  2. Open Settings, Input. Both have the same name and a different id under it, which you can read to its last
+     character. Write down whether the id alone told you which one is A.
+  3. Unplug A and wait a minute. OpenComm says that it is not connected, or asks you to choose, and never shows
+     "Listening" on B. The line `device` has not changed.
+  4. Tap "Choose input" and then B. It asks for no second tap, because nothing is being heard. Within a few seconds
+     it says "Listening", and the meter follows B. The settings of B in Audio MIDI Setup are the same as before.
+  5. Press Stop, unplug B, connect only A, and press Start. OpenComm must not open A: it says that B is not
+     connected, or asks you to choose. Quit, open OpenComm again, and press Start: the same. The line `device` still
+     has the id of B.
+  6. Plug B into its old socket: OpenComm goes on with it. In another socket it can have a new id. Then OpenComm
+     asks you to choose.
 - **Then:** if you have software that can take an input for itself alone ("exclusive" or "hog" mode), let it
   take this input, and press Start in OpenComm. OpenComm must say that another app uses the input, must not
   take it away from that app, and must start by itself when the app gives it back.
 - **Report:** the times, whether you had to do anything, and whether the interface kept its settings. For two
-  interfaces the input that the settings showed at each step, and for the last part the name of the other software.
+  interfaces the number of each step that went differently, with the lines `device` and `device_name_shared`, and for
+  the last part the name of the other software.
 
 ### 9. Sleep and wake
 
@@ -164,7 +183,7 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
 
 ### 12. The speed of the speech model
 
-- **Do:** download the default model in the settings under Speech, and let your usual show software run.
+- **Do:** use the default model, and let your usual show software run.
   Let one person say 20 short calls in Spanish and English on one channel. Do it again with "Check doubtful
   text twice" switched off, and switch it on again. Do both once more while a second person says a short sentence
   on another channel right after each call, and let the first person speak unclearly. Then let three people talk
@@ -187,17 +206,24 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
   3. "Cue twenty, three, two, one, go", five times.
   4. "Cue forty-two A, go" and "Cue cuarenta y dos A, dale".
   5. "Cue twelve, people are clear, go" and "Cue doce, personas fuera, dale", without a long pause.
-  6. "Standby cues five, six and seven", quickly.
-  7. An announcement of 12 s, read as you would in a show, without a long pause.
-  8. "Standby para el cue 42" next to loud music, until a message has the tag "Unclear".
-- **Expect:** each call from 1 to 6 raises the strong alert, for the right keyword: `Q20` and not `Q23` in 3, `Q42A`
-  in 4 when the text shows a capital A, and all three in 6. When the text has no "cue" or "pie", no alert comes:
-  that is a [known limit](../README.md#keywords-with-numbers). The announcement comes soon after its last word, as
+  6. "Standby cues five, six and seven" and "Standby cue five, six and seven", quickly.
+  7. "Cue twenty-three, go" and "Cue twenty-three, three, two, one, go", three times each.
+  8. "The next cue is forty-two".
+  9. "Cue cuarenta y dos, dale" and "Pie cuarenta y dos, dale", ten times each, best by the people who will call the
+     show. Then "Cue cuarenta y dos, ya", five times.
+  10. An announcement of 12 s, read as you would in a show, without a long pause.
+  11. "Standby para el cue 42" next to loud music, until a message has the tag "Unclear".
+- **Expect:** each call from 1 to 9 raises the strong alert, for the right keyword: `Q20` and not `Q23` in 3, `Q42A`
+  in 4 when the text shows a capital A, all three in both forms of 6, and `Q23` and never `Q20` in 7. In 9 it is `Q42`;
+  when the model writes "ya" as a capital "A", it is `Q42A`. Not every call will come, above all in Spanish: when the
+  text has no word for a cue, or joins it with the number, there is no alert. That is a
+  [known limit](../README.md#keywords-with-numbers). The announcement comes soon after its last word, as
   one message or as several. A part whose first word is more than 12 s old when its text appears has the tag
   "Late"; no other part has it. The unclear message has the mark of the keyword, the tag "Unclear" and the
   strong alert together, in the main window, in the overlay and in the notification.
-- **Report:** the text that OpenComm wrote for each call from 1 to 6, also when the alert was right. For the
-  announcement: the number of messages, their tags, and the seconds from the last word to the text.
+- **Report:** the text that OpenComm wrote for each call from 1 to 9, also when the alert was right. For 9, how many of
+  the ten had the alert with "cue" and with "pie", and how often "ya" became "A": use the word that works better in
+  your show. For the announcement: the number of messages, their tags, and the seconds from the last word to the text.
 
 ## C. Do you notice it?
 
