@@ -14,13 +14,17 @@ use opencomm_core::{
 use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 /// Shorter than [`protocol::FIRST_REQUEST_TIMEOUT`], after which the app closes the connection.
 const FRESH: Duration = Duration::from_secs(5);
+
+/// How long a refused connection is tried again. See [`queue_is_full`].
+const QUEUE_PATIENCE: Duration = Duration::from_millis(500);
+const QUEUE_RETRY: Duration = Duration::from_millis(25);
 
 pub struct Client {
     socket: PathBuf,
@@ -45,13 +49,42 @@ pub(crate) fn socket_path(paths: &AppPaths) -> Result<PathBuf, ApiError> {
     })
 }
 
-pub(crate) fn connect_error(error: &io::Error) -> ApiError {
+fn connect_error(error: &io::Error) -> ApiError {
     match error.kind() {
         // Nobody listens on the socket of an app that crashed.
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             not_running("OpenComm is not running")
         }
         _ => ApiError::new(ErrorCode::Io, format!("control socket: {error}")),
+    }
+}
+
+/// True while a connection that failed after `waited` is worth another try. When many clients arrive
+/// at the same moment, the queue in front of the app is full. macOS then refuses a connection as if
+/// nobody listened, and Linux refuses one that does not block. The app empties the queue quickly.
+fn queue_is_full(error: &io::Error, waited: Duration) -> bool {
+    use io::ErrorKind::{ConnectionRefused, WouldBlock};
+    matches!(error.kind(), ConnectionRefused | WouldBlock) && waited < QUEUE_PATIENCE
+}
+
+fn connect(socket: &Path) -> Result<UnixStream, ApiError> {
+    let start = Instant::now();
+    loop {
+        match UnixStream::connect(socket) {
+            Err(e) if queue_is_full(&e, start.elapsed()) => std::thread::sleep(QUEUE_RETRY),
+            result => return result.map_err(|e| connect_error(&e)),
+        }
+    }
+}
+
+/// Like [`connect`], without blocking the thread.
+pub(crate) async fn connect_async(socket: &Path) -> Result<tokio::net::UnixStream, ApiError> {
+    let start = Instant::now();
+    loop {
+        match tokio::net::UnixStream::connect(socket).await {
+            Err(e) if queue_is_full(&e, start.elapsed()) => tokio::time::sleep(QUEUE_RETRY).await,
+            result => return result.map_err(|e| connect_error(&e)),
+        }
     }
 }
 
@@ -75,7 +108,7 @@ impl Client {
 
     fn connect_as(paths: &AppPaths, origin: Origin) -> Result<Self, ApiError> {
         let socket = socket_path(paths)?;
-        let stream = UnixStream::connect(&socket).map_err(|e| connect_error(&e))?;
+        let stream = connect(&socket)?;
         Ok(Self {
             socket,
             stream: Some(stream),
@@ -96,7 +129,7 @@ impl Client {
         }
         let mut stream = match self.stream.take() {
             Some(stream) => stream,
-            None => UnixStream::connect(&self.socket).map_err(|e| connect_error(&e))?,
+            None => connect(&self.socket)?,
         };
         let answer = exchange(&mut stream, &line, timeout).map_err(|e| lost(&e))?;
         if !answer.is_empty() {
@@ -230,5 +263,54 @@ mod tests {
         drop(app);
         or_closed(client.set_read_timeout(Some(Duration::from_secs(1)))).unwrap();
         assert_eq!((&client).read(&mut [0; 4]).unwrap(), 0);
+    }
+
+    /// Fills the queue of a listener that accepts nothing for the first 100 ms.
+    async fn full_queue(socket: &Path) -> std::thread::JoinHandle<()> {
+        use std::os::fd::AsRawFd;
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        // SAFETY: the descriptor belongs to `listener`, which is open. This only shortens its queue.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+        let mut waiting = Vec::new();
+        let error = loop {
+            match tokio::net::UnixStream::connect(socket).await {
+                Ok(stream) => waiting.push(stream),
+                Err(error) => break error,
+            }
+            assert!(waiting.len() < 64, "the queue is never full");
+        };
+        assert!(queue_is_full(&error, Duration::ZERO), "{error:?}");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            // One more than those that waited: the client of the test.
+            for _ in 0..=waiting.len() {
+                listener.accept().unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn a_full_queue_does_not_mean_that_the_app_is_not_running() {
+        let folder = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let socket = folder.path().join("blocking");
+        let app = runtime.block_on(full_queue(&socket));
+        connect(&socket).unwrap();
+        app.join().unwrap();
+        // The app is gone, and its socket file is still there.
+        let start = Instant::now();
+        let error = connect(&socket).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AppNotRunning);
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let socket = folder.path().join("async");
+        runtime.block_on(async {
+            let app = full_queue(&socket).await;
+            connect_async(&socket).await.unwrap();
+            app.join().unwrap();
+        });
     }
 }

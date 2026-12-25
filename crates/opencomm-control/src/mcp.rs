@@ -35,10 +35,7 @@ use rmcp::{
     tool, tool_handler, tool_router,
 };
 use std::sync::Arc;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 /// Clients cut this at 2,048 characters.
@@ -145,9 +142,7 @@ async fn blocking<T: Send + 'static>(
 async fn remote(paths: &AppPaths, request: Request) -> ApiResult {
     let socket = client::socket_path(paths)?;
     let timeout = protocol::client_timeout(&request);
-    let mut stream = UnixStream::connect(&socket)
-        .await
-        .map_err(|e| client::connect_error(&e))?;
+    let mut stream = client::connect_async(&socket).await?;
     let line = protocol::encode(&Call {
         client: Origin::Mcp,
         request,
