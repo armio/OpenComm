@@ -1276,7 +1276,6 @@ impl Controller {
     fn complete_capture(&self, mut status: CaptureStatus) -> CaptureStatus {
         if self.waiting_for_permission {
             status.state = CaptureState::Starting;
-            status.device = self.config().input.device.clone();
             status.reason = Some("waiting for the microphone permission".into());
         } else if self.restart.at.is_some() && !status.state.is_active() {
             // It starts again by itself in a moment.
@@ -1288,10 +1287,14 @@ impl Controller {
         } else {
             let input = &self.config().input;
             // The capture goes on naming the device that it had.
-            let is_old = !status.state.is_active() || status.device.is_none();
-            if is_old && status.device != input.device {
-                status.device.clone_from(&input.device);
-                status.device_name = None;
+            let is_old =
+                self.waiting_for_permission || !status.state.is_active() || status.device.is_none();
+            if is_old {
+                if status.device != input.device {
+                    status.device.clone_from(&input.device);
+                    status.device_name = None;
+                }
+                status.device_name_shared = input.device_name_shared;
             }
             if status.device == input.device && status.device_name.is_none() {
                 status.device_name.clone_from(&input.device_name);

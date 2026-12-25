@@ -2190,6 +2190,38 @@ mod tests {
         assert_eq!(last(), "port-1");
     }
 
+    /// The configuration still has the old id when the device is lost, and that id can be the second
+    /// device now.
+    #[test]
+    fn after_a_loss_the_open_id_counts_before_the_configuration_has_it() {
+        let rig = rig();
+        *rig.opener.id.lock().unwrap() = Some("port-2".into());
+        rig.device_is_there();
+        rig.capture.start(CaptureRequest {
+            device: "port-1".into(),
+            device_name: Some("Rio".into()),
+            device_name_shared: false,
+            channels: vec![channel(1)],
+        });
+        let mut stream = rig.stream();
+        stream.play(480);
+        rig.until(|s| s.state == CaptureState::Running);
+        rig.opener.shared.store(true, Relaxed);
+        rig.capture.send(Command::DevicesChanged);
+        rig.until(|s| s.device_name_shared);
+
+        // No start with the new id comes before the loss.
+        rig.opener.shared.store(false, Relaxed);
+        stream.stats.set_fault(Fault::Disconnected);
+        while rig.opener.attempts.lock().unwrap().len() < 3 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let attempts = rig.opener.attempts.lock().unwrap().clone();
+        let asked: Vec<_> = attempts.iter().map(|(device, _)| device.as_str()).collect();
+        assert_eq!(asked[0], "port-1");
+        assert!(asked[1..].iter().all(|id| *id == "port-2"), "{asked:?}");
+    }
+
     /// The first id can be another device now. Without the mark it is an old request for the same one,
     /// see `a_device_that_comes_back_with_another_id_is_the_same_device`.
     #[test]

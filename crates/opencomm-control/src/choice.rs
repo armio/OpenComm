@@ -45,8 +45,7 @@ fn new_input<'a>(request: &'a Request, config: &Config) -> Option<(&'a str, Opti
     input(request).filter(|(device, _)| !is_configured(device, config))
 }
 
-/// The configured device once more, while only its id counts. The store takes this for a new choice,
-/// after which the name counts again.
+/// The configured device once more, while only its id counts.
 fn same_input_by_id<'a>(request: &'a Request, config: &Config) -> Option<&'a str> {
     let (device, _) = input(request)?;
     (config.input.device_name_shared && is_configured(device, config)).then_some(device)
@@ -99,7 +98,10 @@ pub fn check(
     };
     if let Some((device, name)) = new_input(request, config) {
         let force = matches!(&*request, Request::SetInput(input) if input.force);
-        match devices.map(|list| list.find_input_device(device, name, false)) {
+        // Two inputs had this name, so it does not say which one is meant.
+        let shared = config.input.shared_name();
+        let is_shared = shared.is_some_and(|shared| device == shared || name == Some(shared));
+        match devices.map(|list| list.find_input_device(device, name, is_shared)) {
             // The same code as for a device that is not there, so that the window offers `force` too.
             None if running && !force => {
                 return Err(ApiError::new(ErrorCode::DeviceNotFound, unknown(device)).hint(

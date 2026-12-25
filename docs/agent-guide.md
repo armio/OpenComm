@@ -62,7 +62,13 @@ configuration and the list of devices also work while the app is closed.
    is the same interface on another port. Once it has seen two inputs with that name at the same time, it
    remembers this (`input.device_name_shared` in the configuration) and goes by the id only. When that input
    is gone, it says so and never opens the other one: ask the user, then call `set_input` with the `id` of
-   the one they want. It cannot know about a second input that it never saw together with the first.
+   the one they want. This stays so when you choose an input with the same name, also the same one again,
+   and ends when you choose one with another name, or none. While it is set, `device` must be an `id`. The
+   name is refused with `device_ambiguous` while capture runs; while it is stopped, the name is accepted
+   with a warning, and then nothing is opened, except perhaps the input that was open before. The app may
+   save this key by itself when the devices are listed, also for a read-only agent, so a change with
+   `if_revision` can give `conflict` after it. Setting the key to `false` is ignored, with a warning. The
+   app cannot know about a second input that it never saw together with the first.
 4. `update_config`:
    ```json
    {"patch": {"transcription": {"vocabulary": ["Marisol", "cue", "standby", "monitores"]}, "alerts": {"keywords": ["audio", "sonido", {"word": "FOH", "aliases": ["front of house"]}, "monitores"]}}}
@@ -71,14 +77,16 @@ configuration and the list of devices also work while the app is closed.
    current one with `get_config` first. Only models with `uses_vocabulary` in `list_models` use the
    vocabulary. There is no language setting. Keywords also match other spellings of the same call, so
    these need no alias: "standby" finds "stand by", "prevenidos" and, at the start of a sentence,
-   "atentos"; "Q42" finds "Q-42", "cue forty two", "cue cuarenta y dos" and "pie 42". When that
-   raises false alerts, for example "standby" in "I stand by what I said", add `"exact": true`:
+   "atentos"; "Q42" finds "Q-42", "cue forty two", "cue cuarenta y dos", "the next cue is 42" and
+   "pie 42". When that raises false alerts, for example "standby" in "I stand by what I said", add `"exact": true`:
    `{"word": "standby", "exact": true}` matches only the word and its aliases as they are written,
    without regard to case, accents and punctuation. A keyword has at most 20 aliases, and each word
    or alias at most 60 characters; a change with more is refused.
 
    Keywords for cues, such as "Q42". When a text can be read in two ways and one of them is a call of a
-   keyword, the app raises the alert, because a missed call is worse than a doubtful one.
+   keyword, the app raises the alert, because a missed call is worse than a doubtful one. The words for a cue
+   are Q, cue, queue and pie, their plurals, and what the models write when they hear "cue": "kiu", "kiú", "kyu",
+   "kius" and, directly before a number, "Hugh". So "Hugh 5" raises Q5 also when it is a person.
 
    | Heard | Alert for |
    |---|---|
@@ -86,17 +94,26 @@ configuration and the list of devices also work while the app is closed.
    | "cue five three two one", "Q1 3, 2, 1, go" | Q5 and Q1. Three or more steps down to one are a countdown, so "cue twenty three two one" is Q20; it is Q23 only when Q20 is no keyword and Q23 is |
    | "cue twenty five minutes", "cue three two minutes" | Q20 and Q3: a cue with a time after it |
    | "cue 42 seconds", "cue two times", "give the cue one more time", "two of them" | nothing: the number counts something |
-   | "cue two bars.", "cue 12 people are clear go" | nothing for the first; Q12 for the second. Before other nouns, and before "of", a number is a count only when the sentence ends there |
-   | "cue 42 A", "cue 42A", "cue forty two A" | Q42A; Q42 when Q42A is no keyword. A letter that stands alone must be a capital, and "I" never counts |
-   | "cues 5, 6 and 7", "cue 42 and 43" | every number in the list |
+   | "cue two bars.", "cue 12 people are clear go" | nothing for the first; Q12 for the second. Before bars, beats, measures and people (compases, tiempos, personas), and before "of", a number is a count only when the sentence ends there. No other noun makes a count: "cue 42 and 3 mics" raises Q42 and Q3 |
+   | "the next cue is 42", "el cue es el 42", "cue number 42", "cue numbers 42 and 43" | the cues. Nothing when the number counts something: "the cue is five seconds late", "the cue is 8 bars long" |
+   | "cue 42 A", "cue 42A", "Q42.A", "Q42/A", "cue forty two A" | Q42A; Q42 when Q42A is no keyword. A letter that stands alone must be a capital, "I" never counts, and neither does a letter before an apostrophe ("C'mon") |
+   | "cues 5, 6 and 7", "cue 5, 6 and 7", "cue 42 and 43" | every number in the list. "Cue five six and seven", without a comma, is Q56 and Q7 when Q56 is a keyword, otherwise Q5, Q6 and Q7 |
    | "cues 42 to 45", "from cue 42 to cue 45" | every keyword from 42 to 45, for ranges of up to 100 numbers |
 
-   The same holds in Spanish: "cue veinte tres dos uno", "pies 5 al 8", "del cue 42 al 45".
+   The same holds in Spanish: "cue veinte tres dos uno", "pies 5 al 8", "del cue 42 al 45". "Diez y seis" is 16.
 
-   What stays uncertain: "cue 42 to 45" without "from", and "cue 42 or 43", raise only Q42. Lists and ranges
-   work for cues, not for "mics 3 and 4". A keyword such as "LX 42" is not found in "LX cues 42 and 43", but
-   "Q42" is. "Cue one one" and "cue two one" are 11 and 21. The model can also hear the word "cue" wrong
-   ("Pues cinco"), and then there is no alert.
+   What stays uncertain:
+
+   - Only Q42 is raised by "cue 42 to 45" and "cue numbers 42 to 45" without "cues" or "from", by "cue 42 or 43"
+     and "cue 42 then 43", and by "cue 42, 43, 44" without "cues" or "and".
+   - Nothing is raised by "cue uh 42", "cue el 42", "cue a cuarenta y dos", "cue number is 42", "the next cues
+     are 42 and 43" and "cues between 42 and 45".
+   - The letter is not found behind a comma or a full stop with a space: "cue forty-two, A" is Q42.
+   - Lists and ranges work for cues, not for "mics 3 and 4". A keyword such as "LX 42" is not found in "LX cues
+     42 and 43", but "Q42" is. "Cue one one" and "cue two one" are 11 and 21.
+   - The model can write another word for "cue" ("Que cinco", "Yo cinco"), and then there is no alert. In tests
+     with synthetic voices that happened in about half of the Spanish calls. Do not promise the user that every
+     called cue raises an alert.
 5. `list_models`. When the active model is `not_downloaded`, call `download_model`, then call
    `list_models` every few seconds until the state is `ready`. The app loads the model by itself.
    The model marked `recommended` fits the memory of this computer best. When it is not the active
@@ -126,8 +143,9 @@ To start listening whenever the app opens, set `input.auto_start` to `true`.
    each number and each name in `channels` that no channel has now: it is mistyped, or the channel was
    renamed or removed, and you would wait for it in vain. In `get_transcript` it names only the names that no
    saved message has either, and no numbers. Both warn about `keywords_only` with only `"OpenComm"` in
-   `channels`. There is no warning for a channel that is switched off, and none for a list with only
-   `"OpenComm"` without `keywords_only`: that one gives the messages of the app and no speech.
+   `channels`. `wait_for_messages` also warns about `keywords_only` while `alerts.keywords` is empty, because
+   then no message can ever match. There is no warning for a channel that is switched off, and none for a list
+   with only `"OpenComm"` without `keywords_only`: that one gives the messages of the app and no speech.
 5. **Do not filter the speech away.** With `channels` or `keywords_only` the messages of the app itself
    (below) do not come, and a show in which nothing is heard looks like a quiet one.
    - With `channels` alone, add `"OpenComm"` to the channels that you follow:
@@ -224,7 +242,7 @@ them is refused as a whole with `read_only`. Only `mcp.port` is open to you.
 | Tool | Changes something | Works while the app is closed |
 |---|---|---|
 | `get_status` | no | no |
-| `list_audio_devices` | no | yes |
+| `list_audio_devices` | no, but the app may save `input.device_name_shared`, see "Set up from zero", step 3 | yes |
 | `get_config` | no | yes |
 | `get_config_schema` | no | yes |
 | `update_config` | yes | yes |
@@ -314,7 +332,7 @@ keywords in the answers are not those of the user. Do not set them up again. Sho
 | `transcription_behind` | The computer is too slow for the model. Speech that waits longer than `transcription.max_wait_s` is dropped and gives an `audio_missed` message. Offer a faster model |
 | `model`, `model_on_processor` | The model is not loaded, or runs without the graphics processor, which is slow |
 | `log`, `clips` | Messages or audio clips are not saved. Messages stay in memory, and the app tries again every 5 seconds. Tell the user before they close the app |
-| `text_files` | The session is saved, but one of its txt, csv or srt files is not, for example because another program holds it. The app writes it anew, with every message of the session, as soon as that works, and once more at the start after a crash. What somebody typed into the file by hand is lost then |
+| `text_files` | The session is saved, but one of its txt, csv or srt files is not, for example because another program holds it. The app writes it anew, with every message of the session, as soon as that works, and once more when it starts again within two hours after a crash. The text files of an older session stay as they are: `export_session` with its `session_id`, which `opencomm session list` shows, writes a complete one. What somebody typed into the file by hand is lost then |
 | `sound`, `download`, `socket` | The last alert sound, the last download, or the command line and the bridge do not work |
 
 ## Register the MCP server

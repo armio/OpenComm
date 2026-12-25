@@ -186,6 +186,7 @@ impl FakeCapture {
             Err(e) => CaptureStatus {
                 state: CaptureState::Reconnecting,
                 device: Some(request.device.clone()),
+                device_name: request.device_name.clone(),
                 device_name_shared,
                 since,
                 reason: Some(e.message),
@@ -202,10 +203,11 @@ impl FakeCapture {
     }
 
     /// Capture is stopped, and its status has the last device.
-    pub fn keep_name(&self, id: &str, name: &str) {
+    pub fn keep_name(&self, id: &str, name: &str, shared: bool) {
         self.set(CaptureStatus {
             device: Some(id.into()),
             device_name: Some(name.into()),
+            device_name_shared: shared,
             ..Default::default()
         });
     }

@@ -257,10 +257,25 @@ fn the_microphone_question_comes_before_the_capture() {
     };
     let app = App::controller_with(home.path(), platform, &[]);
     app.set_up();
+    // The capture still names a device from before, and the status names the chosen one.
+    app.capture.keep_name("box-1", STAGE_BOX, true);
+    app.status();
+    let events = app.handle.subscribe();
     app.ask(Request::StartCapture).unwrap();
     until("capture runs", || {
         app.status().capture.state == CaptureState::Running
     });
+    let mut asking = drain(&events).into_iter().filter_map(|event| match event {
+        AppEvent::CaptureChanged(c) if c.state == CaptureState::Starting => Some(c),
+        _ => None,
+    });
+    let asking = asking.next().unwrap();
+    assert_eq!(asking.device.as_deref(), Some(DANTE));
+    assert_eq!(
+        asking.device_name.as_deref(),
+        Some("Dante Virtual Soundcard")
+    );
+    assert!(!asking.device_name_shared);
     assert!(app.platform.take_calls().contains(&Call::AskMicrophone));
     app.stop();
 
@@ -1659,7 +1674,28 @@ fn the_other_input_with_the_same_name_is_never_opened_by_itself() {
 
         set_device(&app, "box-2", false).unwrap();
         assert_eq!(app.status().capture.state, CaptureState::Running);
-        assert_eq!(saved_input(&app), ("box-2".into(), false));
+        assert_eq!(saved_input(&app), ("box-2".into(), true));
+        app.stop();
+
+        // The next day the first one is back, and the chosen one is not.
+        plugged.plug(&["box-1"]);
+        let app = App::with_boxes(home.path(), &plugged);
+        app.ask(Request::StartCapture).unwrap();
+        let is_waiting = |app: &App| {
+            assert_eq!(app.status().capture.state, CaptureState::Reconnecting);
+            assert_eq!(saved_input(app), ("box-2".into(), true));
+        };
+        is_waiting(&app);
+        // The name does not say which one, and the answer says so.
+        let by_name = json!({ "input": { "device": STAGE_BOX } });
+        app.patch(by_name.clone()).unwrap_err();
+        is_waiting(&app);
+        app.ask(Request::StopCapture).unwrap();
+        let reply = UpdateReply::try_from(app.patch(by_name).unwrap()).unwrap();
+        let warned = reply.warnings.iter().any(|w| w.contains("were named"));
+        assert!(warned, "{:?}", reply.warnings);
+        app.ask(Request::StartCapture).unwrap();
+        assert_eq!(app.status().capture.state, CaptureState::Reconnecting);
         app.stop();
     }
 }
@@ -1673,14 +1709,17 @@ fn an_input_that_is_chosen_while_two_have_its_name_is_found_by_its_id_only() {
         set_device(&app, id, false).unwrap();
         assert_eq!(saved_input(&app), (id.into(), true));
     }
-    // The other one is gone, and the user chooses this one again: the rule starts afresh.
+    // The other one is gone, and the user chooses this one again. Two still have this name.
     plugged.plug(&["box-2"]);
     set_device(&app, "box-2", false).unwrap();
-    assert_eq!(saved_input(&app), ("box-2".into(), false));
-    // The same input in another port.
+    assert_eq!(saved_input(&app), ("box-2".into(), true));
+    // Perhaps the same input in another port. The user must say so.
     plugged.plug(&["box-3"]);
     app.ask(Request::StartCapture).unwrap();
-    assert_eq!(saved_input(&app), ("box-3".into(), false));
+    assert_eq!(saved_input(&app), ("box-2".into(), true));
+    assert_eq!(app.status().capture.state, CaptureState::Reconnecting);
+    set_device(&app, "box-3", false).unwrap();
+    assert_eq!(saved_input(&app), ("box-3".into(), true));
     assert_eq!(app.status().capture.state, CaptureState::Running);
 
     // A late report about it does not mark the next choice, which has another name.
@@ -1694,6 +1733,59 @@ fn an_input_that_is_chosen_while_two_have_its_name_is_found_by_its_id_only() {
     app.capture.send(CaptureEvent::State(late));
     app.status();
     assert!(!app.handle.config().input.device_name_shared);
+    app.stop();
+}
+
+/// Only the capture sees the two inputs, and it does not run then, because the saved id is gone.
+#[test]
+fn a_shared_name_is_saved_while_the_device_is_missing() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::under(home.path());
+    paths.create().unwrap();
+    let text = format!("[input]\ndevice = \"box-0\"\ndevice_name = \"{STAGE_BOX}\"\n");
+    std::fs::write(paths.config_file(), text).unwrap();
+    let plugged = boxes(&["box-1", "box-2"]);
+    let app = App::with_boxes(home.path(), &plugged);
+    app.ask(Request::StartCapture).unwrap();
+    assert_eq!(app.status().capture.state, CaptureState::Reconnecting);
+    assert_eq!(saved_input(&app), ("box-0".into(), true));
+
+    // One of them is pulled out. The other one can be the wrong one, also for the next start.
+    plugged.plug(&["box-1"]);
+    app.ask(Request::StopCapture).unwrap();
+    app.ask(Request::StartCapture).unwrap();
+    assert_eq!(app.status().capture.state, CaptureState::Reconnecting);
+    assert_eq!(saved_input(&app), ("box-0".into(), true));
+    app.stop();
+}
+
+/// While nothing is open, the configuration says whether two inputs have the name of the device.
+#[test]
+fn the_status_takes_the_shared_name_from_the_configuration_while_stopped() {
+    let home = tempfile::tempdir().unwrap();
+    let plugged = boxes(&["box-1", "box-2"]);
+    let app = App::with_boxes(home.path(), &plugged);
+    let shown = |app: &App| {
+        let capture = app.status().capture;
+        assert_eq!(capture.state, CaptureState::Stopped);
+        (capture.device.unwrap(), capture.device_name_shared)
+    };
+    // Before the first start.
+    set_device(&app, "box-1", false).unwrap();
+    assert_eq!(shown(&app), ("box-1".into(), true));
+    app.ask(Request::StartCapture).unwrap();
+    assert!(app.status().capture.device_name_shared);
+    app.ask(Request::StopCapture).unwrap();
+    // The real capture goes on naming the device that it had.
+    app.capture.keep_name("box-1", STAGE_BOX, true);
+    assert_eq!(shown(&app), ("box-1".into(), true));
+    set_device(&app, "box-2", false).unwrap();
+    assert_eq!(shown(&app), ("box-2".into(), true));
+    let desk = json!({ "input": { "device": "desk", "device_name": "Desk" } });
+    app.patch(desk).unwrap();
+    assert_eq!(shown(&app), ("desk".into(), false));
+    app.patch(json!({ "input": { "device": null } })).unwrap();
+    assert!(!app.status().capture.device_name_shared);
     app.stop();
 }
 
@@ -1719,7 +1811,8 @@ fn the_status_names_the_chosen_device_while_none_is_open() {
     assert_eq!(shown(&app), dante);
 
     // The real capture goes on naming the device that it had. The window hears of the new choice.
-    app.capture.keep_name(DANTE, "Dante Virtual Soundcard");
+    app.capture
+        .keep_name(DANTE, "Dante Virtual Soundcard", false);
     let events = app.handle.subscribe();
     set_device(&app, "coreaudio:gone", false).unwrap();
     let told = drain(&events).into_iter().any(|event| match event {

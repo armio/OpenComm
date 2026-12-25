@@ -107,11 +107,20 @@ pub struct InputConfig {
     /// Name of that device, written by the app. When no device has the id, the only input with this name is used, unless device_name_shared is true. Remove it when you change device by hand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
-    /// Written by the app: true once two inputs with this name were connected at the same time. From then on only the id counts, and the app never opens another input with this name by itself. Setting device again, also to the same value, starts afresh.
+    /// Written by the app: true once two inputs with this name were connected at the same time. From then on only the id counts, and the app never opens another input with this name by itself. It stays when device is set to an input with the same name, and goes when that input has another name or device is removed. A request to set it to false is ignored.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub device_name_shared: bool,
     /// Start capturing when the app launches.
     pub auto_start: bool,
+}
+
+impl InputConfig {
+    /// The name that two inputs had at the same time, when `device_name_shared` says so. A `device` that
+    /// is this name and not an id is never opened.
+    pub fn shared_name(&self) -> Option<&str> {
+        let name = self.device_name.as_deref().or(self.device.as_deref());
+        name.filter(|_| self.device_name_shared)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

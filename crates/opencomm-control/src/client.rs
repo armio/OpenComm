@@ -333,7 +333,7 @@ mod tests {
         ask(&["b"], &choose("a"));
         assert_eq!(saved(), ("a".into(), true));
         ask(&["b"], &choose("b"));
-        assert_eq!(saved(), ("b".into(), false));
+        assert_eq!(saved(), ("b".into(), true));
         ask(&["a", "b"], &choose("a"));
         assert_eq!(saved(), ("a".into(), true));
     }

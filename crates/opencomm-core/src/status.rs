@@ -54,7 +54,7 @@ pub struct CaptureStatus {
     pub device: Option<String>,
     /// Name of the open device, or the last known name.
     pub device_name: Option<String>,
-    /// true when two or more connected inputs with this name were seen since capture started. If the device is gone then, another one with its name is never opened by itself: the user must choose.
+    /// true when two or more connected inputs with this name were seen since capture started; while none is open, the value of input.device_name_shared. If the device is gone then, another one with its name is never opened by itself: the user must choose.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_name_shared: bool,
     /// Set while running.

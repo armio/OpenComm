@@ -447,7 +447,9 @@ impl WaitQuery {
                 ));
             }
         }
-        if self.keywords_only && has_system && !has_channel {
+        if self.keywords_only && config.alerts.keywords.is_empty() {
+            warnings.push(NO_KEYWORDS.to_owned());
+        } else if self.keywords_only && has_system && !has_channel {
             warnings.push(NO_KEYWORDS_IN_SYSTEM_MESSAGES.to_owned());
         }
         warnings
@@ -462,6 +464,8 @@ pub(crate) fn sender_key(name: &str) -> String {
 fn is_same_sender(a: &str, b: &str) -> bool {
     sender_key(a) == sender_key(b)
 }
+
+const NO_KEYWORDS: &str = "keywords_only matches nothing: alerts.keywords is empty, so no new message can have a keyword. Leave out keywords_only, or ask the user which keywords to add";
 
 /// For a filter that asks the app itself for keywords.
 pub(crate) const NO_KEYWORDS_IN_SYSTEM_MESSAGES: &str = "keywords_only with only \"OpenComm\" in channels matches nothing: the messages of the app itself never have keywords. Leave out one of the two";
@@ -625,15 +629,16 @@ impl DeviceList {
     /// 1. The input with the id `device`.
     /// 2. `name_shared` is false: the only input with the exact name `device`, else the only one with
     ///    the name `name`. The id of a USB device without a serial number changes with the port.
-    /// 3. `name_shared` is true, because two inputs with that name were seen at the same time since the
-    ///    user chose this one: none. The one that is left can be the wrong one, and opening it would
+    /// 3. `name_shared` is true, because two inputs with that name were seen at the same time: none, also
+    ///    when `device` is that name. The one that is left can be the wrong one, and opening it would
     ///    show the crew another line as theirs. The user must choose.
     ///
     /// The error is `device_ambiguous` while two or more inputs have the name, and also for a device
     /// that was chosen by such a name instead of its id. Otherwise it is `device_not_found`.
     ///
-    /// For a new choice `name_shared` is false: it starts the rule afresh. Who sets it: see
-    /// [`ConfigStore::saw_inputs`](crate::config::ConfigStore::saw_inputs).
+    /// For a new choice `name_shared` is true when its `device` or its `name` is
+    /// [`InputConfig::shared_name`](crate::config::InputConfig::shared_name). Who sets the mark: see
+    /// [`ConfigStore`](crate::config::ConfigStore).
     pub fn find_input_device(
         &self,
         device: &str,
@@ -1038,6 +1043,19 @@ mod tests {
                 assert!(warning.contains(part), "{query:?}: {warning}");
             }
         }
+        // Without a keyword no message ever has one.
+        let keywords = std::mem::take(&mut config.alerts.keywords);
+        for (keywords_only, expected) in [(true, 1), (false, 0)] {
+            let query = WaitQuery {
+                channels: vec![name("DSM")],
+                keywords_only,
+                ..Default::default()
+            };
+            let warnings = query.warnings(&config);
+            assert_eq!(warnings.len(), expected, "{warnings:?}");
+            assert!(warnings.iter().all(|w| w.contains("alerts.keywords")));
+        }
+        config.alerts.keywords = keywords;
         // A channel that has the name of the app speaks.
         config.channels[0].name = "OpenComm".into();
         let query = WaitQuery {
