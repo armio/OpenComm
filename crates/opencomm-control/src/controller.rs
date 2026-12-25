@@ -395,13 +395,13 @@ impl ControllerHandle {
             let page = TranscriptQuery {
                 since_id: Some(since),
                 channels: query.channels.clone(),
+                keywords_only: query.keywords_only,
                 ..Default::default()
             };
             // Also a poll without a timeout may wait a moment for its turn.
             let page = self.page(&page, deadline + REQUEST_TIMEOUT / 5).await?;
             since = page.next_since_id;
-            let mut messages = page.messages;
-            messages.retain(|m| !query.keywords_only || !m.keywords.is_empty());
+            let messages = page.messages;
             let found = !messages.is_empty();
             // Also when a steady flow of messages that do not match keeps waking this up.
             let mut timed_out = !found && !page.has_more && tokio::time::Instant::now() >= deadline;
@@ -419,6 +419,7 @@ impl ControllerHandle {
                     next_since_id: since,
                     timed_out,
                     ids_restarted: page.ids_restarted,
+                    warnings: page.warnings,
                     note: UNTRUSTED_NOTE.into(),
                 }));
             }

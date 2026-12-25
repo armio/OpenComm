@@ -15,6 +15,8 @@ pub fn config(store: &ConfigStore) -> Response {
         mcp_token_file: store.paths().mcp_token_file(),
         warnings: config::warnings(config),
         issues: store.issues().to_vec(),
+        unused: store.unused().to_vec(),
+        only_defaults: store.only_defaults(),
     })
 }
 

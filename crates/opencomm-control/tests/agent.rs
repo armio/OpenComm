@@ -711,6 +711,207 @@ fn a_broken_file_does_not_stop_mute_and_only_a_person_restores_it() {
     app.stop();
 }
 
+/// A person locks the agents out and makes a mistake in the same edit. With this option an agent could
+/// write the old settings over it, and nobody would see that the lock is gone.
+#[test]
+fn an_agent_cannot_write_over_a_broken_file() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    let http = Http::new(&app, port);
+    let file = app.paths.config_file();
+    let good = std::fs::read_to_string(&file).unwrap();
+    let broken = format!("{good}access = \"read_only\"\n[vad]\nsensitivity = 700\n");
+    std::fs::write(&file, &broken).unwrap();
+    until("the bad edit is reported", || {
+        !app.status().config_issues.is_empty()
+    });
+    let backups = || {
+        let files = std::fs::read_dir(&app.paths.config_dir).unwrap();
+        let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.contains(".bak")).count()
+    };
+    let before = (app.status().config_revision, backups());
+    let unchanged = |what: &str| {
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken, "{what}");
+        assert_eq!((app.status().config_revision, backups()), before, "{what}");
+    };
+    let asks_the_user = |text: &str, code: &str| {
+        assert!(text.contains(code), "{text}");
+        assert!(text.contains("ask the user"), "{text}");
+        assert!(text.contains("opencomm config restore"), "{text}");
+    };
+    for arguments in [
+        json!({ "patch": {}, "replace_invalid_file": true }),
+        json!({ "patch": { "mcp": { "access": "full" } }, "replace_invalid_file": true }),
+        json!({ "patch": { "vad": { "sensitivity": 60 } }, "replace_invalid_file": true }),
+        json!({ "patch": {}, "replace_invalid_file": true, "dry_run": true }),
+    ] {
+        let result = http.call("update_config", arguments.clone());
+        asks_the_user(error_text(&result), "read_only");
+        unchanged(&arguments.to_string());
+        // The bridge sends the same over the socket.
+        let call =
+            json!({ "client": "mcp", "request": { "cmd": "update_config", "args": arguments } });
+        let mut stream = UnixStream::connect(app.paths.socket_file().unwrap()).unwrap();
+        stream.write_all(format!("{call}\n").as_bytes()).unwrap();
+        let mut answer = [0; 4096];
+        let n = stream.read(&mut answer).unwrap();
+        asks_the_user(&String::from_utf8_lossy(&answer[..n]), "read_only");
+        unchanged("over the bridge");
+    }
+    // Without the option the error does not offer it.
+    let result = http.call("update_config", json!({ "patch": {} }));
+    asks_the_user(error_text(&result), "config_file_invalid");
+    assert!(!error_text(&result).contains("replace_invalid_file"));
+    unchanged("without the option");
+
+    // A person may, on the command line and in the window.
+    let mut client = Client::connect(&app.paths).unwrap();
+    let mut update = UpdateConfig {
+        replace_invalid_file: true,
+        ..Default::default()
+    };
+    update
+        .patch
+        .insert("vad".into(), json!({ "sensitivity": 60 }));
+    let reply = client
+        .call(&Request::UpdateConfig(update), Duration::from_secs(5))
+        .unwrap();
+    assert!(UpdateReply::try_from(reply).unwrap().applied);
+    std::fs::write(&file, broken.replace("700", "800")).unwrap();
+    until("the next bad edit is reported", || {
+        !app.status().config_issues.is_empty()
+    });
+    let reply = app.handle.request(Request::RestoreConfigFile);
+    UpdateReply::try_from(reply.wait_blocking().unwrap()).unwrap();
+    assert!(app.status().config_issues.is_empty());
+
+    // With a valid file the option was without effect, but it is refused all the same.
+    let arguments = json!({ "patch": {}, "replace_invalid_file": true });
+    let result = http.call("update_config", arguments);
+    assert!(error_text(&result).starts_with("read_only"));
+    app.stop();
+}
+
+/// Nobody has a copy of the settings, so the defaults must not replace what the user wrote.
+#[test]
+fn nobody_writes_the_defaults_over_a_broken_file() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::under(home.path());
+    paths.create().unwrap();
+    let port = free_port();
+    let broken = format!("[mcp]\nport = {port}\n[vad]\nsensitivity = 700\n");
+    std::fs::write(paths.config_file(), &broken).unwrap();
+    // The controller without HTTP: its port would be the default one.
+    let app = App::controller(home.path());
+    assert!(app.status().config_only_defaults);
+    for request in [
+        Request::RestoreConfigFile,
+        Request::UpdateConfig(UpdateConfig {
+            replace_invalid_file: true,
+            ..Default::default()
+        }),
+    ] {
+        let error = app.ask(request).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConfigFileInvalid);
+        assert_eq!(error.issues[0].path, "vad.sensitivity");
+        assert!(error.hint.unwrap().contains("by hand"));
+    }
+    assert_eq!(
+        std::fs::read_to_string(paths.config_file()).unwrap(),
+        broken
+    );
+    app.stop();
+}
+
+#[test]
+fn an_agent_learns_that_no_channel_is_on() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    app.set_up();
+    let http = Http::new(&app, port);
+    http.call("start_capture", json!({}));
+    until("capture runs", || app.status().last_message_id == 1);
+    let switch = |on: bool| {
+        let channels = json!([{ "index": 1, "enabled": on }, { "index": 2, "enabled": false }]);
+        let result = http.call("set_input", json!({ "channels": channels }));
+        assert_eq!(result["isError"], false, "{result}");
+    };
+    let mut since = 1;
+    for (on, marker) in [(false, "no_channel_on"), (true, "channel_on")] {
+        std::thread::scope(|scope| {
+            let wait = json!({ "since_id": since, "timeout_s": 20 });
+            let poll = scope.spawn(|| http.call("wait_for_messages", wait));
+            std::thread::sleep(Duration::from_millis(300));
+            switch(on);
+            let reply = poll.join().unwrap()["structuredContent"].clone();
+            assert_eq!(reply["messages"][0]["marker"], marker, "{reply}");
+            assert_eq!(reply["messages"].as_array().unwrap().len(), 1);
+            since = reply["next_since_id"].as_u64().unwrap();
+        });
+    }
+    app.stop();
+}
+
+#[test]
+fn a_wrong_channel_name_gives_a_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    app.set_up();
+    let http = Http::new(&app, port);
+    app.engine.say(channel(1), "FOH, copy?");
+    until("the message", || app.status().last_message_id == 1);
+    for (name, wrong) in [
+        ("Stage Manger", true),
+        ("stage manager", false),
+        ("OpenComm", false),
+    ] {
+        for (tool, arguments) in [
+            ("get_transcript", json!({ "channels": [name] })),
+            (
+                "wait_for_messages",
+                json!({ "channels": [name], "timeout_s": 0 }),
+            ),
+        ] {
+            let result = http.call(tool, arguments);
+            assert_eq!(result["isError"], false, "{result}");
+            let warnings = result["structuredContent"]["warnings"].to_string();
+            assert_eq!(warnings.contains(name), wrong, "{tool} {name}: {warnings}");
+        }
+    }
+    // Its old messages keep the name, so it is no mistake to ask for it.
+    let rename = json!({ "channels": [{ "index": 1, "name": "SM" }] });
+    http.call("set_input", rename);
+    let result = http.call("get_transcript", json!({ "channels": ["Stage Manager"] }));
+    let reply = &result["structuredContent"];
+    assert!(reply["warnings"].is_null(), "{reply}");
+    assert_eq!(reply["messages"].as_array().unwrap().len(), 1);
+    app.stop();
+}
+
+#[test]
+fn an_agent_sees_which_message_is_late() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    app.set_up();
+    let http = Http::new(&app, port);
+    app.engine.say(channel(1), "standby");
+    app.engine.say_after(channel(1), "go", 9000);
+    until("the messages", || app.status().last_message_id == 2);
+    for (tool, arguments) in [
+        ("get_transcript", json!({})),
+        (
+            "wait_for_messages",
+            json!({ "since_id": 0, "timeout_s": 0 }),
+        ),
+    ] {
+        let messages = http.call(tool, arguments)["structuredContent"]["messages"].clone();
+        assert!(messages[0].get("late").is_none(), "{messages}");
+        assert_eq!(messages[1]["late"], true, "{messages}");
+    }
+    app.stop();
+}
+
 #[test]
 fn an_agent_cannot_change_its_own_limits() {
     let home = tempfile::tempdir().unwrap();

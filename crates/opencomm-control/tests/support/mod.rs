@@ -223,11 +223,15 @@ impl FakeEngine {
     }
 
     pub fn say_with_audio(&self, channel: ChannelIndex, text: &str, audio: Option<Arc<[f32]>>) {
-        self.transcribe(channel, text, audio, false);
+        self.transcribe(channel, text, audio, false, 300);
     }
 
     pub fn say_unclear(&self, channel: ChannelIndex, text: &str) {
-        self.transcribe(channel, text, None, true);
+        self.transcribe(channel, text, None, true, 300);
+    }
+
+    pub fn say_after(&self, channel: ChannelIndex, text: &str, latency_ms: u32) {
+        self.transcribe(channel, text, None, false, latency_ms);
     }
 
     fn transcribe(
@@ -236,6 +240,7 @@ impl FakeEngine {
         text: &str,
         audio: Option<Arc<[f32]>>,
         unclear: bool,
+        latency_ms: u32,
     ) {
         let utterance = UtteranceId(self.next.fetch_add(1, SeqCst));
         let started_at = Utc::now();
@@ -255,7 +260,7 @@ impl FakeEngine {
             channel,
             started_at,
             duration_ms: 1200,
-            latency_ms: 300,
+            latency_ms,
             transcript: Transcript {
                 text: text.into(),
                 unclear,

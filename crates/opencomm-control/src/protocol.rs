@@ -95,13 +95,20 @@ pub fn read_only(
     config: &opencomm_core::config::Config,
 ) -> Result<(), ApiError> {
     use opencomm_core::config::McpAccess;
-    // A person may be in the middle of an edit.
-    if origin == Origin::Mcp && *request == Request::RestoreConfigFile {
+    let replaces_file = match request {
+        Request::RestoreConfigFile => true,
+        // Whatever the patch says, and also when the file is valid: the answer must not depend on when
+        // the person saves the next mistake.
+        Request::UpdateConfig(update) => update.replace_invalid_file,
+        _ => false,
+    };
+    // A person may be in the middle of an edit, perhaps the one that locks the agents out.
+    if origin == Origin::Mcp && replaces_file {
         return Err(ApiError::new(
             ErrorCode::ReadOnly,
-            "agents cannot write over a broken config.toml with the running settings",
+            "agents cannot write over a broken config.toml with the running settings; nothing was changed",
         )
-        .hint("ask the user to do it in the window or with: opencomm config restore"));
+        .hint("ask the user to correct the lines in config_issues of get_status, or to restore the settings in use with the button in the window or with \"opencomm config restore\". For a change of a valid file, leave replace_invalid_file out"));
     }
     if origin == Origin::Mcp && request.is_mutating() && config.mcp.access == McpAccess::ReadOnly {
         return Err(ApiError::new(

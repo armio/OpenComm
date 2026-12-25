@@ -19,7 +19,7 @@ use opencomm_core::{
         ModelList, PermissionKind, Request, Response, SessionList, UpdateConfig,
     },
     backend::{EventBus, ReplySender},
-    config::{self, Config, ConfigChange, ConfigStore, ReloadOutcome},
+    config::{self, Config, ConfigChange, ConfigIssue, ConfigStore, ReloadOutcome},
     events::{Alert, AlertLevel, AppEvent, CaptureEvent, DropReason, EngineEvent, ModelEvent},
     model::{
         ChannelIndex, LossCause, Message, MessageId, MessageKind, NewMessage, SystemMarker,
@@ -133,7 +133,11 @@ pub(super) struct Controller {
     keep_awake: KeepAwake,
     losses: Losses,
     outage: Option<Outage>,
+    /// "No channel is on" is in the log since then. Neither "a channel is on" nor "stopped" is yet.
+    no_channel_since: Option<DateTime<Utc>>,
     restart: Restart,
+    /// What the last `ConfigFileState` said.
+    file_state: (Vec<ConfigIssue>, bool),
     /// Set while the app closes.
     unfinished: Option<BTreeMap<ChannelIndex, Unfinished>>,
 
@@ -173,6 +177,12 @@ fn device_error(name: &str, failure: DeviceFailure, reason: &str) -> ApiError {
             )
             .hint("connect it, or choose another one from list_audio_devices");
         }
+        // The reason says it already, and more may follow it.
+        DeviceFailure::Ambiguous => {
+            return ApiError::new(ErrorCode::DeviceAmbiguous, reason.trim_end_matches('.'))
+                .hint("ask the user, then choose one by its id from list_audio_devices");
+        }
+        DeviceFailure::InUse => "is used by another program",
         DeviceFailure::CannotOpen => "does not open",
         DeviceFailure::NoAudio | DeviceFailure::DriverStuck => "sends no audio",
     };
@@ -198,6 +208,7 @@ impl Controller {
         let log = open_log(&parts.paths, store.active());
         let config = store.active().clone();
         Self {
+            file_state: (store.unused().to_vec(), store.only_defaults()),
             keywords: KeywordMatcher::new(&config.alerts.keywords),
             config_tx: watch::Sender::new(config),
             last_id_tx: watch::Sender::new(log.last_id()),
@@ -225,6 +236,7 @@ impl Controller {
             keep_awake: KeepAwake::Off,
             losses: Losses::default(),
             outage: None,
+            no_channel_since: None,
             restart: Restart {
                 at: None,
                 delay: FIRST_RESTART_DELAY,
@@ -574,6 +586,18 @@ impl Controller {
                     }))
                 });
             }
+            Request::GetSessionMessages(query) => {
+                if self.log.reader().needs_disk(query.limit) {
+                    return self.on_file_thread(reply, move |reader| {
+                        Ok(Response::Transcript(reader.newest(query.limit)?))
+                    });
+                }
+                self.log
+                    .reader()
+                    .newest(query.limit)
+                    .map(Response::Transcript)
+                    .map_err(ApiError::from)
+            }
             Request::ExportSession(export) => {
                 return self.on_file_thread(reply, move |reader| {
                     let session = export.session_id.as_ref();
@@ -700,6 +724,7 @@ impl Controller {
             | Request::ListAudioDevices
             | Request::TestAlert(_)
             | Request::ListSessions
+            | Request::GetSessionMessages(_)
             | Request::ExportSession(_) => Err(ApiError::new(
                 ErrorCode::Internal,
                 "this request is not answered here",
@@ -805,6 +830,7 @@ impl Controller {
         if change.applied {
             self.apply(change, false);
         }
+        self.publish_file_state();
         Ok(Response::Update(reply))
     }
 
@@ -828,6 +854,19 @@ impl Controller {
                 tracing::warn!("config.toml is invalid: {}", list.join("; "));
                 self.publish(AppEvent::ConfigInvalid(issues));
             }
+        }
+        self.publish_file_state();
+    }
+
+    fn publish_file_state(&mut self) {
+        let state = (self.store.unused().to_vec(), self.store.only_defaults());
+        if self.file_state != state {
+            self.file_state = state.clone();
+            let (unused, only_defaults) = state;
+            self.publish(AppEvent::ConfigFileState {
+                unused,
+                only_defaults,
+            });
         }
     }
 
@@ -948,6 +987,28 @@ impl Controller {
         // The reason in it changed.
         if known(self) != before {
             self.publish(AppEvent::CaptureChanged(self.capture_status()));
+        }
+        self.mark_channels(no_channels, no_device);
+    }
+
+    /// For whoever only reads the log, such as an agent that waits for messages: one marker when nothing
+    /// is transcribed any more and one when a channel is on again. A stop ends it too, but then "stopped"
+    /// says so. Without a device there is nothing to listen to, and the log says that already.
+    fn mark_channels(&mut self, no_channels: bool, no_device: bool) {
+        let now = Utc::now();
+        if no_channels {
+            if self.no_channel_since.is_none() && !no_device {
+                self.no_channel_since = Some(now);
+                let text = "No channel is on. Nothing is transcribed";
+                self.add_marker(SystemMarker::NoChannelOn, now, 0, None, text);
+            }
+        } else if let Some(since) = self.no_channel_since.take()
+            && self.capture_wanted
+        {
+            let length = (now - since).num_milliseconds().max(0);
+            let length = u32::try_from(length).unwrap_or(u32::MAX);
+            let text = "A channel is on again";
+            self.add_marker(SystemMarker::ChannelOn, now, length, None, text);
         }
     }
 
@@ -1306,6 +1367,7 @@ impl Controller {
                     || self.parts.file_input.is_some()
                     || self.config().input.device.is_none();
                 if ended && std::mem::take(&mut self.capture_announced) {
+                    self.no_channel_since = None;
                     let marker = SystemMarker::CaptureStopped;
                     self.add_marker(marker, now, 0, None, "Capture stopped");
                 }
@@ -2032,6 +2094,8 @@ impl Controller {
             alerts_muted: config.alerts.muted,
             config_revision: config.revision(),
             config_issues: self.store.issues().to_vec(),
+            config_only_defaults: self.store.only_defaults(),
+            config_unused: self.store.unused().to_vec(),
             mcp_http: self.mcp_http.clone(),
             permissions: Permissions {
                 microphone: self.parts.platform.microphone_permission(),

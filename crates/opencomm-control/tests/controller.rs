@@ -5,10 +5,10 @@ mod support;
 use opencomm_core::{
     DEFAULT_MODEL_ID,
     api::{
-        Ack, ApiResult, ConfigReply, DeviceList, ErrorCode, ExportFormat, ExportReply,
-        ExportSession, FlagMessage, ModelInfo, ModelRef, NewSession, PermissionKind, Request,
-        RequestPermission, SetAlertsMuted, SetInput, TestAlert, TranscriptQuery, TranscriptReply,
-        UpdateReply, WaitQuery, WaitReply,
+        Ack, ApiResult, ChannelSelector, ConfigReply, DeviceList, ErrorCode, ExportFormat,
+        ExportReply, ExportSession, FlagMessage, ModelInfo, ModelRef, NewSession, PermissionKind,
+        Request, RequestPermission, SessionMessages, SetAlertsMuted, SetInput, TestAlert,
+        TranscriptQuery, TranscriptReply, UpdateReply, WaitQuery, WaitReply,
     },
     backend::AppBackend,
     events::{AlertLevel, AppEvent, CaptureEvent, DropReason, EngineEvent},
@@ -684,6 +684,20 @@ fn a_device_that_does_not_open_is_not_called_disconnected() {
     let error = input();
     assert_eq!(error.code, ErrorCode::Audio);
     assert!(error.message.contains("sends no audio: nothing came"));
+    // Only the system can say that another program has it, and two inputs with one name are connected.
+    app.capture.fail(DeviceFailure::InUse, "resource busy");
+    let error = input();
+    assert_eq!(error.code, ErrorCode::Audio);
+    assert_eq!(
+        error.message,
+        "Dante Virtual Soundcard is used by another program: resource busy"
+    );
+    let reason = "two inputs are named Dante Virtual Soundcard";
+    app.capture.fail(DeviceFailure::Ambiguous, reason);
+    let error = input();
+    assert_eq!(error.code, ErrorCode::DeviceAmbiguous);
+    assert_eq!(error.message, reason);
+    assert!(error.hint.unwrap().contains("ask the user"));
     let markers = all_messages(&app);
     let lost = markers
         .iter()
@@ -716,6 +730,89 @@ fn capture_without_a_channel_is_a_problem() {
     enable(false);
     app.ask(Request::StopCapture).unwrap();
     assert!(kinds(&app).is_empty());
+    app.stop();
+}
+
+/// Who only reads the log must see from where on nothing is transcribed, and until when.
+#[test]
+fn the_log_says_when_no_channel_is_on() {
+    use SystemMarker::{CaptureStarted, CaptureStopped, ChannelOn, NoChannelOn};
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    let enable = |on: bool| {
+        let channels = json!([
+            { "index": 1, "name": "Stage Manager", "enabled": on },
+            { "index": 2, "name": "Director", "enabled": false },
+        ]);
+        app.patch(json!({ "channels": channels })).unwrap();
+        app.status();
+    };
+    let mut seen = 0;
+    let mut new_markers = || {
+        app.status();
+        let all = all_messages(&app);
+        let new: Vec<_> = all[seen..].iter().map(|m| m.marker.unwrap()).collect();
+        seen = all.len();
+        new
+    };
+    enable(false);
+    assert!(new_markers().is_empty(), "nobody wants to listen");
+    app.ask(Request::StartCapture).unwrap();
+    assert_eq!(new_markers(), [NoChannelOn, CaptureStarted]);
+    // Other changes do not repeat it.
+    app.patch(json!({ "vad": { "sensitivity": 60 } })).unwrap();
+    app.ask(Request::StartCapture).unwrap();
+    assert!(new_markers().is_empty());
+    std::thread::sleep(Duration::from_millis(60));
+    enable(true);
+    assert_eq!(new_markers(), [ChannelOn]);
+    let last = all_messages(&app).pop().unwrap();
+    assert!((60..15_000).contains(&last.duration_ms), "{last:?}");
+    app.patch(json!({ "vad": { "sensitivity": 50 } })).unwrap();
+    assert!(new_markers().is_empty());
+
+    // A stop ends it, and its own marker says so. The next start begins again.
+    enable(false);
+    app.ask(Request::StopCapture).unwrap();
+    assert_eq!(new_markers(), [NoChannelOn, CaptureStopped]);
+    enable(true);
+    enable(false);
+    assert!(new_markers().is_empty(), "nobody wants to listen");
+    app.ask(Request::StartCapture).unwrap();
+    assert_eq!(new_markers(), [NoChannelOn, CaptureStarted]);
+
+    // The same for a device that is taken away while capture stays wanted.
+    app.patch(json!({ "input": { "device": null } })).unwrap();
+    assert_eq!(new_markers(), [CaptureStopped]);
+    app.patch(json!({ "vad": { "sensitivity": 60 } })).unwrap();
+    assert!(new_markers().is_empty());
+    app.patch(json!({ "input": { "device": DANTE } })).unwrap();
+    assert_eq!(new_markers(), [NoChannelOn, CaptureStarted]);
+    enable(true);
+    assert_eq!(new_markers(), [ChannelOn]);
+    app.stop();
+}
+
+#[test]
+fn the_last_message_with_a_keyword_is_found_behind_others() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.engine.say(channel(1), "FOH, sube monitores");
+    for i in 0..5 {
+        app.engine.say(channel(2), &format!("line {i}"));
+    }
+    let query = TranscriptQuery {
+        keywords_only: true,
+        limit: Some(1),
+        ..Default::default()
+    };
+    let reply: TranscriptReply = app.get(Request::GetTranscript(query));
+    assert_eq!(reply.messages.len(), 1);
+    assert_eq!(reply.messages[0].text, "FOH, sube monitores");
+    // A follower goes on after everything that it was not shown.
+    assert_eq!(reply.next_since_id, 6);
     app.stop();
 }
 
@@ -1471,5 +1568,55 @@ fn a_change_that_nobody_waits_for_any_more_is_not_made() {
     assert_eq!(error.code, ErrorCode::Timeout);
     assert!(error.message.contains("nothing was changed"));
     assert!(!app.handle.config().alerts.muted);
+    app.stop();
+}
+
+/// The shared part of the core crate reaches the clients of the controller.
+#[test]
+fn a_session_a_wrong_name_and_a_limit_are_answered() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::full(home.path()).unwrap();
+    app.set_up();
+    for i in 0..3 {
+        app.engine.say(channel(1), &format!("line {i}"));
+    }
+    until("the messages", || speech(&app).len() == 3);
+    let query = |limit| Request::GetSessionMessages(SessionMessages { limit });
+    let all: TranscriptReply = app.get(query(None));
+    assert_eq!(all.messages, all_messages(&app));
+    let last: TranscriptReply = app.get(query(Some(1)));
+    assert_eq!(last.messages, all.messages[all.messages.len() - 1..]);
+
+    let wrong = TranscriptQuery {
+        channels: vec![ChannelSelector::Name("Lihgt".into())],
+        ..Default::default()
+    };
+    let reply: TranscriptReply = app.get(Request::GetTranscript(wrong.clone()));
+    assert!(reply.messages.is_empty() && reply.warnings.len() == 1);
+    let wait = WaitQuery {
+        channels: wrong.channels,
+        timeout_s: Some(0),
+        ..Default::default()
+    };
+    let reply: WaitReply = app.get(Request::WaitForMessages(wait));
+    assert_eq!(reply.warnings.len(), 1);
+
+    // A file from before the limits.
+    let events = app.handle.subscribe();
+    let file = home.path().join("config.toml");
+    let long = "x".repeat(61);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let text = text.replace("    \"sonido\",", &format!("    \"{long}\","));
+    assert!(text.contains(&long), "{text}");
+    std::fs::write(&file, text).unwrap();
+    until("the file is read again", || {
+        !app.status().config_unused.is_empty()
+    });
+    let told = drain(&events).into_iter().any(
+        |e| matches!(e, AppEvent::ConfigFileState { unused, only_defaults: false } if unused.len() == 1),
+    );
+    assert!(told);
+    let reply: ConfigReply = app.get(Request::GetConfig);
+    assert_eq!((reply.unused.len(), reply.only_defaults), (1, false));
     app.stop();
 }

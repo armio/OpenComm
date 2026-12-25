@@ -320,6 +320,9 @@ impl From<io::Error> for Failure {
 
 type Outcome = Result<(), Failure>;
 
+/// While there is no valid copy of a broken `config.toml`.
+const ONLY_DEFAULTS: &str = "config.toml is invalid and there is no valid copy of it, so the app uses only the built-in defaults, not your settings. Correct the listed lines by hand, or delete the file to start with the defaults";
+
 /// Unlike `println!`, a closed pipe is an error and not a panic.
 macro_rules! say {
     ($($arg:tt)*) => { writeln!(io::stdout().lock(), $($arg)*)? };
@@ -555,6 +558,12 @@ impl Session {
         for issue in &status.config_issues {
             say!("config.toml: {issue}");
         }
+        if status.config_only_defaults {
+            say!("{ONLY_DEFAULTS}");
+        }
+        for issue in &status.config_unused {
+            say!("config.toml: {issue}");
+        }
         for problem in &status.problems {
             say!("problem: {}", problem.error);
             if let Some(hint) = &problem.error.hint {
@@ -603,6 +612,13 @@ impl Session {
             ConfigCommand::Schema => show(&config::json_schema()),
             ConfigCommand::Get { key } => {
                 let reply = ConfigReply::try_from(self.request(Request::GetConfig)?)?;
+                // The output is only the configuration, also with --json.
+                for issue in reply.issues.iter().chain(&reply.unused) {
+                    eprintln!("note: config.toml: {issue}");
+                }
+                if reply.only_defaults {
+                    eprintln!("note: {ONLY_DEFAULTS}");
+                }
                 let Some(key) = key else {
                     return show(&reply.config);
                 };
@@ -646,11 +662,12 @@ impl Session {
                 let file = file.unwrap_or_else(|| self.context.paths.config_file());
                 let text = std::fs::read_to_string(&file)
                     .map_err(|e| file_error(format!("{}: {e}", file.display())))?;
-                let config = config::parse_toml(&text).map_err(|issues| {
+                let (config, unused) = config::read_toml(&text).map_err(|issues| {
                     let message = format!("{} is invalid", file.display());
                     ApiError::new(ErrorCode::InvalidConfig, message).issues(issues)
                 })?;
-                let warnings = config::warnings(&config);
+                let mut warnings = config::warnings(&config);
+                warnings.extend(unused.iter().map(ToString::to_string));
                 if self.json {
                     return show(&json!({ "valid": true, "warnings": warnings }));
                 }
@@ -689,7 +706,7 @@ impl Session {
     fn restore_config(&mut self) -> Outcome {
         let file = self.context.paths.config_file();
         let is_valid = |file: &std::path::Path| {
-            std::fs::read_to_string(file).is_ok_and(|text| config::parse_toml(&text).is_ok())
+            std::fs::read_to_string(file).is_ok_and(|text| config::read_toml(&text).is_ok())
         };
         let was_valid = is_valid(&file);
         let reply = UpdateReply::try_from(self.request(Request::RestoreConfigFile)?)?;
@@ -731,12 +748,14 @@ impl Session {
     fn transcript(&mut self, args: TranscriptArgs) -> Outcome {
         let mut since = args.since;
         let mut told = false;
+        let mut warned = Vec::new();
         if args.lines > 0 || since.is_some() {
             loop {
                 let query = TranscriptQuery {
                     since_id: since,
                     since_ms: None,
                     channels: args.channels.clone(),
+                    keywords_only: args.keywords,
                     limit: args.since.is_none().then_some(args.lines),
                 };
                 let reply = self.request(Request::GetTranscript(query))?;
@@ -744,8 +763,8 @@ impl Session {
                 if !std::mem::replace(&mut told, true) {
                     self.say_untrusted();
                 }
-                let wanted = |m: &&Message| !args.keywords || !m.keywords.is_empty();
-                for message in reply.messages.iter().filter(wanted) {
+                say_warnings(&mut warned, reply.warnings);
+                for message in &reply.messages {
                     self.print_message(message)?;
                 }
                 if reply.ids_restarted {
@@ -772,6 +791,7 @@ impl Session {
             };
             let reply = self.request(Request::WaitForMessages(query))?;
             let reply = WaitReply::try_from(reply)?;
+            say_warnings(&mut warned, reply.warnings);
             if reply.ids_restarted {
                 self.say_restarted();
             }
@@ -788,27 +808,7 @@ impl Session {
             say!("{}", serde_json::to_string(message).map_err(file_error)?);
             return Ok(());
         }
-        let time = message.time.with_timezone(&Local).format("%H:%M:%S");
-        let mark = if message.keywords.is_empty() {
-            " "
-        } else {
-            "!"
-        };
-        match message.kind {
-            MessageKind::Speech => {
-                let unclear = if message.unclear && !message.not_understood() {
-                    " (unclear)"
-                } else {
-                    ""
-                };
-                say!(
-                    "{time} {mark} {}: {}{unclear}",
-                    message.sender,
-                    message.readable_text()
-                );
-            }
-            MessageKind::System => say!("{time} - {}: {}", message.sender, message.text),
-        }
+        say!("{}", message_line(message));
         Ok(())
     }
 
@@ -832,6 +832,37 @@ impl Session {
         runtime.shutdown_background();
         result?;
         Ok(())
+    }
+}
+
+fn message_line(message: &Message) -> String {
+    let time = message.time.with_timezone(&Local).format("%H:%M:%S");
+    let sender = &message.sender;
+    if message.kind == MessageKind::System {
+        return format!("{time} - {sender}: {}", message.text);
+    }
+    let keyword = if message.keywords.is_empty() {
+        " "
+    } else {
+        "!"
+    };
+    let unclear = if message.unclear && !message.not_understood() {
+        " (unclear)"
+    } else {
+        ""
+    };
+    let late = if message.late { " (late)" } else { "" };
+    let text = message.readable_text();
+    format!("{time} {keyword} {sender}: {text}{unclear}{late}")
+}
+
+/// On standard error, and only when they are new: a follower asks again and again.
+fn say_warnings(said: &mut Vec<String>, warnings: Vec<String>) {
+    if *said != warnings {
+        for warning in &warnings {
+            eprintln!("warning: {warning}");
+        }
+        *said = warnings;
     }
 }
 
@@ -898,8 +929,12 @@ fn set(key: &str, value: String) -> Result<Request, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use clap::CommandFactory;
-    use opencomm_core::traits::AudioError;
+    use opencomm_core::{
+        model::{NewMessage, SystemMarker},
+        traits::AudioError,
+    };
 
     struct NoDevices;
     impl AudioDevices for NoDevices {
@@ -986,6 +1021,53 @@ mod tests {
         let paths = AppPaths::under(home.path());
         let text = std::fs::read_to_string(paths.config_file()).unwrap();
         assert_eq!(config::parse_toml(&text).unwrap().vad.sensitivity, 70);
+    }
+
+    #[test]
+    fn a_file_above_a_newer_limit_is_valid_and_defaults_replace_no_file() {
+        let home = tempfile::tempdir().unwrap();
+        let file = AppPaths::under(home.path()).config_file();
+        let aliases: Vec<String> = (0..21).map(|i| format!("word{i}")).collect();
+        let old = format!("[[alerts.keywords]]\nword = \"FOH\"\naliases = {aliases:?}\n");
+        std::fs::write(&file, &old).unwrap();
+        assert_eq!(run_in(home.path(), &["config", "validate"]), exit(0));
+        assert_eq!(run_in(home.path(), &["config", "restore"]), exit(0));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+
+        // No valid copy exists here.
+        let home = tempfile::tempdir().unwrap();
+        let file = AppPaths::under(home.path()).config_file();
+        let broken = "[[channels]]\nindex = 1\nname = \"Director\"\n[vad]\nsensitivity = 700\n";
+        std::fs::write(&file, broken).unwrap();
+        assert_eq!(run_in(home.path(), &["config", "validate"]), exit(4));
+        assert_eq!(run_in(home.path(), &["config", "restore"]), exit(4));
+        let replace = ["config", "patch", "{}", "--replace-invalid-file"];
+        assert_eq!(run_in(home.path(), &replace), exit(4));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+    }
+
+    #[test]
+    fn a_printed_message_says_what_is_wrong_with_it() {
+        let message = |text: &str, unclear, latency_ms| {
+            let marker = SystemMarker::CaptureStarted;
+            let mut new = NewMessage::system(marker, Utc::now(), text);
+            new.kind = MessageKind::Speech;
+            new.marker = None;
+            new.sender = "Director".into();
+            new.duration_ms = 1000;
+            new.unclear = unclear;
+            new.latency_ms = Some(latency_ms);
+            new.into_message(1, SessionId::from_time(Utc::now(), 1))
+        };
+        let line = |text, unclear, latency_ms| {
+            let line = message_line(&message(text, unclear, latency_ms));
+            line.split_once("Director: ").unwrap().1.to_owned()
+        };
+        assert_eq!(line("go", false, 300), "go");
+        assert_eq!(line("go", false, 9000), "go (late)");
+        assert_eq!(line("go", true, 300), "go (unclear)");
+        assert_eq!(line("go", true, 9000), "go (unclear) (late)");
+        assert!(line("", true, 9000).ends_with(" (late)"));
     }
 
     #[test]
