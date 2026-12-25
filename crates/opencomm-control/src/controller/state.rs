@@ -28,8 +28,9 @@ use opencomm_core::{
     paths::AppPaths,
     session::{SessionLog, SessionLogOptions, SessionReader},
     status::{
-        BehindDetector, CaptureState, CaptureStatus, ChannelStatus, McpHttpStatus, ModelBackend,
-        ModelState, ModelStatus, PermissionState, Permissions, Problem, QueueStatus, Status,
+        BehindDetector, CaptureState, CaptureStatus, ChannelStatus, DeviceFailure, McpHttpStatus,
+        ModelBackend, ModelState, ModelStatus, PermissionState, Permissions, Problem, QueueStatus,
+        Status,
     },
     text::{KeywordMatcher, guess_language},
     traits::{
@@ -53,6 +54,8 @@ const NOTIFICATION_GROUP: &str = "messages";
 const MAX_DEVICE_WAITERS: usize = 16;
 const QUEUE_CHECK: Duration = Duration::from_millis(500);
 const LOG_RETRY: Duration = Duration::from_secs(5);
+/// Between two notes on disk that the app is running, so that a start after a crash knows the gap.
+const ALIVE: Duration = Duration::from_secs(10);
 /// Before the capture is started again after it ended by itself. Doubles up to the maximum.
 const FIRST_RESTART_DELAY: Duration = Duration::from_secs(1);
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
@@ -98,6 +101,8 @@ pub(super) struct Controller {
     /// Messages are only in memory since this time. The marker that ends it is not written yet.
     log_trouble: Option<DateTime<Utc>>,
     log_retry: Option<Instant>,
+    /// The next note that the app is running.
+    alive_at: Instant,
     config_tx: watch::Sender<Arc<Config>>,
     last_id_tx: watch::Sender<MessageId>,
 
@@ -158,6 +163,28 @@ fn open_log(paths: &AppPaths, config: &Config) -> SessionLog {
     })
 }
 
+/// "Not connected" only when that is known: otherwise somebody checks cables in vain.
+fn device_error(name: &str, failure: DeviceFailure, reason: &str) -> ApiError {
+    let what = match failure {
+        DeviceFailure::NotConnected => {
+            return ApiError::new(
+                ErrorCode::DeviceNotFound,
+                format!("{name} is not connected; nothing is heard until it is"),
+            )
+            .hint("connect it, or choose another one from list_audio_devices");
+        }
+        DeviceFailure::CannotOpen => "does not open",
+        DeviceFailure::NoAudio | DeviceFailure::DriverStuck => "sends no audio",
+    };
+    let reason = match reason {
+        "" => String::new(),
+        reason => format!(": {reason}"),
+    };
+    ApiError::new(ErrorCode::Audio, format!("{name} {what}{reason}")).hint(
+        "the app tries again by itself. If this goes on, connect the device again, or choose one by its id from list_audio_devices",
+    )
+}
+
 fn ack(message: impl Into<String>) -> ApiResult {
     Ok(Response::Ack(Ack::new(message)))
 }
@@ -181,6 +208,7 @@ impl Controller {
             log,
             log_trouble: None,
             log_retry: None,
+            alive_at: Instant::now(),
             throttle: Throttle::default(),
             unread: 0,
             problems: Vec::new(),
@@ -251,6 +279,9 @@ impl Controller {
 
     fn begin(&mut self) {
         self.check_log();
+        if let Some(since) = self.log.interrupted_since() {
+            self.add_interruption(since);
+        }
         let config = self.config().clone();
         self.parts.engine.apply(EngineSettings::from(&*config));
         self.load_configured_model();
@@ -261,6 +292,18 @@ impl Controller {
         {
             self.report(Source::Capture, error);
         }
+    }
+
+    /// The app crashed in this session, and nothing was heard until now.
+    fn add_interruption(&mut self, since: DateTime<Utc>) {
+        let now = Utc::now();
+        let gap = u32::try_from((now - since).num_milliseconds().max(0)).unwrap_or(u32::MAX);
+        let length = match gap / 1000 {
+            seconds @ 0..120 => format!("{seconds} s"),
+            seconds => format!("{} min", seconds / 60),
+        };
+        let text = format!("OpenComm was not running for {length}. Nothing was heard in that time");
+        self.add_marker(SystemMarker::AppNotRunning, now, gap, None, &text);
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -277,6 +320,7 @@ impl Controller {
             self.queue_check,
             self.log_retry,
             self.restart.at,
+            Some(self.alive_at),
         ]
         .into_iter()
         .flatten()
@@ -301,9 +345,14 @@ impl Controller {
             let _ = self.log.retry();
             self.log_retry = Some(now + LOG_RETRY);
             self.check_log();
+            self.check_text_files();
         }
         if self.restart.at.is_some_and(|at| now >= at) {
             self.restart_capture();
+        }
+        if now >= self.alive_at {
+            self.log.still_running(Utc::now());
+            self.alive_at = now + ALIVE;
         }
     }
 
@@ -413,6 +462,10 @@ impl Controller {
         });
         self.publish(AppEvent::ProblemsChanged(self.problems.clone()));
         self.publish(AppEvent::Error(error));
+    }
+
+    fn problem(&self, source: Source) -> Option<&Problem> {
+        self.problems.iter().find(|p| p.kind == source)
     }
 
     fn solved(&mut self, source: Source) {
@@ -558,8 +611,7 @@ impl Controller {
             Request::GetConfigSchema => Ok(Response::ConfigSchema(ConfigSchemaReply {
                 schema: config::json_schema(),
             })),
-            Request::SetAlertsMuted(mute) => {
-                let request = Request::UpdateConfig(replies::mute_patch(mute.muted));
+            request @ (Request::SetAlertsMuted(_) | Request::RestoreConfigFile) => {
                 self.edit(request, false, None)
             }
             Request::ReloadConfig => {
@@ -692,7 +744,7 @@ impl Controller {
 
     // ---------- configuration ----------
 
-    /// For `UpdateConfig` and `SetInput`.
+    /// Every request that writes `config.toml`.
     fn edit(
         &mut self,
         mut request: Request,
@@ -702,6 +754,10 @@ impl Controller {
         let had_issues = !self.store.issues().is_empty();
         // A file takes the place of the device.
         let running = self.capture_wanted && self.parts.file_input.is_none();
+        // When nobody can check the new device and nothing is heard, there is nothing to protect: a
+        // driver that hangs must not stop the user from choosing another device.
+        let heard = || self.parts.capture.status().state == CaptureState::Running;
+        let running = running && (devices.is_some() || heard());
         let warnings = choice::check(&mut request, self.store.active(), devices, running)?;
         let change = match &request {
             Request::UpdateConfig(update) => {
@@ -715,6 +771,8 @@ impl Controller {
                 self.store.update(update)?
             }
             Request::SetInput(input) => self.store.set_input(input)?,
+            Request::SetAlertsMuted(mute) => self.store.set_muted(mute.muted)?,
+            Request::RestoreConfigFile => self.store.restore_file()?,
             _ => return Err(ApiError::new(ErrorCode::Internal, "not a change")),
         };
         if had_issues && self.store.issues().is_empty() {
@@ -757,6 +815,9 @@ impl Controller {
             ReloadOutcome::IssuesCleared => self.publish(AppEvent::ConfigInvalid(Vec::new())),
             ReloadOutcome::Changed(change) => {
                 tracing::info!("config.toml changed: {}", change.changed.join(", "));
+                if let Some(backup) = &change.backup {
+                    tracing::info!("the version before: {}", backup.display());
+                }
                 if had_issues {
                     self.publish(AppEvent::ConfigInvalid(Vec::new()));
                 }
@@ -831,6 +892,7 @@ impl Controller {
         {
             self.load_configured_model();
         }
+        self.check_input();
         self.publish(AppEvent::ConfigChanged {
             config: new.clone(),
             revision: change.revision,
@@ -852,6 +914,43 @@ impl Controller {
         }
     }
 
+    /// Reports what is missing in the configuration while the user wants to hear something. Call it
+    /// after every change of the configuration and of `capture_wanted`.
+    fn check_input(&mut self) {
+        let config = self.config();
+        let no_device =
+            self.capture_wanted && self.parts.file_input.is_none() && config.input.device.is_none();
+        let no_channels = self.capture_wanted && config.enabled_channels().next().is_none();
+        let known = |c: &Self| {
+            [Source::NoInputDevice, Source::NoChannels].map(|kind| c.problem(kind).is_some())
+        };
+        let before = known(self);
+        if no_device {
+            let error = ApiError::new(
+                ErrorCode::NoInputDevice,
+                "no input device is set; nothing is heard until one is chosen",
+            )
+            .hint("call list_audio_devices, ask the user, then call set_input");
+            self.report(Source::NoInputDevice, error);
+        } else {
+            self.solved(Source::NoInputDevice);
+        }
+        if no_channels {
+            let error = ApiError::new(
+                ErrorCode::InvalidConfig,
+                "no channel is enabled; nothing is transcribed until one is",
+            )
+            .hint("add or enable a channel with set_input");
+            self.report(Source::NoChannels, error);
+        } else {
+            self.solved(Source::NoChannels);
+        }
+        // The reason in it changed.
+        if known(self) != before {
+            self.publish(AppEvent::CaptureChanged(self.capture_status()));
+        }
+    }
+
     fn start_capture(&mut self) -> Result<(), ApiError> {
         self.start_with_model = false;
         let request = self.capture_request(self.config()).ok_or_else(|| {
@@ -868,6 +967,7 @@ impl Controller {
                 self.capture_wanted = true;
                 self.waiting_for_permission = true;
                 self.publish(AppEvent::CaptureChanged(self.capture_status()));
+                self.check_input();
                 let inbox = self.inbox.clone();
                 self.parts
                     .platform
@@ -882,6 +982,7 @@ impl Controller {
         self.solved(Source::Capture);
         self.capture_wanted = true;
         self.start_stream(request);
+        self.check_input();
         Ok(())
     }
 
@@ -984,7 +1085,7 @@ impl Controller {
         let now = Utc::now();
         let gone = u64::try_from((now - since).num_milliseconds()).unwrap_or(0);
         let (missed_ms, device_name) = (missed_ms.max(gone), name.unwrap_or_default());
-        let text = format!("{device_name} is connected again");
+        let text = format!("{device_name} sends audio again");
         self.publish(AppEvent::DeviceRecovered {
             device_name,
             missed_ms,
@@ -1035,6 +1136,7 @@ impl Controller {
         if let Err(error) = result {
             self.report(Source::Capture, error);
             self.publish(AppEvent::CaptureChanged(self.capture_status()));
+            self.check_input();
         }
     }
 
@@ -1042,11 +1144,16 @@ impl Controller {
         self.start_with_model = false;
         self.ask_notifications = false;
         self.capture_wanted = false;
+        self.check_input();
         self.stop_stream();
     }
 
     fn capture_status(&self) -> CaptureStatus {
-        let mut status = self.parts.capture.status();
+        self.complete_capture(self.parts.capture.status())
+    }
+
+    /// Adds what the audio thread does not know.
+    fn complete_capture(&self, mut status: CaptureStatus) -> CaptureStatus {
         if self.waiting_for_permission {
             status.state = CaptureState::Starting;
             status.device = self.config().input.device.clone();
@@ -1059,7 +1166,33 @@ impl Controller {
         if status.device.is_none() {
             status.device.clone_from(&self.parts.file_input);
         }
+        if self.capture_wanted {
+            status.reason = status
+                .reason
+                .take()
+                .or_else(|| self.silence_reason(&status));
+        }
         status
+    }
+
+    /// Why nothing is heard although the user wants it, when the audio thread gave no reason.
+    fn silence_reason(&self, status: &CaptureStatus) -> Option<String> {
+        let first = |kinds: &[Source]| {
+            let mut found = kinds.iter().filter_map(|kind| self.problem(*kind));
+            found.next().map(|problem| problem.error.message.clone())
+        };
+        let missing = first(&[Source::NoInputDevice, Source::NoChannels]);
+        if missing.is_some() || status.state == CaptureState::Running {
+            return missing;
+        }
+        first(&[Source::Capture, Source::InputDevice, Source::AudioDriver]).or_else(|| {
+            let text = if status.slow {
+                "the device is being opened, which takes longer than usual"
+            } else {
+                "the device is being opened"
+            };
+            Some(text.into())
+        })
     }
 
     fn set_keep_awake(&mut self, mode: KeepAwake) {
@@ -1073,18 +1206,22 @@ impl Controller {
         let now = Utc::now();
         match event {
             CaptureEvent::State(status) => self.capture_changed(status),
-            CaptureEvent::DeviceLost { device_name } => {
-                let text = if self.capture_announced {
-                    format!("{device_name} was disconnected. Waiting for it")
-                } else {
-                    format!("{device_name} is not connected. Waiting for it")
+            CaptureEvent::DeviceLost {
+                device_name,
+                failure,
+                reason,
+            } => {
+                let error = device_error(&device_name, failure, &reason);
+                let text = match failure {
+                    DeviceFailure::NotConnected if self.capture_announced => {
+                        format!("{device_name} was disconnected. Waiting for it")
+                    }
+                    DeviceFailure::NotConnected => {
+                        format!("{device_name} is not connected. Waiting for it")
+                    }
+                    _ => format!("{}. Trying again", error.message),
                 };
                 if self.capture_wanted {
-                    let error = ApiError::new(
-                        ErrorCode::DeviceNotFound,
-                        format!("{device_name} is not connected; nothing is heard until it is"),
-                    )
-                    .hint("connect it, or choose another one from list_audio_devices");
                     self.report(Source::InputDevice, error);
                 }
                 // The marker and the alert were there when the capture ended by itself.
@@ -1143,10 +1280,8 @@ impl Controller {
         } else {
             self.solved(Source::AudioDriver);
         }
-        let mut shown = status.clone();
-        if gave_up {
-            shown.state = CaptureState::Reconnecting;
-        }
+        self.update_device_problem(&status);
+        let shown = self.complete_capture(status.clone());
         self.publish(AppEvent::CaptureChanged(shown));
         self.watch_queue();
         match state {
@@ -1176,6 +1311,28 @@ impl Controller {
                 }
             }
             CaptureState::Starting | CaptureState::Reconnecting => {}
+        }
+    }
+
+    /// `DeviceLost` comes once for each outage, but its cause can change: a device that is connected
+    /// again may not open. No new alert for that.
+    fn update_device_problem(&mut self, status: &CaptureStatus) {
+        let (Some(failure), Some(reason), Some(name)) = (
+            status.failure,
+            status.reason.as_deref(),
+            status.device_name.as_ref().or(status.device.as_ref()),
+        ) else {
+            return;
+        };
+        let error = device_error(name, failure, reason);
+        let mut problems = self.problems.iter_mut();
+        let known = problems.find(|p| p.kind == Source::InputDevice);
+        if let Some(problem) = known
+            && problem.error != error
+        {
+            tracing::warn!("{:?}: {}: {error}", problem.kind, error.code);
+            problem.error = error;
+            self.publish(AppEvent::ProblemsChanged(self.problems.clone()));
         }
     }
 
@@ -1274,11 +1431,8 @@ impl Controller {
                     channel: Some(speech.channel),
                     sender: self.sender(speech.channel),
                     language: guess_language(&text),
-                    keywords: if speech.transcript.unclear {
-                        Vec::new()
-                    } else {
-                        self.keywords.find(&text)
-                    },
+                    // Also in an unclear text: a missed call is worse than a doubtful alert.
+                    keywords: self.keywords.find(&text),
                     text,
                     duration_ms: speech.duration_ms,
                     latency_ms: Some(speech.latency_ms),
@@ -1412,7 +1566,9 @@ impl Controller {
             tracing::debug!("message {} is only in memory: {e}", message.id);
         }
         // The marker itself must not lead to the next one.
-        if !self.check_log() && appended.recreated && !restored {
+        let told = self.check_log();
+        self.check_text_files();
+        if !told && appended.recreated && !restored {
             let text = format!(
                 "The log file had been moved or deleted. A new one was made in {}",
                 self.parts.paths.sessions.display()
@@ -1454,6 +1610,21 @@ impl Controller {
         );
         self.add_marker(SystemMarker::LogRestored, now, length, None, &text);
         true
+    }
+
+    /// After `check_log`. The messages are safe, so this trouble never adds a marker.
+    fn check_text_files(&mut self) {
+        let Some(trouble) = self.log.text_trouble() else {
+            self.solved(Source::TextFiles);
+            return;
+        };
+        let error = trouble.error.clone().hint(format!(
+            "the session itself is saved; only this text file is not. The app tries again every {} s and then writes the file anew, without a gap",
+            LOG_RETRY.as_secs()
+        ));
+        self.log_retry
+            .get_or_insert_with(|| Instant::now() + LOG_RETRY);
+        self.report(Source::TextFiles, error);
     }
 
     // ---------- alerts ----------
@@ -1503,7 +1674,9 @@ impl Controller {
                         .map(|k| k.keyword.as_str())
                         .collect();
                     words.dedup();
-                    (format!("channel-{channel}-keyword"), Some(words.join(", ")))
+                    let doubt = if message.unclear { " (unclear)" } else { "" };
+                    let subtitle = format!("{}{doubt}", words.join(", "));
+                    (format!("channel-{channel}-keyword"), Some(subtitle))
                 }
             };
             let notification = Notification {

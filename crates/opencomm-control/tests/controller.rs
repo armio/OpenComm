@@ -15,7 +15,8 @@ use opencomm_core::{
     model::{Language, LossCause, Message, MessageKind, SessionMeta, SystemMarker},
     paths::AppPaths,
     status::{
-        CaptureState, ModelBackend, ModelState, PermissionState, Problem, ProblemKind, QueueStatus,
+        CaptureState, DeviceFailure, ModelBackend, ModelState, PermissionState, Problem,
+        ProblemKind, QueueStatus,
     },
     traits::{AppWindow, KeepAwake, PlatformError},
 };
@@ -187,6 +188,8 @@ fn capture_starts_stops_and_leaves_markers() {
 
     app.capture.send(CaptureEvent::DeviceLost {
         device_name: "Dante".into(),
+        failure: DeviceFailure::NotConnected,
+        reason: "Dante is not available".into(),
     });
     app.capture.send(CaptureEvent::DeviceRecovered {
         device_name: "Dante".into(),
@@ -235,7 +238,7 @@ fn auto_start_waits_for_a_missing_device_without_an_error() {
     let home = tempfile::tempdir().unwrap();
     let paths = AppPaths::under(home.path());
     paths.create().unwrap();
-    let text = "[input]\ndevice = \"coreaudio:gone\"\nauto_start = true\n";
+    let text = "[input]\ndevice = \"coreaudio:gone\"\nauto_start = true\n[[channels]]\nindex = 1\nname = \"Director\"\n";
     std::fs::write(paths.config_file(), text).unwrap();
     let app = App::controller(home.path());
     let status = app.status();
@@ -540,7 +543,7 @@ fn alerts_follow_the_configuration() {
 }
 
 #[test]
-fn unclear_speech_is_shown_but_never_a_keyword_alert() {
+fn unclear_speech_with_a_keyword_raises_the_keyword_alert() {
     let home = tempfile::tempdir().unwrap();
     let app = App::controller(home.path());
     app.set_up();
@@ -548,18 +551,28 @@ fn unclear_speech_is_shown_but_never_a_keyword_alert() {
     app.platform.take_calls();
     let events = app.handle.subscribe();
     app.engine
-        .say_unclear(channel(1), "audio audio audio audio");
+        .say_unclear(channel(1), "audio, the vocal is gone");
     until("the message", || speech(&app).len() == 1);
     let message = speech(&app).remove(0);
-    assert!(message.unclear && message.keywords.is_empty());
+    // A missed call is worse than a doubtful alert, and the message still says that it is doubtful.
+    assert!(message.unclear);
+    assert_eq!(message.keywords.len(), 1);
     let alert = drain(&events).into_iter().find_map(|e| match e {
         AppEvent::Alert(alert) => Some(alert.level),
         _ => None,
     });
-    assert_eq!(alert, Some(AlertLevel::Normal));
+    assert_eq!(alert, Some(AlertLevel::Keyword));
     let calls = app.platform.take_calls();
-    assert!(calls.contains(&Call::Attention(AlertLevel::Normal)));
-    assert!(!calls.contains(&Call::Raise(AppWindow::Main)));
+    assert!(calls.contains(&Call::Attention(AlertLevel::Keyword)));
+    let banner = |c: &Call| matches!(c, Call::Notify(n) if n.subtitle.as_deref().is_some_and(|s| s.contains("unclear")));
+    assert!(calls.iter().any(banner), "{calls:?}");
+    let query = WaitQuery {
+        since_id: Some(0),
+        keywords_only: true,
+        ..Default::default()
+    };
+    let reply: WaitReply = app.get(Request::WaitForMessages(query));
+    assert_eq!(reply.messages.len(), 1);
     // Speech that the model did not understand at all is not hidden.
     app.platform.take_calls();
     app.engine.say_unclear(channel(2), "");
@@ -592,6 +605,171 @@ fn a_hung_audio_driver_gives_errors_and_not_a_hang() {
     app.stop();
     let text = std::fs::read_to_string(sessions.join(format!("{session}.jsonl"))).unwrap();
     assert!(text.contains("capture_stopped"), "{text}");
+}
+
+#[test]
+fn a_device_that_nobody_could_check_does_not_replace_the_one_that_is_heard() {
+    let home = tempfile::tempdir().unwrap();
+    let platform = FakePlatform::default();
+    let app = App::build(home.path(), platform, &[], Arc::new(HungDevices), None);
+    app.set_up();
+    app.ask(Request::StartCapture).unwrap();
+    app.status();
+    app.capture.take_calls();
+    let other = "coreaudio:BuiltInMic";
+    let error = set_device(&app, other, false).unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeviceNotFound);
+    assert!(error.hint.unwrap().contains("force"));
+    app.patch(json!({ "input": { "device": other } }))
+        .unwrap_err();
+    assert!(app.capture.take_calls().is_empty());
+    assert_eq!(app.handle.config().input.device.as_deref(), Some(DANTE));
+    // Everything else can still change, and the user can insist.
+    app.patch(json!({ "vad": { "sensitivity": 70 } })).unwrap();
+    let reply = UpdateReply::try_from(set_device(&app, other, true).unwrap()).unwrap();
+    assert!(!reply.warnings.is_empty());
+    assert_eq!(app.capture.take_calls(), [format!("start {other}")]);
+
+    // When nothing is heard, a driver that hangs does not forbid another device.
+    app.capture.get_stuck();
+    app.status();
+    let reply = UpdateReply::try_from(set_device(&app, DANTE, false).unwrap()).unwrap();
+    assert!(!reply.warnings.is_empty());
+    app.stop();
+}
+
+#[test]
+fn a_device_that_does_not_open_is_not_called_disconnected() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.ask(Request::StartCapture).unwrap();
+    app.status();
+    app.platform.take_calls();
+    let input = || {
+        let mut problems = app.status().problems;
+        problems.retain(|p| p.kind == ProblemKind::InputDevice);
+        problems.remove(0).error
+    };
+    let lost = |failure, reason: &str| {
+        app.capture.fail(failure, reason);
+        app.capture.send(CaptureEvent::DeviceLost {
+            device_name: "Dante Virtual Soundcard".into(),
+            failure,
+            reason: reason.into(),
+        });
+    };
+    lost(DeviceFailure::CannotOpen, "the sample rate changed");
+    let error = input();
+    assert_eq!(error.code, ErrorCode::Audio);
+    assert_eq!(
+        error.message,
+        "Dante Virtual Soundcard does not open: the sample rate changed"
+    );
+    let marker = all_messages(&app).pop().unwrap();
+    assert_eq!(marker.marker, Some(SystemMarker::DeviceLost));
+    assert!(marker.text.starts_with(&error.message), "{}", marker.text);
+    let calls = app.platform.take_calls();
+    let banner = |c: &Call| matches!(c, Call::Notify(n) if n.body.contains("does not open"));
+    assert!(calls.iter().any(banner), "{calls:?}");
+
+    // The same outage with another cause: the problem follows, without another marker.
+    app.capture
+        .fail(DeviceFailure::NotConnected, "it is not in the list");
+    let error = input();
+    assert_eq!(error.code, ErrorCode::DeviceNotFound);
+    assert!(error.message.contains("is not connected"), "{error:?}");
+    app.capture
+        .fail(DeviceFailure::NoAudio, "nothing came for 10 s");
+    let error = input();
+    assert_eq!(error.code, ErrorCode::Audio);
+    assert!(error.message.contains("sends no audio: nothing came"));
+    let markers = all_messages(&app);
+    let lost = markers
+        .iter()
+        .filter(|m| m.marker == Some(SystemMarker::DeviceLost));
+    assert_eq!(lost.count(), 1);
+    app.stop();
+}
+
+#[test]
+fn capture_without_a_channel_is_a_problem() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.ask(Request::StartCapture).unwrap();
+    assert!(kinds(&app).is_empty());
+    let enable = |enabled: bool| {
+        let channels = json!([
+            { "index": 1, "name": "Stage Manager", "enabled": enabled },
+            { "index": 2, "name": "Director", "enabled": false },
+        ]);
+        app.patch(json!({ "channels": channels })).unwrap();
+    };
+    enable(false);
+    assert_eq!(kinds(&app), [ProblemKind::NoChannels]);
+    let reason = app.status().capture.reason.unwrap();
+    assert!(reason.contains("no channel is enabled"), "{reason}");
+    enable(true);
+    assert!(kinds(&app).is_empty());
+    assert_eq!(app.status().capture.reason, None);
+    enable(false);
+    app.ask(Request::StopCapture).unwrap();
+    assert!(kinds(&app).is_empty());
+    app.stop();
+}
+
+#[test]
+fn a_crash_leaves_one_marker_with_its_length() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.engine.say(channel(1), "standby");
+    until("the message", || speech(&app).len() == 1);
+    let session = app.status().session.id;
+    let file = app.paths.sessions.join(format!("{session}.jsonl"));
+    // What a crash leaves: the file without the note that the session ended.
+    let text = std::fs::read(&file).unwrap();
+    app.stop();
+    std::fs::write(&file, text).unwrap();
+    let last_seen = std::time::SystemTime::now() + Duration::from_millis(1500);
+    let handle = std::fs::File::options().append(true).open(&file).unwrap();
+    handle.set_modified(last_seen).unwrap();
+    std::thread::sleep(Duration::from_millis(3500));
+
+    let gaps = |app: &App| -> Vec<Message> {
+        let mut messages = all_messages(app);
+        messages.retain(|m| m.marker == Some(SystemMarker::AppNotRunning));
+        messages
+    };
+    let app = App::controller(home.path());
+    assert_eq!(app.status().session.id, session);
+    let found = gaps(&app);
+    assert_eq!(found.len(), 1);
+    assert!((1900..4000).contains(&found[0].duration_ms), "{found:?}");
+    assert!((chrono::Utc::now() - found[0].time).num_seconds() < 5);
+    app.stop();
+    // After a normal end there is none.
+    let app = App::controller(home.path());
+    assert_eq!(gaps(&app).len(), 1);
+    app.stop();
+}
+
+#[test]
+fn the_session_file_says_that_the_app_is_running() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::controller(home.path());
+    app.set_up();
+    app.engine.say(channel(1), "standby");
+    until("the message", || speech(&app).len() == 1);
+    let session = app.status().session.id;
+    let file = app.paths.sessions.join(format!("{session}.jsonl"));
+    let modified = || std::fs::metadata(&file).unwrap().modified().unwrap();
+    let before = modified();
+    until("a note after about 10 s without a message", || {
+        modified() > before + Duration::from_secs(1)
+    });
+    app.stop();
 }
 
 #[test]
@@ -816,6 +994,43 @@ fn messages_return_to_the_real_folder_when_it_works_again() {
     until("the second marker", restored);
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("still here") && text.contains("after that"));
+    app.stop();
+}
+
+/// The messages are safe in the session file, so there is one problem and never a marker.
+#[test]
+fn a_text_file_that_cannot_be_written_is_one_problem_without_markers() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[logging]\nformats = [\"jsonl\", \"txt\"]\n[[channels]]\nindex = 1\nname = \"SM\"\n",
+    )
+    .unwrap();
+    let app = App::controller(home.path());
+    app.engine.say(channel(1), "one");
+    until("the message", || speech(&app).len() == 1);
+    assert!(kinds(&app).is_empty(), "{:?}", app.status().problems);
+
+    let session = app.status().session.id;
+    let file = home.path().join(format!("sessions/{session}.txt"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    app.engine.say(channel(1), "two");
+    until("the problem", || kinds(&app) == [ProblemKind::TextFiles]);
+    // Longer than one round of trying again.
+    std::thread::sleep(Duration::from_secs(6));
+    app.engine.say(channel(1), "three");
+    until("the message", || speech(&app).len() == 3);
+    assert_eq!(kinds(&app), [ProblemKind::TextFiles]);
+
+    std::fs::remove_dir(&file).unwrap();
+    until("the file is written again", || kinds(&app).is_empty());
+    let text = std::fs::read_to_string(&file).unwrap();
+    for word in ["one", "two", "three"] {
+        assert!(text.contains(word), "{word} is missing: {text}");
+    }
+    let restored = |m: &Message| m.marker == Some(SystemMarker::LogRestored);
+    assert!(!all_messages(&app).iter().any(restored));
     app.stop();
 }
 
@@ -1048,7 +1263,11 @@ fn problems_appear_and_go_away_with_their_cause() {
     };
 
     let device_name = "Dante".to_owned();
-    app.capture.send(CaptureEvent::DeviceLost { device_name });
+    app.capture.send(CaptureEvent::DeviceLost {
+        device_name,
+        failure: DeviceFailure::NotConnected,
+        reason: "Dante is not available".into(),
+    });
     shown(ProblemKind::InputDevice);
     restart();
     gone();
@@ -1136,16 +1355,24 @@ fn a_removed_device_does_not_end_the_wish_to_listen() {
     app.capture.take_calls();
     app.patch(json!({ "input": { "device": null } })).unwrap();
     assert_eq!(app.capture.take_calls(), ["stop"]);
-    assert_eq!(app.status().capture.state, CaptureState::Stopped);
+    let status = app.status();
+    assert_eq!(status.capture.state, CaptureState::Stopped);
+    // Somebody took the device away, and nothing says so but this.
+    let reason = status.capture.reason.unwrap();
+    assert!(reason.contains("no input device"), "{reason}");
+    assert_eq!(kinds(&app), [ProblemKind::NoInputDevice]);
     std::thread::sleep(Duration::from_millis(1300));
     assert!(app.capture.take_calls().is_empty(), "nothing to start");
     app.set_up();
+    assert!(kinds(&app).is_empty());
     assert_eq!(app.capture.take_calls(), [format!("start {DANTE}")]);
     assert_eq!(app.status().capture.state, CaptureState::Running);
 
     app.ask(Request::StopCapture).unwrap();
     app.patch(json!({ "input": { "device": null } })).unwrap();
     app.capture.take_calls();
+    assert!(kinds(&app).is_empty(), "nobody wants to hear anything");
+    assert_eq!(app.status().capture.reason, None);
     app.set_up();
     assert!(app.capture.take_calls().is_empty(), "the user stopped it");
     app.stop();

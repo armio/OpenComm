@@ -193,6 +193,10 @@ pub(crate) fn offline(
             let change = open()?.update(&replies::mute_patch(mute.muted))?;
             Ok(Response::Update(replies::update(&change)))
         }
+        Request::RestoreConfigFile => {
+            let change = open()?.restore_file()?;
+            Ok(Response::Update(replies::update(&change)))
+        }
         _ => Err(not_running(
             "OpenComm is not running, so only the configuration and the list of devices work",
         )),

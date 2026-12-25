@@ -88,12 +88,21 @@ pub fn client_timeout(request: &Request) -> Duration {
     crate::controller::REQUEST_TIMEOUT + Duration::from_secs(u64::from(wait) + 5)
 }
 
+/// What an agent may never ask for, and what `mcp.access` forbids.
 pub fn read_only(
     origin: Origin,
     request: &Request,
     config: &opencomm_core::config::Config,
 ) -> Result<(), ApiError> {
     use opencomm_core::config::McpAccess;
+    // A person may be in the middle of an edit.
+    if origin == Origin::Mcp && *request == Request::RestoreConfigFile {
+        return Err(ApiError::new(
+            ErrorCode::ReadOnly,
+            "agents cannot write over a broken config.toml with the running settings",
+        )
+        .hint("ask the user to do it in the window or with: opencomm config restore"));
+    }
     if origin == Origin::Mcp && request.is_mutating() && config.mcp.access == McpAccess::ReadOnly {
         return Err(ApiError::new(
             ErrorCode::ReadOnly,

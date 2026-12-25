@@ -19,7 +19,10 @@ use opencomm_core::{
     levels::{Level, Meters},
     model::{ChannelIndex, UtteranceId},
     paths::AppPaths,
-    status::{CaptureState, CaptureStatus, ModelState, PermissionState, QueueStatus, Status},
+    status::{
+        CaptureState, CaptureStatus, DeviceFailure, ModelState, PermissionState, QueueStatus,
+        Status,
+    },
     traits::{
         AlertTone, AppWindow, AudioDevices, AudioError, CaptureControl, CaptureRequest,
         EngineControl, EngineSettings, EngineSnapshot, KeepAwake, ModelCatalog, ModelError,
@@ -126,6 +129,17 @@ impl FakeCapture {
         });
     }
 
+    /// The device gives no audio, and the audio thread goes on trying.
+    pub fn fail(&self, failure: DeviceFailure, reason: &str) {
+        let status = self.status();
+        self.set(CaptureStatus {
+            state: CaptureState::Reconnecting,
+            failure: Some(failure),
+            reason: Some(reason.into()),
+            ..status
+        });
+    }
+
     pub fn send(&self, event: CaptureEvent) {
         (self.events)(event);
     }
@@ -158,8 +172,7 @@ impl CaptureControl for FakeCapture {
                     sample_rate_hz: Some(found.sample_rate_hz),
                     device_channels: Some(found.channels),
                     since,
-                    reason: None,
-                    driver_stuck: false,
+                    ..Default::default()
                 });
             }
             Err(e) => self.set(CaptureStatus {
@@ -646,6 +659,15 @@ impl App {
             server.shutdown(Duration::from_secs(5));
         }
         self.handle.shutdown(Duration::from_secs(5));
+    }
+}
+
+/// For the options of a socket: macOS refuses them when the other side has closed the connection. What
+/// was sent before can still be read.
+pub fn or_closed(option: io::Result<()>) {
+    match option {
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+        result => result.expect("the option is set"),
     }
 }
 

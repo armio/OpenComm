@@ -9,6 +9,8 @@ use crate::{
     token,
 };
 use axum::{
+    Extension,
+    body::HttpBody,
     extract::Request as HttpRequest,
     http::{StatusCode, header},
     middleware::{self, Next},
@@ -29,16 +31,23 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use std::{
-    io,
-    os::unix::net::UnixListener,
-    sync::{Arc, mpsc},
+    future::Future,
+    io::{self, Write},
+    os::{fd::AsFd, unix::net::UnixListener},
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, UnixStream},
+    io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader, ReadBuf,
+    },
+    net::{TcpListener, TcpStream, UnixStream},
     sync::Semaphore,
     task::JoinSet,
+    time::{Instant, Sleep},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -46,11 +55,15 @@ const RETRY: Duration = Duration::from_secs(5);
 /// For answers that are being sent when the server moves or stops.
 const DRAIN: Duration = Duration::from_secs(1);
 const MAX_CONNECTIONS: usize = 128;
-/// A client that does not read its answer is cut off.
+/// A client that does not read its answer is cut off, on the socket and over HTTP.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Each long poll over HTTP holds one. Together with the socket this stays below 256 open files, the
-/// limit of a Mac app that could not raise it.
+/// Each long poll over HTTP holds one. Together with the refusals and the socket this stays below 256
+/// open files, the limit of a Mac app that could not raise it.
 const MAX_HTTP_CONNECTIONS: usize = 64;
+/// Clients above that limit, at the same time, that get the time to read the answer that says so.
+const MAX_REFUSALS: usize = 16;
+/// For that answer and for the rest of the request, which nobody reads.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
 /// For the complete headers of a request, also of the next one on the same connection. Usual HTTP
 /// clients drop an idle connection earlier themselves, so they do not run into it.
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -377,7 +390,7 @@ async fn serve_http(
                 async move {
                     match guard {
                         Some(guard) if !guard.allows(&request) => unauthorized(),
-                        _ => tokio::time::timeout(HTTP_REQUEST_TIMEOUT, next.run(request))
+                        _ => tokio::time::timeout(HTTP_REQUEST_TIMEOUT, answer(request, next))
                             .await
                             .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response()),
                     }
@@ -388,6 +401,155 @@ async fn serve_http(
     Ok(())
 }
 
+/// Passes on a request that is complete and whose client still waits. One that gave up while the app
+/// was busy must not change anything any more.
+async fn answer(request: HttpRequest, next: Next) -> HttpResponse {
+    let client = request.extensions().get::<HttpClient>().cloned();
+    let (parts, body) = request.into_parts();
+    if body.size_hint().lower() > MAX_HTTP_BODY_BYTES as u64 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    // The other error is a client that left in the middle, and it reads no answer.
+    let Ok(body) = axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    if let Some(client) = client
+        && client.is_gone()
+    {
+        tracing::debug!("MCP over HTTP: a request was dropped, because its client is gone");
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    next.run(HttpRequest::from_parts(parts, body.into())).await
+}
+
+/// The connection of one client, shared by hyper and the handler of its requests. Both run in the
+/// same task, so nobody ever waits for the lock.
+#[derive(Clone)]
+struct HttpClient(Arc<Mutex<TcpStream>>);
+
+impl HttpClient {
+    fn stream(&self) -> MutexGuard<'_, TcpStream> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closed or reset by the client. Like hyper, this takes a client that only ends its own
+    /// direction for one that is gone.
+    fn is_gone(&self) -> bool {
+        // Asks the system: tokio knows only what it saw before it began with the waiting requests. The
+        // copy of the socket does not block either.
+        let Ok(socket) = self.stream().as_fd().try_clone_to_owned() else {
+            return false;
+        };
+        match std::net::TcpStream::from(socket).peek(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(error) => !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ),
+        }
+    }
+}
+
+/// What hyper reads and writes. An answer that makes no progress for [`WRITE_TIMEOUT`] ends the
+/// connection; hyper has no such limit.
+struct HttpStream {
+    client: HttpClient,
+    /// Only counts while `blocked`.
+    give_up: Pin<Box<Sleep>>,
+    blocked: bool,
+}
+
+impl HttpStream {
+    fn new(client: HttpClient) -> Self {
+        Self {
+            client,
+            give_up: Box::pin(tokio::time::sleep(WRITE_TIMEOUT)),
+            blocked: false,
+        }
+    }
+
+    fn progress<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if result.is_ready() {
+            self.blocked = false;
+            return result;
+        }
+        if !std::mem::replace(&mut self.blocked, true) {
+            self.give_up.as_mut().reset(Instant::now() + WRITE_TIMEOUT);
+        }
+        ready!(self.give_up.as_mut().poll(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncRead for HttpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.client.stream()).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for HttpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut *self.client.stream()).poll_write(cx, buf);
+        self.progress(cx, result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut *self.client.stream()).poll_write_vectored(cx, bufs);
+        self.progress(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.client.stream().is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.client.stream()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.client.stream()).poll_shutdown(cx)
+    }
+}
+
+/// For a client above the limit. Without an answer its request would wait unseen in the queue of the
+/// system, and could be carried out long after the client gave up.
+fn refusal() -> String {
+    let text = format!(
+        "{MAX_HTTP_CONNECTIONS} HTTP connections are in use and nothing was done; try again in a moment, or use the bridge: opencomm mcp\n"
+    );
+    format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{text}",
+        text.len()
+    )
+}
+
+async fn refuse(mut stream: TcpStream) {
+    let refusal = async {
+        stream.write_all(refusal().as_bytes()).await?;
+        stream.shutdown().await?;
+        // Closing while something is unread would reset the connection and take the answer away.
+        let mut rest = stream.take(2 * MAX_HTTP_BODY_BYTES as u64);
+        tokio::io::copy(&mut rest, &mut tokio::io::sink()).await
+    };
+    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, refusal).await;
+}
+
 /// Like `axum::serve`, which has no limits: any local program could open so many connections, or
 /// leave them open without a request, that the app has no files left for its log.
 async fn serve_connections(
@@ -396,15 +558,11 @@ async fn serve_connections(
     closing: &CancellationToken,
 ) {
     let limit = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
+    let refusals = Arc::new(Semaphore::new(MAX_REFUSALS));
     let mut connections = JoinSet::new();
     loop {
-        let accepted = async {
-            // The semaphore is never closed.
-            let permit = limit.clone().acquire_owned().await.ok();
-            (permit, listener.accept().await)
-        };
-        let (permit, accepted) = tokio::select! {
-            accepted = accepted => accepted,
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
             () = closing.cancelled() => break,
         };
         // Forgets the connections that ended.
@@ -417,13 +575,28 @@ async fn serve_connections(
                 continue;
             }
         };
-        let (service, closing) = (TowerToHyperService::new(router.clone()), closing.clone());
+        let Ok(permit) = limit.clone().try_acquire_owned() else {
+            // With even more of them at once there is no time to wait until the client has read it.
+            if let Ok(permit) = refusals.clone().try_acquire_owned() {
+                connections.spawn(async move {
+                    let _permit = permit;
+                    refuse(stream).await;
+                });
+            } else if let Ok(mut stream) = stream.into_std() {
+                let _ = stream.write(refusal().as_bytes());
+            }
+            continue;
+        };
+        let client = HttpClient(Arc::new(Mutex::new(stream)));
+        let stream = TokioIo::new(HttpStream::new(client.clone()));
+        let router = router.clone().layer(Extension(client));
+        let (service, closing) = (TowerToHyperService::new(router), closing.clone());
         connections.spawn(async move {
             let _permit = permit;
             let connection = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HTTP_HEADER_TIMEOUT)
-                .serve_connection(TokioIo::new(stream), service);
+                .serve_connection(stream, service);
             tokio::pin!(connection);
             let result = tokio::select! {
                 result = &mut connection => result,
@@ -468,10 +641,14 @@ impl TokenGuard {
     }
 }
 
+/// Ends the connection, so that nobody without the token keeps one of the few there are.
 fn unauthorized() -> HttpResponse {
     (
         StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
+        [
+            (header::WWW_AUTHENTICATE, "Bearer"),
+            (header::CONNECTION, "close"),
+        ],
         "missing or wrong token; see: opencomm mcp token",
     )
         .into_response()

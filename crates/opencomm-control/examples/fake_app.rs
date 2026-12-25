@@ -1,7 +1,8 @@
 //! The command line and the agent interface of OpenComm with invented audio, for the scripts in
 //! `tests/scripts` and for trying an MCP client without a sound card, a model or a window.
 //!
-//! `OPENCOMM_HOME=/tmp/oc fake_app run --headless`, then `fake_app inject 1 "FOH, sube monitores"`.
+//! `OPENCOMM_HOME=/tmp/oc fake_app run --headless`, then `fake_app inject 1 "FOH, sube monitores"`,
+//! or `inject-unclear` for speech that the model did not understand well.
 
 #[path = "../tests/support/mod.rs"]
 mod support;
@@ -20,12 +21,13 @@ fn main() -> anyhow::Result<ExitCode> {
     let inject = paths.run.join("inject.sock");
     let args: Vec<_> = std::env::args_os().collect();
     if let [_, command, channel, text] = args.as_slice()
-        && command == "inject"
+        && (command == "inject" || command == "inject-unclear")
     {
         let mut stream = UnixStream::connect(&inject)?;
         writeln!(
             stream,
-            "{} {}",
+            "{} {} {}",
+            command.to_string_lossy(),
             channel.to_string_lossy(),
             text.to_string_lossy()
         )?;
@@ -53,8 +55,16 @@ fn main() -> anyhow::Result<ExitCode> {
         let mut stream = stream?;
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line)?;
-        if let Some((channel, text)) = line.trim_end().split_once(' ') {
-            app.engine.say(support::channel(channel.parse()?), text);
+        let mut words = line.trim_end().splitn(3, ' ');
+        if let (Some(command), Some(channel), Some(text)) =
+            (words.next(), words.next(), words.next())
+        {
+            let channel = support::channel(channel.parse()?);
+            if command == "inject-unclear" {
+                app.engine.say_unclear(channel, text);
+            } else {
+                app.engine.say(channel, text);
+            }
         }
         stream.write_all(b"done\n")?;
     }

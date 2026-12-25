@@ -4,7 +4,7 @@ mod support;
 
 use opencomm_control::Client;
 use opencomm_core::{
-    api::{ErrorCode, Request, SetAlertsMuted, UpdateConfig, WaitQuery, WaitReply},
+    api::{ErrorCode, Request, SetAlertsMuted, UpdateConfig, UpdateReply, WaitQuery, WaitReply},
     backend::AppBackend,
     config::{Config, McpAccess},
     events::{CaptureEvent, DropReason},
@@ -14,13 +14,15 @@ use opencomm_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    fs::File,
+    io::{ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
+    process::Command,
     time::{Duration, Instant},
 };
-use support::{App, channel, until};
+use support::{App, channel, or_closed, until};
 
 fn free_port() -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -64,9 +66,7 @@ impl Http {
 
     fn send(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
+        or_closed(stream.set_read_timeout(Some(Duration::from_secs(60))));
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n",
             body.len()
@@ -438,21 +438,28 @@ fn idle_connections_do_not_use_up_the_http_server() {
             stream
         })
         .collect();
-    std::thread::sleep(Duration::from_millis(500));
+    // Longer than a client that is refused may take to read why.
+    std::thread::sleep(Duration::from_millis(1500));
     // The rest of the app is not disturbed.
     let mut client = Client::connect(&app.paths).unwrap();
     client
         .call(&Request::GetStatus, Duration::from_secs(5))
         .unwrap();
-    // They are closed in two rounds of ten seconds, and the next client gets its answer.
+    // One more is told so at once. In the queue of the system its request could be carried out long
+    // after it gave up.
+    let http = Http::new(&app, port);
     let begin = Instant::now();
-    Http::new(&app, port).call("get_status", json!({}));
-    let waited = begin.elapsed();
-    assert!((5..25).contains(&waited.as_secs()), "{waited:?}");
+    let (status, text) = http.send("GET", "/mcp", "");
+    assert_eq!(status, 503, "{text}");
+    assert!(text.contains("nothing was done"), "{text}");
+    assert!(begin.elapsed() < Duration::from_secs(2));
+    // The idle ones are closed after ten seconds, and then everybody is served again.
+    until("a free connection", || {
+        http.send("GET", "/mcp", "").0 == 405
+    });
+    http.call("get_status", json!({}));
     for mut stream in idle {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
+        or_closed(stream.set_read_timeout(Some(Duration::from_secs(15))));
         let mut rest = Vec::new();
         // Closed, perhaps with an answer. Still open would be a timeout.
         if let Err(e) = stream.read_to_end(&mut rest) {
@@ -537,9 +544,7 @@ fn silent_socket_connections_do_not_lock_out_the_command_line() {
     let mut silent: Vec<_> = (0..128)
         .map(|_| {
             let stream = UnixStream::connect(&path).unwrap();
-            // Now: macOS refuses it after the app has closed the connection.
-            let timeout = Some(Duration::from_secs(20));
-            stream.set_read_timeout(timeout).unwrap();
+            or_closed(stream.set_read_timeout(Some(Duration::from_secs(20))));
             stream
         })
         .collect();
@@ -573,6 +578,136 @@ fn a_client_that_is_gone_changes_nothing() {
     let mute = Request::SetAlertsMuted(SetAlertsMuted { muted: true });
     client.call(&mute, Duration::from_secs(5)).unwrap();
     assert!(app.handle.config().alerts.muted);
+    app.stop();
+}
+
+#[test]
+fn an_http_client_that_is_gone_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    let http = Http::new(&app, port);
+    let session = app.status().session.id;
+    let token = http.token.as_deref().unwrap();
+    let params = json!({ "name": "new_session", "arguments": {} });
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
+    let body = body.to_string();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    // The server is busy, here with a token file that gives no answer. Until it goes on, the clients
+    // are gone.
+    let file = app.paths.mcp_token_file();
+    std::fs::remove_file(&file).unwrap();
+    let made = Command::new("mkfifo").arg(&file).status().unwrap();
+    assert!(made.success());
+    let mut waiting = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    waiting.write_all(request.as_bytes()).unwrap();
+    // This returns when the server reads the file.
+    let mut blocked = File::options().write(true).open(&file).unwrap();
+    for _ in 0..20 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+    }
+    drop(waiting);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, token).unwrap();
+    blocked.write_all(token.as_bytes()).unwrap();
+    drop(blocked);
+    http.call("get_status", json!({}));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(app.status().session.id, session);
+    // The same request of a client that waits for the answer.
+    let reply = http.call("new_session", json!({}));
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_ne!(app.status().session.id, session);
+    app.stop();
+}
+
+/// Sends `request` again and again without reading an answer, until the server has closed the
+/// connection.
+fn never_read(port: u16, request: &str) -> Duration {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    or_closed(stream.set_write_timeout(Some(Duration::from_millis(100))));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        match stream.write(request.as_bytes()) {
+            Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            _ => {}
+        }
+    }
+    start.elapsed()
+}
+
+#[test]
+fn http_clients_that_read_no_answer_lose_the_connection() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    let http = Http::new(&app, port);
+    // Without the token after the first answer, so that nobody can take the places of the agents.
+    let stranger = format!("GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").repeat(200);
+    std::thread::scope(|scope| {
+        let clients: Vec<_> = (0..64)
+            .map(|_| scope.spawn(|| never_read(port, &stranger)))
+            .collect();
+        for client in clients {
+            let time = client.join().unwrap();
+            assert!(time < Duration::from_secs(4), "{time:?}");
+        }
+    });
+    http.call("get_status", json!({}));
+    // With the token after 5 s without progress.
+    let token = http.token.as_deref().unwrap();
+    let agent = format!(
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    let time = never_read(port, &agent.repeat(200));
+    assert!((4..15).contains(&time.as_secs()), "{time:?}");
+    app.stop();
+}
+
+#[test]
+fn a_broken_file_does_not_stop_mute_and_only_a_person_restores_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (app, port) = start(home.path());
+    let http = Http::new(&app, port);
+    let file = app.paths.config_file();
+    let good = std::fs::read_to_string(&file).unwrap();
+    let broken = format!("{good}[vad]\nsensitivity = 700\n");
+    std::fs::write(&file, &broken).unwrap();
+    until("the bad edit is reported", || {
+        !app.status().config_issues.is_empty()
+    });
+
+    // For the window and the command line, but an agent does not go around the edit of a person.
+    let mute = Request::SetAlertsMuted(SetAlertsMuted { muted: true });
+    let mut client = Client::connect(&app.paths).unwrap();
+    let reply = client.call(&mute, Duration::from_secs(5)).unwrap();
+    let reply = UpdateReply::try_from(reply).unwrap();
+    assert!(reply.applied && reply.warnings.iter().any(|w| w.contains("not saved yet")));
+    assert!(app.handle.config().alerts.muted);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+
+    // Neither over the bridge nor with a tool, whatever `mcp.access` says.
+    let mut stream = UnixStream::connect(app.paths.socket_file().unwrap()).unwrap();
+    stream
+        .write_all(b"{\"client\":\"mcp\",\"request\":{\"cmd\":\"restore_config_file\"}}\n")
+        .unwrap();
+    let mut answer = [0; 4096];
+    let n = stream.read(&mut answer).unwrap();
+    let answer = String::from_utf8_lossy(&answer[..n]).into_owned();
+    assert!(answer.contains("read_only"), "{answer}");
+    let tools = http.rpc("tools/list", json!({})).to_string();
+    assert!(!tools.contains("restore_config"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+
+    let restore = Request::RestoreConfigFile;
+    let reply = client.call(&restore, Duration::from_secs(5)).unwrap();
+    let backup = UpdateReply::try_from(reply).unwrap().backup.unwrap();
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), broken);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("muted = true") && !text.contains("700"));
+    assert!(app.status().config_issues.is_empty());
     app.stop();
 }
 

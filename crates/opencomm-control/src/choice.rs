@@ -2,7 +2,7 @@
 //! saved. A typo must not silence a running show, and it must not go unnoticed at any other time.
 
 use opencomm_core::{
-    api::{ApiError, DeviceList, Request, UpdateConfig},
+    api::{ApiError, DeviceList, ErrorCode, Request, UpdateConfig},
     config::Config,
     traits::AudioDevices,
 };
@@ -12,8 +12,9 @@ use std::{
     time::Duration,
 };
 
-/// How long a change waits for the list of devices. After this it is accepted with a warning,
-/// because an audio driver that hangs must not make the configuration unusable.
+/// How long a change waits for the list of devices. After this it is accepted with a warning, because
+/// an audio driver that hangs must not make the configuration unusable. Only a new input is refused
+/// while the old one is heard.
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn text<'a>(update: &'a UpdateConfig, path: &[&str]) -> Option<&'a str> {
@@ -50,8 +51,8 @@ pub fn needs_devices(request: &Request, config: &Config) -> bool {
 }
 
 /// Returns warnings, and completes the request with the name of the device. While `running`, an
-/// input that is not there is an error, unless `set_input` says `force`. `devices` is `None` when
-/// the audio system did not answer.
+/// input that is not there, or that nobody could check, is an error, unless `set_input` says `force`.
+/// `devices` is `None` when the audio system did not answer.
 pub fn check(
     request: &mut Request,
     config: &Config,
@@ -66,7 +67,14 @@ pub fn check(
         )
     };
     if let Some((device, name)) = new_input(request, config) {
+        let force = matches!(&*request, Request::SetInput(input) if input.force);
         match devices.map(|list| list.find_input_device(device, name)) {
+            // The same code as for a device that is not there, so that the window offers `force` too.
+            None if running && !force => {
+                return Err(ApiError::new(ErrorCode::DeviceNotFound, unknown(device)).hint(
+                    "nothing was changed, because capture is running and a wrong device would silence it. Try again in a moment. To choose this one all the same, call set_input with force = true",
+                ));
+            }
             None => warnings.push(unknown(device)),
             // A device that was chosen by its name needs no second name.
             Some(Ok(found)) if found.id == device && name.is_none() => {
@@ -74,7 +82,6 @@ pub fn check(
             }
             Some(Ok(_)) => {}
             Some(Err(error)) => {
-                let force = matches!(request, Request::SetInput(input) if input.force);
                 if running && !force {
                     return Err(error.hint(
                         "nothing was changed, because capture is running. Use the id of a connected device from list_audio_devices. To choose this one all the same, which stops the audio until it is connected, call set_input with force = true",
