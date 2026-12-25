@@ -18,7 +18,7 @@ use crate::{
     config::{Config, VadConfig},
     events::AlertLevel,
     model::ChannelIndex,
-    status::{CaptureStatus, PermissionState, QueueStatus},
+    status::{CaptureStatus, ModelBackend, PermissionState, QueueStatus},
 };
 use std::{
     path::{Path, PathBuf},
@@ -26,6 +26,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
+    time::Duration,
 };
 
 /// Runs once at the top of each worker thread that must stay responsive (audio worker, engine
@@ -38,8 +39,10 @@ pub type ThreadInit = Arc<dyn Fn() + Send + Sync>;
 /// What to capture. Built from the configuration by [`CaptureRequest::from_config`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureRequest {
-    /// Id or exact name, see [`DeviceList::find_input`].
+    /// Id or exact name, see [`DeviceList::find_input_device`].
     pub device: String,
+    /// The name the device had when it was chosen. Used only when no device has the id.
+    pub device_name: Option<String>,
     /// Channels sent to the engine. All channels of the device are metered in any case. Empty is
     /// valid and gives meters only, so that the user can see which inputs carry a signal.
     pub channels: Vec<ChannelIndex>,
@@ -50,6 +53,7 @@ impl CaptureRequest {
     pub fn from_config(config: &Config) -> Option<Self> {
         Some(Self {
             device: config.input.device.clone()?,
+            device_name: config.input.device_name.clone(),
             channels: config.enabled_channels().map(|c| c.index).collect(),
         })
     }
@@ -61,10 +65,22 @@ pub trait CaptureControl: Send + Sync {
     /// growing to 5 s between attempts, for as long as it takes, and never opens another device.
     /// When capture already runs with the same device, only the channels change, without a gap.
     /// Another device ends the old stream first.
+    ///
+    /// The device is found with [`DeviceList::find_input_device`]: by its id, else by its name when
+    /// exactly one input has it. The status then carries the new id, and a request with either id
+    /// counts as the same device. When the device is not open about 3 s after the start, `DeviceLost`
+    /// is sent, also when it was never there.
+    ///
+    /// Each call into the audio driver (open, check, close) runs with a time limit, on a thread that
+    /// may be left behind. When the limit passes, `CaptureStatus::driver_stuck` becomes true, with
+    /// the reason "the audio driver does not answer", and `DeviceLost` is sent if it was not yet. The
+    /// same device is not opened again before the old call has returned.
+    ///
+    /// No property of the input device is ever written, such as its sample rate or its buffer size.
     fn start(&self, request: CaptureRequest);
 
     /// Closes the device. The frame sink gets `StreamEnded` before the state becomes `Stopped`.
-    /// Does nothing when capture is stopped.
+    /// Does nothing when capture is stopped. Returns in time also when the driver hangs.
     fn stop(&self);
 
     /// Changes the transcribed channels of the running stream without reopening it. Channels that
@@ -128,6 +144,10 @@ pub struct EngineSettings {
     pub vocabulary: Vec<String>,
     /// Put the audio into `TranscribedUtterance`, for `logging.save_audio_clips`.
     pub keep_audio: bool,
+    /// `transcription.max_wait_s`. An utterance that waited longer, counted from the end of its
+    /// speech, is `Dropped` with `TooLate` before its transcription starts. Applies at once, also
+    /// to the utterances that already wait.
+    pub max_wait: Duration,
 }
 
 impl From<&Config> for EngineSettings {
@@ -143,6 +163,7 @@ impl From<&Config> for EngineSettings {
             vad: config.vad.clone(),
             vocabulary: config.transcription.vocabulary.clone(),
             keep_audio: config.logging.save_audio_clips,
+            max_wait: Duration::from_secs(config.transcription.max_wait_s.into()),
         }
     }
 }
@@ -152,9 +173,16 @@ pub struct EngineSnapshot {
     pub queue: QueueStatus,
     /// Model in memory.
     pub loaded_model: Option<String>,
+    /// Where it runs, see [`Transcriber::backend`].
+    pub backend: Option<ModelBackend>,
 }
 
 /// What the controller asks of the engine. Answers arrive as `EngineEvent`.
+///
+/// The queue between speech detection and transcription serves the channels in turn: next is the
+/// oldest utterance of the channel that was served least recently, so one busy channel cannot delay
+/// the others. The utterances of one channel keep their order. `apply`, `load_model` and `shutdown`
+/// never wait behind utterances; at most the one that is being transcribed is finished first.
 pub trait EngineControl: Send + Sync {
     fn apply(&self, settings: EngineSettings);
 
@@ -167,15 +195,22 @@ pub trait EngineControl: Send + Sync {
     /// `CaptureControl::stop`, so that the last words are not lost.
     fn stop(&self);
 
-    /// Loads a model on the transcription thread, after the work that is already queued. The old
-    /// model stays in use until the new one is ready, and stays for good if loading fails.
+    /// Loads a model on the transcription thread, before the utterances that wait, which then run on
+    /// the new model. A load that has not begun is replaced. The old model stays loaded until the new
+    /// one is ready, and stays for good if loading fails.
+    ///
+    /// When a transcription fails with [`SttError::Backend`], the engine loads the same model again
+    /// and repeats the utterance once. If that fails too, it loads the model with
+    /// [`TranscriberLoader::load_on_processor`], repeats the utterance, and reports `Ready` with the
+    /// reason in `error`. It stays there until the next `load_model`.
     fn load_model(&self, spec: ModelSpec);
 
     fn snapshot(&self) -> EngineSnapshot;
 
-    /// Cancels the running transcription, drops the queue with `Cancelled` and ends the threads.
-    /// Waits for them for at most `timeout`. The object is useless afterwards.
-    fn shutdown(&self, timeout: std::time::Duration);
+    /// Cancels the running transcription and ends the threads. Waits for them for at most `timeout`.
+    /// The object is useless afterwards. The running utterance and every waiting one are reported as
+    /// `Dropped` with `Shutdown` before this returns, also when a thread does not end in time.
+    fn shutdown(&self, timeout: Duration);
 }
 
 // ---------- speech to text ----------
@@ -202,12 +237,33 @@ impl CancelToken {
     }
 }
 
+/// What the speech detection measured. It does not depend on the speech model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechMeasures {
+    /// Mean speech probability over the frames judged to be speech, 0.0 to 1.0.
+    pub confidence: f32,
+    /// Loudest frame, RMS above 150 Hz in dBFS.
+    pub peak_dbfs: f32,
+    /// Adaptive noise floor of the channel, same measure.
+    pub noise_floor_dbfs: f32,
+}
+
+impl SpeechMeasures {
+    /// Estimated distance between the speech and the noise.
+    pub fn snr_db(&self) -> f32 {
+        self.peak_dbfs - self.noise_floor_dbfs
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TranscribeOptions {
     /// Names and jargon to prefer when the model hears something close, most important first. A
     /// model without this feature ignores it.
     pub vocabulary: Vec<String>,
     pub cancel: CancelToken,
+    /// Lets the text filter mark a text as unclear although the model is sure of it, and tell speech
+    /// that was not understood from noise. `None` when unknown; the filter then works without.
+    pub speech: Option<SpeechMeasures>,
 }
 
 /// Why the text filter rejected a transcript.
@@ -237,6 +293,10 @@ pub struct Transcript {
     /// Somebody spoke, but the text is not reliable (low confidence, a loop, too many words
     /// for the time). The message is still shown, marked as unclear, and never raises a
     /// keyword alert. Never set together with `rejected`.
+    ///
+    /// With an empty `text`: the speech detection was confident ([`TranscribeOptions::speech`]), but
+    /// the model returned nothing, or only a filler that the filter rejects. The engine passes it on
+    /// as `Transcribed`, never as `Dropped`. Without that confidence the filter sets `rejected`.
     pub unclear: bool,
 }
 
@@ -269,6 +329,11 @@ pub trait Transcriber: Send {
         SpeechMargins::default()
     }
 
+    /// Where the model runs. Asked once, after loading. `None` when it cannot tell.
+    fn backend(&self) -> Option<ModelBackend> {
+        None
+    }
+
     /// Blocks until the text is ready. `audio` is 16 kHz mono of any length from 0 samples to 30 s;
     /// NaN and infinite samples must not cause a failure. The implementation runs its text filter
     /// and sets `rejected` or `unclear`.
@@ -283,6 +348,12 @@ pub trait Transcriber: Send {
 pub trait TranscriberLoader: Send + Sync {
     /// Blocks for seconds. Runs one short warm-up, so that the first message is not late.
     fn load(&self, spec: &ModelSpec) -> Result<Box<dyn Transcriber>, SttError>;
+
+    /// Like [`load`](Self::load), but without the graphics processor. The default is right only for
+    /// a loader that never uses it.
+    fn load_on_processor(&self, spec: &ModelSpec) -> Result<Box<dyn Transcriber>, SttError> {
+        self.load(spec)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -293,6 +364,10 @@ pub enum SttError {
     Cancelled,
     #[error("speech engine: {0}")]
     Engine(String),
+    /// The graphics processor or its driver failed. The loaded model may be unusable from now on:
+    /// load it again. Everything else is `Engine`.
+    #[error("speech engine: the graphics processor failed: {0}")]
+    Backend(String),
 }
 
 impl From<SttError> for ApiError {
@@ -417,11 +492,17 @@ pub type ToneCallback = Box<dyn FnOnce(Result<(), PlatformError>) + Send>;
 /// Nothing here may play through the system default output, because it may feed the PA. That rules
 /// out notification sounds and the system beep.
 pub trait Platform: Send + Sync {
+    /// Shows a banner when the permission is granted; otherwise does nothing. It never asks the
+    /// user: a system question in the middle of a show would cover the screen.
     fn notify(&self, notification: Notification);
 
-    /// Bounces the Dock icon, once for `Normal` and until the app is activated for `Keyword`. Does
-    /// nothing while the app is active.
+    /// Bounces the Dock icon, once for `Normal`. For `Keyword` it bounces until the app is activated,
+    /// `cancel_attention` is called or about 10 s have passed. Does nothing while the app is active.
     fn request_attention(&self, level: AlertLevel);
+
+    /// Ends a bounce that `request_attention` started. Called when the user has seen the messages
+    /// (unread is 0) and when alerts are muted. Does nothing without a bounce.
+    fn cancel_attention(&self) {}
 
     /// Number on the Dock icon. 0 removes it.
     fn set_badge(&self, unread: u32);
@@ -444,6 +525,9 @@ pub trait Platform: Send + Sync {
     /// The last known state. It is refreshed in the background.
     fn notification_permission(&self) -> PermissionState;
 
+    /// Shows the system question when the state is `NotDetermined`, otherwise does nothing. The
+    /// controller calls it when the user starts capture with notifications switched on, and for
+    /// `Request::RequestPermission`. Nothing else may cause the question.
     fn request_notification_permission(&self);
 
     fn open_settings(&self, pane: SettingsPane);

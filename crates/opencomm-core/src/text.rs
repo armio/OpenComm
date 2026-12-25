@@ -1,10 +1,10 @@
 //! Text utilities: normalization, alert keywords, language guess, shortening. Pure functions.
 
-use crate::{
-    config::Keyword,
-    model::{KeywordHit, Language},
-};
-use std::cmp::Reverse;
+mod keywords;
+
+pub use keywords::KeywordMatcher;
+
+use crate::model::Language;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 /// Lower case, without accents, with every run of other characters than letters and digits as one
@@ -15,6 +15,7 @@ pub fn normalize(text: &str) -> String {
 }
 
 /// One word of a text.
+#[derive(Clone)]
 struct Token {
     /// Normalized.
     word: String,
@@ -25,6 +26,10 @@ struct Token {
     tight: bool,
     /// Directly behind an apostrophe, as the s in "FOH's".
     suffix: bool,
+    /// Only white space between this and the word before.
+    spaced: bool,
+    /// The first word, or a punctuation mark such as `.` or `,` is before it.
+    starts_clause: bool,
 }
 
 impl Token {
@@ -62,6 +67,9 @@ fn tokens(text: &str) -> Vec<Token> {
                 end,
                 tight: !tokens.is_empty() && separator.chars().all(is_joiner),
                 suffix: separator.ends_with(['\'', '\u{2019}']),
+                spaced: !separator.is_empty() && separator.chars().all(char::is_whitespace),
+                starts_clause: tokens.is_empty()
+                    || separator.contains(['.', ',', ';', ':', '!', '?', '¡', '¿', '…', '\n']),
             });
             separator.clear();
         }
@@ -79,138 +87,6 @@ fn is_joiner(c: char) -> bool {
         c,
         '.' | '-' | '_' | '/' | '\u{b7}' | '\u{2010}'..='\u{2014}'
     )
-}
-
-/// The configured keywords, prepared once for each configuration.
-pub struct KeywordMatcher {
-    /// Normalized words of each keyword and alias, with the keyword as configured.
-    patterns: Vec<(Vec<String>, String)>,
-}
-
-impl KeywordMatcher {
-    /// Entries without a letter or digit are ignored.
-    pub fn new(keywords: &[Keyword]) -> Self {
-        let patterns = keywords
-            .iter()
-            .flat_map(|keyword| {
-                std::iter::once(&keyword.word)
-                    .chain(&keyword.aliases)
-                    .map(|spelling| (pattern(spelling), keyword.word.clone()))
-            })
-            .filter(|(words, _)| !words.is_empty())
-            .collect();
-        Self { patterns }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
-    }
-
-    /// Finds whole words and phrases, compared after [`normalize`], in the text and in the aliases.
-    ///
-    /// Spelled letters count as one word on both sides: `FOH` matches `F-O-H`, `F.O.H.`, `F O H` and
-    /// `foh`, but not `fohn`. A keyword of several words needs them in a row. The hits are sorted
-    /// and do not overlap (the longest wins), and their byte ranges refer to the original `text`,
-    /// on character boundaries, from the first to the last matched letter or digit.
-    pub fn find(&self, text: &str) -> Vec<KeywordHit> {
-        if self.is_empty() {
-            return Vec::new();
-        }
-        let tokens = tokens(text);
-        let mut hits: Vec<KeywordHit> = Vec::new();
-        for first in 0..tokens.len() {
-            for (words, keyword) in &self.patterns {
-                if let Some(end) = match_words(&tokens, first, words) {
-                    hits.push(KeywordHit {
-                        keyword: keyword.clone(),
-                        start: tokens[first].start,
-                        end: tokens[end - 1].end,
-                    });
-                }
-            }
-        }
-        // The sort is stable: with equal ranges, the keyword that is configured first wins.
-        hits.sort_by_key(|hit| (Reverse(hit.end - hit.start), hit.start));
-        let mut kept: Vec<KeywordHit> = Vec::new();
-        for hit in hits {
-            if kept
-                .iter()
-                .all(|other| hit.end <= other.start || other.end <= hit.start)
-            {
-                kept.push(hit);
-            }
-        }
-        kept.sort_by_key(|hit| hit.start);
-        kept
-    }
-}
-
-/// The words of a keyword, with spelled letters joined: "F.O.H. left" gives "foh", "left".
-fn pattern(spelling: &str) -> Vec<String> {
-    let mut words: Vec<String> = Vec::new();
-    let mut spelling_out = false;
-    for token in tokens(spelling) {
-        // Digits join only without a space: "A-2" is one word, "Q 4 2" may be a count.
-        let single = token
-            .single()
-            .is_some_and(|c| c.is_alphabetic() || token.tight);
-        match words.last_mut() {
-            Some(word) if single && spelling_out => word.push_str(&token.word),
-            _ => words.push(token.word.clone()),
-        }
-        spelling_out =
-            token.single().is_some_and(|c| c.is_alphabetic()) || (spelling_out && single);
-    }
-    words
-}
-
-/// The position behind the last matched token.
-fn match_words(tokens: &[Token], first: usize, words: &[String]) -> Option<usize> {
-    words.iter().try_fold(first, |at, word| {
-        let token = tokens.get(at)?;
-        if token.word == *word {
-            // The F of "F.O.H." is a part of a longer word.
-            let next_is_tight = tokens
-                .get(at + 1)
-                .is_some_and(|next| next.tight && next.single().is_some());
-            let previous_is_tight = token.tight && at > 0 && tokens[at - 1].single().is_some();
-            let is_part = token.single().is_some() && (next_is_tight || previous_is_tight);
-            return (!is_part).then_some(at + 1);
-        }
-        match_spelled(tokens, at, word)
-    })
-}
-
-/// Matches "F O H", "F-O-H" or "F.O.H." to `foh`.
-fn match_spelled(tokens: &[Token], first: usize, word: &str) -> Option<usize> {
-    let mut at = first;
-    for letter in word.chars() {
-        let token = tokens.get(at)?;
-        if token.single() != Some(letter) {
-            return None;
-        }
-        // "a 2" is not A2, but "A-2" is.
-        let after_space = at > first && !token.tight;
-        if after_space && !(letter.is_alphabetic() && tokens[at - 1].single()?.is_alphabetic()) {
-            return None;
-        }
-        at += 1;
-    }
-    if at - first < 2 {
-        return None;
-    }
-    // The letters must not be cut out of a longer spelled word: "RF" is not in "R.F.I.D.". Beside a
-    // space, words of one letter are allowed: "avísale a F O H", "F O H y monitores".
-    let blocks = |neighbor: &Token, tight: bool| {
-        neighbor
-            .single()
-            .is_some_and(|c| tight || (c.is_alphabetic() && !"aeiouy".contains(c)))
-    };
-    let before = first.checked_sub(1).map(|i| &tokens[i]);
-    let after = tokens.get(at);
-    let cut = before.is_some_and(|token| blocks(token, tokens[first].tight))
-        || after.is_some_and(|token| blocks(token, token.tight));
-    (!cut).then_some(at)
 }
 
 /// Clear evidence for English. Words that also exist in Spanish are left out, and so is the jargon
@@ -570,6 +446,7 @@ fn extends_previous(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Keyword;
 
     fn matcher(keywords: &[&str]) -> KeywordMatcher {
         let keywords: Vec<_> = keywords.iter().map(|word| Keyword::new(*word)).collect();
@@ -634,6 +511,168 @@ mod tests {
         }
         assert_eq!(found(&["A2"], "sube a 2 decibeles"), [""; 0]);
         assert_eq!(found(&["A2"], "A22"), [""; 0]);
+    }
+
+    /// What the default model wrote for the calls of a show, and what must be marked in it.
+    #[test]
+    fn calls_match_in_the_spellings_of_the_model() {
+        let keywords = ["standby", "Q42", "LX"];
+        for (text, expected) in [
+            // The lines of a run with 16 channels.
+            (
+                "Stand by lights Q forty two.",
+                &["Stand by", "Q forty two"][..],
+            ),
+            ("L. X. Q. Seventeen. Go.", &["L. X"]),
+            ("House lights to half stand by curtain.", &["stand by"]),
+            (
+                "House lights a la mitad y stand-by con el telón.",
+                &["stand-by"],
+            ),
+            ("Standby para el Q-42.", &["Standby", "Q-42"]),
+            // Lines of the benchmark with the same model.
+            ("LXQ17 Go", &["LX"]),
+            ("LXQ-15, COV, Luces, Dale.", &["LX"]),
+            ("LXQ quince, COV, Luces, Dale.", &["LX"]),
+            ("L x, q diecisiete, ¡adelante!", &["L x"]),
+            ("L X Q seventeen. Go.", &["L X"]),
+            ("Mantén la luz Q cuarenta y dos.", &["Q cuarenta y dos"]),
+            // What a caller says in Spanish.
+            (
+                "Prevenidos, cue cuarenta y dos.",
+                &["Prevenidos", "cue cuarenta y dos"],
+            ),
+            ("Atentos con el pie 42", &["Atentos", "pie 42"]),
+            (
+                "Luces, prevenidas para el pie cuarenta y dos",
+                &["prevenidas", "pie cuarenta y dos"],
+            ),
+            ("Listo, ¡atentos!", &["atentos"]),
+            ("LX cue 42, va", &["LX", "cue 42"]),
+            ("LXQ42", &["LX", "Q42"]),
+            ("Cue, 42, go.", &["Cue, 42"]),
+        ] {
+            assert_eq!(found(&keywords, text), expected, "{text}");
+        }
+        let hits = matcher(&keywords).find("Prevenidos, cue cuarenta y dos.");
+        let names: Vec<&str> = hits.iter().map(|hit| hit.keyword.as_str()).collect();
+        assert_eq!(names, ["standby", "Q42"]);
+        // An entry of the user goes before the built-in one.
+        let own = matcher(&["standby", "prevenidos"]).find("Prevenidos");
+        assert_eq!(own[0].keyword, "prevenidos");
+    }
+
+    #[test]
+    fn letters_and_numbers_match_in_every_form() {
+        for (keyword, texts) in [
+            (
+                "CH12",
+                &[
+                    "CH-12 is dead",
+                    "CH 12",
+                    "ch.12",
+                    "C. H. 12",
+                    "CH twelve",
+                    "CH doce",
+                ][..],
+            ),
+            ("CH-12", &["CH12 is dead", "CH 12"]),
+            ("A10", &["A-10 please", "a10"]),
+            (
+                "cue 42",
+                &["Q42", "Q-42", "Q. 42", "cue42", "cue forty-two", "pie 42"],
+            ),
+            ("pie 42", &["cue 42", "Q cuarenta y dos"]),
+            ("cámara 2", &["Cámara dos, dale", "camera, cámara two"]),
+            ("cámara dos", &["cámara 2"]),
+            (
+                "Q117",
+                &[
+                    "cue ciento diecisiete",
+                    "Q one hundred seventeen",
+                    "Q one hundred and seventeen",
+                ],
+            ),
+            ("cue veintidós", &["Q22", "cue 22", "cue twenty two"]),
+            ("cue", &["Q 15, go", "LXQ15", "cue"]),
+            ("LX Q17", &["LXQ17", "L. X. Q. Seventeen.", "LX cue 17"]),
+            ("in-ears", &["inears", "in ears", "in-ears"]),
+            ("stand by", &["standby", "Stand-by", "Prevenido el telón"]),
+            ("blackout", &["black out", "black-out"]),
+        ] {
+            for text in texts {
+                assert_eq!(found(&[keyword], text).len(), 1, "{keyword} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_words_do_not_match() {
+        for (keyword, text) in [
+            // Another number.
+            ("Q42", "Q forty, Q 4, Q 420, Q forty three, cue 142, pie 2"),
+            ("Q40", "cue cuarenta y dos, Q forty-two"),
+            ("Q4", "Q 42, Q-42, cue cuarenta"),
+            ("Q100", "cue ciento dos"),
+            // A number that belongs to the next part of the sentence.
+            ("Q42", "Q forty. Two minutes. Cue cuarenta, dos minutos"),
+            // A word and a number, not a name.
+            ("A2", "sube a 2 decibeles, a two, a dos"),
+            ("A10", "sube a 10, a ten, a diez"),
+            ("EN10", "listos en 10"),
+            // Two words that only look like the keyword together.
+            ("consola", "con sola una mano"),
+            ("sonido", "se han son ido"),
+            ("contacto", "con tacto"),
+            ("entonces", "en tonces"),
+            ("audio", "au dio"),
+            ("FOH", "fo h, f oh"),
+            ("consola", "consolas, la con sola"),
+            ("standby", "stand, by the way stand"),
+            ("standby", "stand up, standing by, bystand"),
+            // The same words in a sentence, not as a call.
+            (
+                "standby",
+                "el público estaba atento, hay que estar atentos al micrófono",
+            ),
+            ("standby", "atentamente, prevención"),
+            // A foot, a stand, the letter.
+            ("Q42", "me duele el pie, 42 personas"),
+            ("Q", "cue, go. pie 42"),
+            ("pie 42", "a pie, piel 42, pies 42"),
+            ("LX", "LXR, L X R, F L X, flex, LXQ"),
+            ("ira", "Iraq 12"),
+            // A keyword that is only a number is taken as it is written.
+            ("dos", "two, 2"),
+            ("one", "uno, 1"),
+        ] {
+            assert_eq!(found(&[keyword], text), [""; 0], "{keyword} in {text}");
+        }
+    }
+
+    #[test]
+    fn hits_are_on_character_boundaries_for_any_text() {
+        let keywords = matcher(&["standby", "Q42", "CH-12", "LX", "¿qué?", "cámara dos", "ñ"]);
+        let parts = [
+            "Q", "q", "42", "4", "LXQ", "ñ", "n\u{303}", " ", "-", ". ", "stand", "by", "cuarenta",
+            " y ", "dos", "ß", "İ", "４２", "²", "c\u{301}", "\u{301}", "'", "🎤", "que", "ch",
+            "12", "hundred", "cien",
+        ];
+        // A simple generator is enough, and gives the same texts each time.
+        let mut state = 1_u32;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..8 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                text += parts[(state >> 16) as usize % parts.len()];
+            }
+            let mut end = 0;
+            for hit in keywords.find(&text) {
+                assert!(hit.start >= end && hit.start < hit.end, "{text}");
+                assert!(text.get(hit.start..hit.end).is_some(), "{text}");
+                end = hit.end;
+            }
+        }
     }
 
     #[test]

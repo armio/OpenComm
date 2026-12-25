@@ -97,6 +97,13 @@ impl AppPaths {
         self.config_dir.join("config.last-good.toml")
     }
 
+    /// Beginning of the names of the copies that are made before a change by the app or the command
+    /// line. The time follows: `config.toml.bak-20261225-093000-123`. `ConfigChange::backup` has the
+    /// name of a copy.
+    pub fn backup_config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml.bak")
+    }
+
     /// JSON Schema of the configuration, rewritten at each start for editors.
     pub fn config_schema_file(&self) -> PathBuf {
         self.config_dir.join("config.schema.json")

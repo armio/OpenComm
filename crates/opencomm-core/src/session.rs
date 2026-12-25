@@ -12,7 +12,7 @@ use crate::{
     SAMPLE_RATE_HZ,
     api::{
         ApiError, ChannelSelector, DEFAULT_TRANSCRIPT_LIMIT, ErrorCode, ExportFormat, ExportReply,
-        MAX_TRANSCRIPT_LIMIT, TranscriptQuery, TranscriptReply,
+        MAX_TRANSCRIPT_LIMIT, TranscriptQuery, TranscriptReply, UNTRUSTED_NOTE,
     },
     config::{LogFormat, atomic_write},
     model::{ChannelIndex, Message, MessageId, NewMessage, SessionId, SessionMeta},
@@ -22,9 +22,10 @@ use chrono::{DateTime, Local, Utc};
 use format::TextFormat;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -103,6 +104,27 @@ pub struct Appended {
     /// The message is valid and in memory also when saving failed (disk full): show it, and report
     /// this error once.
     pub saved: Result<(), SessionLogError>,
+    /// The file or its folder had been moved, deleted or replaced since the last write, and the file
+    /// was made again at its place. The caller adds a `LogRestored` marker that names the folder.
+    /// `true` once for each time, and not when [`SessionLog::retry`] did it, because the end of the
+    /// trouble has its own marker.
+    ///
+    /// The whole session is copied from the file that was still open. When that is impossible, the
+    /// messages that are in memory are written; see `not_restored`.
+    pub recreated: bool,
+    /// With `recreated`: older messages of this session that could not be brought back.
+    pub not_restored: u64,
+}
+
+/// While messages are not on disk, see [`SessionLog::trouble`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogTrouble {
+    /// When the first write failed, or when the log was opened in memory.
+    pub since: DateTime<Utc>,
+    /// Names the file or folder that cannot be used, and why.
+    pub error: ApiError,
+    /// Messages that are only in memory. At most [`RECENT_MESSAGES`].
+    pub unsaved: usize,
 }
 
 const MAX_TITLE_CHARS: usize = 100;
@@ -116,12 +138,20 @@ pub struct SessionLog {
     options: SessionLogOptions,
     current: SessionMeta,
     file: Option<File>,
+    /// The file at the path of the current session when it was opened last. `None` before that.
+    identity: Option<Identity>,
+    /// The file was made again and does not hold everything yet.
+    restoring: bool,
+    /// For the next [`Appended`]: the file was made again, with this many messages missing.
+    recreated: Option<u64>,
     /// The other formats of the current session.
     side_files: Vec<SideFile>,
     recent: VecDeque<Message>,
     /// Messages of the current session that could not be written yet. Tried again before the next
     /// write, so a disk that was full for a while leaves no gap.
     unsaved: VecDeque<Message>,
+    /// The last write failed.
+    trouble: Option<(DateTime<Utc>, ApiError)>,
     /// Every session file with messages, sorted by id.
     index: Vec<IdRange>,
     last_id: MessageId,
@@ -131,6 +161,30 @@ struct SideFile {
     format: TextFormat,
     file: File,
     entries: u64,
+}
+
+/// Device and inode. Tells whether a path still leads to the file that is open.
+type Identity = (u64, u64);
+
+fn identity(metadata: &fs::Metadata) -> Identity {
+    (metadata.dev(), metadata.ino())
+}
+
+/// Whether an open file, with something in it, is still the one at its path. Somebody may have moved
+/// or deleted it or its folder, or emptied it.
+fn is_in_place(file: &File, path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(there) => Ok(there.len() > 0 && identity(&there) == identity(&file.metadata()?)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Ids in one session file.
@@ -204,13 +258,122 @@ impl SessionLog {
             paths: paths.clone(),
             options,
             current,
+            identity: file
+                .as_ref()
+                .and_then(|file| file.metadata().ok())
+                .map(|metadata| identity(&metadata)),
             file,
+            restoring: false,
+            recreated: None,
             side_files: Vec::new(),
             recent,
             unsaved: VecDeque::new(),
+            trouble: None,
             index,
             last_id,
         })
+    }
+
+    /// For the case that [`open`](Self::open) fails: a new session that lives in memory until its
+    /// folder can be written. It never fails. `error` is what `open` returned.
+    ///
+    /// Everything works as usual, except that `append` reports the write error each time. Each
+    /// `append` and each [`retry`](Self::retry) tries the real folder again, and writes everything
+    /// that is missing as soon as it can.
+    ///
+    /// The ids go on after the highest one in the folder. When the folder or one of its files cannot
+    /// be read, that id is unknown, and the ids go on from the Unix time in seconds if that is
+    /// higher. No log reaches it by counting, so an id is never given twice in one installation.
+    pub fn open_in_memory(
+        paths: &AppPaths,
+        options: SessionLogOptions,
+        now: DateTime<Utc>,
+        error: &SessionLogError,
+    ) -> Self {
+        let ids = session_ids(&paths.sessions);
+        let mut complete = ids.is_ok();
+        let mut last_id = 0;
+        let mut index = Vec::new();
+        for id in ids.unwrap_or_default() {
+            match summarize(&session_path(paths, &id), &id) {
+                Ok(summary) => {
+                    last_id = summary.highest_id.max(last_id);
+                    index.extend(summary.ids());
+                }
+                Err(error) => {
+                    tracing::error!(session = %id, %error, "cannot read a session file");
+                    complete = false;
+                }
+            }
+        }
+        if !complete {
+            last_id = last_id.max(MessageId::try_from(now.timestamp()).unwrap_or(0));
+        }
+        index.sort_by_key(|range| range.last);
+        let id = (1..1000)
+            .map(|attempt| SessionId::from_time(now, attempt))
+            .find(|id| !session_path(paths, id).exists())
+            .unwrap_or_else(|| SessionId::from_time(now, 1000));
+        Self {
+            paths: paths.clone(),
+            options,
+            current: SessionMeta {
+                id,
+                title: default_title(now),
+                started_at: now,
+                ended_at: None,
+                message_count: 0,
+            },
+            file: None,
+            identity: None,
+            restoring: false,
+            recreated: None,
+            side_files: Vec::new(),
+            recent: VecDeque::new(),
+            unsaved: VecDeque::new(),
+            trouble: Some((now, ApiError::new(ErrorCode::Io, error.to_string()))),
+            index,
+            last_id,
+        }
+    }
+
+    /// Set from the first write that fails until everything is on disk again. The controller shows
+    /// it as `ProblemKind::Log` for all that time.
+    pub fn trouble(&self) -> Option<LogTrouble> {
+        self.trouble.as_ref().map(|(since, error)| LogTrouble {
+            since: *since,
+            error: error.clone(),
+            unsaved: self.unsaved.len(),
+        })
+    }
+
+    /// Tries to write what is missing, without a new message. The controller calls it every few
+    /// seconds while there is [`trouble`](Self::trouble). After `Ok` everything is on disk, and the
+    /// controller adds a `LogRestored` marker.
+    pub fn retry(&mut self) -> Result<(), SessionLogError> {
+        // Without a waiting message nothing else would touch the disk.
+        let result = self.ready_file().and_then(|file| {
+            self.file = Some(file);
+            self.write_unsaved()
+        });
+        self.note(&result);
+        if result.is_ok() {
+            self.recreated = None;
+        }
+        result
+    }
+
+    fn note(&mut self, result: &Result<(), SessionLogError>) {
+        self.trouble = match result {
+            Ok(()) => None,
+            Err(error) => {
+                let since = self
+                    .trouble
+                    .take()
+                    .map_or_else(Utc::now, |(since, _)| since);
+                Some((since, ApiError::new(ErrorCode::Io, error.to_string())))
+            }
+        };
     }
 
     pub fn current(&self) -> &SessionMeta {
@@ -243,12 +406,16 @@ impl SessionLog {
     ) -> Result<&SessionMeta, SessionLogError> {
         // They belong into the old file. While that is impossible, a new one makes no sense either.
         self.write_unsaved()?;
+        // Also makes a folder again that was deleted.
+        self.file = Some(self.ready_file()?);
         let (meta, file) = create_session(&self.paths, title, now)?;
         if let Err(error) = self.close(now) {
             tracing::error!(%error, "cannot mark the old session as ended");
         }
         self.current = meta;
+        self.identity = file.metadata().ok().map(|metadata| identity(&metadata));
         self.file = Some(file);
+        self.restoring = false;
         self.side_files.clear();
         Ok(&self.current)
     }
@@ -281,9 +448,14 @@ impl SessionLog {
             self.unsaved.pop_front();
         }
         self.unsaved.push_back(message.clone());
+        let saved = self.write_unsaved();
+        self.note(&saved);
+        let recreated = self.recreated.take();
         Appended {
             message,
-            saved: self.write_unsaved(),
+            saved,
+            recreated: recreated.is_some(),
+            not_restored: recreated.unwrap_or(0),
         }
     }
 
@@ -317,19 +489,34 @@ impl SessionLog {
         Ok(message)
     }
 
-    /// Messages for `get_transcript`, from memory and, for an older `since_id`, from disk. Oldest
-    /// first. With `since_id` or `since_ms` the first matches count, otherwise the newest.
-    ///
-    /// `next_since_id` is the id of the last returned message, or, when nothing more matches,
-    /// [`last_id`](Self::last_id), so that filtered messages are not looked at again.
-    ///
-    /// `resolve_channel` turns a sender name into a channel. A name without a channel matches
-    /// messages by their stored sender.
+    /// Runs a [`prepare_query`](Self::prepare_query) at once. It can take long when the query needs
+    /// the disk.
     pub fn query(
         &self,
         query: &TranscriptQuery,
         resolve_channel: impl Fn(&str) -> Option<ChannelIndex>,
-    ) -> Result<TranscriptReply, SessionLogError> {
+    ) -> TranscriptReply {
+        self.prepare_query(query, resolve_channel).run()
+    }
+
+    /// Messages for `get_transcript`, from memory and, for an older `since_id`, from disk. Oldest
+    /// first. With `since_id` or `since_ms` the first matches count, otherwise the newest.
+    ///
+    /// The result knows the state of the log at this moment. When [`QueryJob::needs_disk`] is true
+    /// it reads whole session files: run it on another thread, never on the controller thread.
+    ///
+    /// `next_since_id` is the id of the last returned message, or, when nothing more matches,
+    /// [`last_id`](Self::last_id), so that filtered messages are not looked at again. A `since_id`
+    /// above `last_id` belongs to another log: the reply has `ids_restarted`, no messages, and
+    /// `last_id` to go on from.
+    ///
+    /// `resolve_channel` turns a sender name into a channel. A name without a channel matches
+    /// messages by their stored sender.
+    pub fn prepare_query(
+        &self,
+        query: &TranscriptQuery,
+        resolve_channel: impl Fn(&str) -> Option<ChannelIndex>,
+    ) -> QueryJob {
         let limit = query.limit.unwrap_or(DEFAULT_TRANSCRIPT_LIMIT);
         let limit = limit.clamp(1, MAX_TRANSCRIPT_LIMIT) as usize;
         let mut filter = Filter {
@@ -350,64 +537,55 @@ impl SessionLog {
         }
         let from_start = query.since_id.is_some() || query.since_ms.is_some();
 
+        let ids_restarted = filter.since_id > self.last_id;
         let mut messages: Vec<Message> = Vec::new();
-        if from_start {
+        let mut files = Vec::new();
+        if ids_restarted {
+            // Nothing in this log can follow that id.
+        } else if from_start {
+            files = self.files_for(&filter);
             // One more than the limit shows whether more follows.
-            self.collect_from_disk(&filter, limit + 1, &mut messages);
-            let room = (limit + 1).saturating_sub(messages.len());
             let matching = self.recent.iter().filter(|message| filter.matches(message));
-            messages.extend(matching.take(room).cloned());
+            messages.extend(matching.take(limit + 1).cloned());
         } else {
             let matching = self.recent.iter().rev();
             let matching = matching.filter(|message| filter.matches(message));
             messages.extend(matching.take(limit).cloned());
             messages.reverse();
         }
-        let has_more = from_start && messages.len() > limit;
-        messages.truncate(limit);
-        let next_since_id = match messages.last() {
-            Some(last) if has_more => last.id,
-            _ => self.last_id.max(filter.since_id),
-        };
-        Ok(TranscriptReply {
+        QueryJob {
+            paths: self.paths.clone(),
             session_id: self.current.id.clone(),
-            messages,
-            next_since_id,
-            has_more,
-        })
+            last_id: self.last_id,
+            filter,
+            limit,
+            from_start,
+            files,
+            recent: messages,
+            ids_restarted,
+        }
     }
 
-    /// Matches that are too old for `recent`, oldest first, until there are `limit` of them.
-    fn collect_from_disk(&self, filter: &Filter, limit: usize, messages: &mut Vec<Message>) {
+    /// The files with matches that are too old for `recent`, oldest first. The ranges end before
+    /// `recent` begins.
+    fn files_for(&self, filter: &Filter) -> Vec<IdRange> {
         let Some(oldest) = self.recent.front() else {
-            return;
+            return Vec::new();
         };
         if filter.since_id + 1 >= oldest.id || filter.since_ms > oldest.time.timestamp_millis() {
-            return;
+            return Vec::new();
         }
-        for range in &self.index {
-            if range.last <= filter.since_id || range.newest.timestamp_millis() < filter.since_ms {
-                continue;
-            }
-            if range.first >= oldest.id || messages.len() >= limit {
-                break;
-            }
-            let mut session = match self.read(&range.session) {
-                Ok(session) => session.messages,
-                // One lost file must not hide the messages of all the others.
-                Err(error) => {
-                    tracing::warn!(session = %range.session, %error, "left out of a query");
-                    continue;
-                }
-            };
-            session.sort_by_key(|message| message.id);
-            let room = limit - messages.len();
-            let ids = range.first..=range.last.min(oldest.id - 1);
-            let matching = session
-                .into_iter()
-                .filter(|message| ids.contains(&message.id) && filter.matches(message));
-            messages.extend(matching.take(room));
-        }
+        self.index
+            .iter()
+            .take_while(|range| range.first < oldest.id)
+            .filter(|range| {
+                range.last > filter.since_id && range.newest.timestamp_millis() >= filter.since_ms
+            })
+            .map(|range| IdRange {
+                last: range.last.min(oldest.id - 1),
+                ..range.clone()
+            })
+            .collect()
     }
 
     /// Newest first. Reads every session file; see [`reader`](Self::reader).
@@ -483,7 +661,6 @@ impl SessionLog {
             };
             for format in self.text_formats() {
                 if let Err(error) = self.write_side_file(format, &message) {
-                    self.side_files.retain(|side| side.format != format);
                     result = Err(error);
                 }
             }
@@ -493,24 +670,96 @@ impl SessionLog {
 
     /// Into the file of the current session.
     fn write_record(&mut self, record: &LogRecord) -> Result<(), SessionLogError> {
+        let mut file = self.ready_file()?;
         let path = session_path(&self.paths, &self.current.id);
-        let mut file = match self.file.take() {
-            Some(file) => file,
-            None => {
-                let mut file = open_for_append(&path, true).map_err(io_error("open", &path))?;
-                let length = file.metadata().map_err(io_error("open", &path))?.len();
-                if length == 0 {
-                    // Somebody deleted the file or its folder.
-                    write_line(&mut file, &header(&self.current))
-                        .map_err(io_error("write", &path))?;
-                }
-                file
-            }
-        };
         // After an error the file stays closed: the next call repairs a line that was cut.
         write_line(&mut file, record).map_err(io_error("write", &path))?;
         self.file = Some(file);
         Ok(())
+    }
+
+    /// Takes the open file of the current session when it is still at its path, and opens it again
+    /// otherwise. Without this check every write would succeed in a file that nobody finds, or that
+    /// is gone when the app closes.
+    fn ready_file(&mut self) -> Result<File, SessionLogError> {
+        let path = session_path(&self.paths, &self.current.id);
+        let mut old = self.file.take();
+        if let Some(file) = old.take_if(|file| {
+            // When the path cannot be examined, opening it tells why.
+            !self.restoring && is_in_place(file, &path).unwrap_or(false)
+        }) {
+            return Ok(file);
+        }
+        // The old file can be read as long as it is open, also when it was deleted.
+        let result = self.reopen(&path, old.as_mut());
+        if result.is_err() {
+            self.file = old;
+        }
+        result
+    }
+
+    fn reopen(&mut self, path: &Path, old: Option<&mut File>) -> Result<File, SessionLogError> {
+        let (mut file, is_new) = open_session_file(path, &self.current)?;
+        let metadata = file.metadata().map_err(io_error("open", path))?;
+        let known = self.identity.replace(identity(&metadata));
+        // A new file is right for a session without saved messages.
+        self.restoring |= match known {
+            Some(known) => is_new || known != identity(&metadata),
+            None => is_new && self.saved_messages().next().is_some(),
+        };
+        if self.restoring {
+            let restored = self
+                .restore(old, &mut file, path)
+                .map_err(io_error("write", path))?;
+            self.restoring = false;
+            if is_new || restored {
+                tracing::warn!(path = %path.display(), "the session file was moved, deleted or replaced, and was made again");
+                let content = read_session(path, &self.current.id);
+                let written = content.map_err(io_error("read", path))?.meta.message_count;
+                let expected = self.current.message_count;
+                let missing = expected.saturating_sub(written + self.unsaved.len() as u64);
+                self.recreated = Some(missing);
+            }
+        }
+        Ok(file)
+    }
+
+    /// Messages in memory that belong into the file of the current session and were in it.
+    fn saved_messages(&self) -> impl Iterator<Item = &Message> {
+        let first_unsaved = self.unsaved.front().map_or(MessageId::MAX, |m| m.id);
+        self.recent
+            .iter()
+            .filter(move |m| m.session_id == self.current.id && m.id < first_unsaved)
+    }
+
+    /// Writes the messages that `file` lacks, from the old file and from memory. Whether there were
+    /// any.
+    fn restore(&self, old: Option<&mut File>, file: &mut File, path: &Path) -> io::Result<bool> {
+        let id = &self.current.id;
+        let present: HashSet<MessageId> = (read_session(path, id)?.messages.iter())
+            .map(|message| message.id)
+            .collect();
+        let mut messages: BTreeMap<MessageId, Message> = BTreeMap::new();
+        if let Some(old) = old {
+            match read_all(old) {
+                Ok(bytes) => {
+                    let content = parse_session(&bytes, id);
+                    messages.extend(content.messages.into_iter().map(|m| (m.id, m)));
+                }
+                Err(error) => tracing::warn!(%error, "cannot read the old session file"),
+            }
+        }
+        messages.extend(self.saved_messages().map(|m| (m.id, m.clone())));
+        messages.retain(|id, _| !present.contains(id));
+        let restored = !messages.is_empty();
+        let mut text = Vec::new();
+        for message in messages.into_values() {
+            serde_json::to_writer(&mut text, &LogRecord::Message(message))?;
+            text.push(b'\n');
+        }
+        file.write_all(&text)?;
+        sync(file)?;
+        Ok(restored)
     }
 
     fn write_side_file(
@@ -520,25 +769,32 @@ impl SessionLog {
     ) -> Result<(), SessionLogError> {
         let name = format!("{}.{}", self.current.id, format.extension());
         let path = self.paths.sessions.join(name);
-        let at = match self
+        let open = self
             .side_files
             .iter()
-            .position(|side| side.format == format)
-        {
-            Some(at) => at,
-            None => {
-                let side = open_side_file(&path, format, &self.current)
-                    .map_err(io_error("open", &path))?;
-                self.side_files.push(side);
-                self.side_files.len() - 1
-            }
+            .position(|side| side.format == format);
+        let old = open.map(|at| self.side_files.swap_remove(at));
+        let in_place = match &old {
+            Some(side) => is_in_place(&side.file, &path).map_err(io_error("open", &path))?,
+            None => false,
         };
-        let side = &mut self.side_files[at];
+        let mut side = match old {
+            Some(side) if in_place => side,
+            old => open_side_file(&path, format, &self.current, old)
+                .map_err(io_error("open", &path))?,
+        };
         side.entries += 1;
-        let entry = format.entry(&self.current, message, side.entries);
+        let previous = self
+            .recent
+            .iter()
+            .rfind(|other| other.id < message.id && other.session_id == self.current.id);
+        let entry = format.entry(&self.current, previous, message, side.entries);
         side.file
             .write_all(entry.as_bytes())
-            .map_err(io_error("write", &path))
+            .map_err(io_error("write", &path))?;
+        // Not reached after an error: the next message opens the file again.
+        self.side_files.push(side);
+        Ok(())
     }
 
     fn read(&self, id: &SessionId) -> Result<SessionContent, SessionLogError> {
@@ -630,6 +886,67 @@ impl SessionReader {
             path,
             message_count: meta.message_count,
         })
+    }
+}
+
+/// A query that was prepared by [`SessionLog::prepare_query`]. It can run on any thread.
+pub struct QueryJob {
+    paths: AppPaths,
+    session_id: SessionId,
+    last_id: MessageId,
+    filter: Filter,
+    limit: usize,
+    from_start: bool,
+    files: Vec<IdRange>,
+    /// Matches that were in memory: one more than the limit when `from_start`.
+    recent: Vec<Message>,
+    ids_restarted: bool,
+}
+
+impl QueryJob {
+    /// Whether [`run`](Self::run) reads session files.
+    pub fn needs_disk(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    pub fn run(self) -> TranscriptReply {
+        let wanted = self.limit + usize::from(self.from_start);
+        let mut messages: Vec<Message> = Vec::new();
+        for range in &self.files {
+            if messages.len() >= wanted {
+                break;
+            }
+            let mut session = match read_file(&self.paths, &range.session) {
+                Ok(session) => session.messages,
+                // One lost file must not hide the messages of all the others.
+                Err(error) => {
+                    tracing::warn!(session = %range.session, %error, "left out of a query");
+                    continue;
+                }
+            };
+            session.sort_by_key(|message| message.id);
+            let ids = range.first..=range.last;
+            let matching = session
+                .into_iter()
+                .filter(|message| ids.contains(&message.id) && self.filter.matches(message));
+            messages.extend(matching.take(wanted - messages.len()));
+        }
+        let room = wanted.saturating_sub(messages.len());
+        messages.extend(self.recent.into_iter().take(room));
+        let has_more = self.from_start && messages.len() > self.limit;
+        messages.truncate(self.limit);
+        let next_since_id = match messages.last() {
+            Some(last) if has_more => last.id,
+            _ => self.last_id,
+        };
+        TranscriptReply {
+            session_id: self.session_id,
+            messages,
+            next_since_id,
+            has_more,
+            ids_restarted: self.ids_restarted,
+            note: UNTRUSTED_NOTE.to_owned(),
+        }
     }
 }
 
@@ -725,7 +1042,7 @@ fn create_session(
         let id = SessionId::from_time(now, attempt);
         let path = session_path(paths, &id);
         let mut options = OpenOptions::new();
-        let mut file = match options.append(true).create_new(true).open(&path) {
+        let mut file = match options.read(true).append(true).create_new(true).open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => {
                 attempt += 1;
@@ -750,6 +1067,23 @@ fn create_session(
         }
         return Ok((meta, file));
     }
+}
+
+/// Makes the file and its folder when they are missing. The flag: it was missing or empty.
+fn open_session_file(path: &Path, session: &SessionMeta) -> Result<(File, bool), SessionLogError> {
+    let mut file = open_for_append(path, true).map_err(io_error("open", path))?;
+    let is_new = file.metadata().map_err(io_error("open", path))?.len() == 0;
+    if is_new {
+        write_line(&mut file, &header(session)).map_err(io_error("write", path))?;
+    }
+    Ok((file, is_new))
+}
+
+fn read_all(file: &mut File) -> io::Result<Vec<u8>> {
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Also ends a last line that a crash cut off, so that the next record gets its own line.
@@ -777,6 +1111,10 @@ fn write_line(file: &mut File, record: &LogRecord) -> io::Result<()> {
     let mut line = serde_json::to_vec(record)?;
     line.push(b'\n');
     file.write_all(&line)?;
+    sync(file)
+}
+
+fn sync(file: &File) -> io::Result<()> {
     // Messages come at the speed of speech, so there is time to make each one survive a power
     // failure. Some network and FUSE file systems cannot do it.
     match file.sync_data() {
@@ -792,16 +1130,23 @@ fn write_line(file: &mut File, record: &LogRecord) -> io::Result<()> {
     }
 }
 
-fn open_side_file(path: &Path, format: TextFormat, session: &SessionMeta) -> io::Result<SideFile> {
+/// `old`: the file that was open until now and is no longer at the path.
+fn open_side_file(
+    path: &Path,
+    format: TextFormat,
+    session: &SessionMeta,
+    old: Option<SideFile>,
+) -> io::Result<SideFile> {
     let mut file = open_for_append(path, true)?;
     let mut entries = 0;
     if file.metadata()?.len() == 0 {
-        file.write_all(format.header(session).as_bytes())?;
-    } else if format == TextFormat::Srt {
+        let content = old.and_then(|mut old| read_all(&mut old.file).ok());
+        let content = content.filter(|content| !content.is_empty());
+        file.write_all(&content.unwrap_or_else(|| format.header(session).into_bytes()))?;
+    }
+    if format == TextFormat::Srt {
         // Only srt has numbered entries.
-        file.rewind()?;
-        let mut text = Vec::new();
-        file.read_to_end(&mut text)?;
+        let text = read_all(&mut file)?;
         entries = String::from_utf8_lossy(&text).matches(" --> ").count() as u64;
     }
     Ok(SideFile {
@@ -813,8 +1158,10 @@ fn open_side_file(path: &Path, format: TextFormat, session: &SessionMeta) -> io:
 
 fn render(format: TextFormat, session: &SessionMeta, messages: &[Message]) -> String {
     let mut text = format.header(session);
+    let mut previous = None;
     for (number, message) in (1..).zip(messages) {
-        text.push_str(&format.entry(session, message, number));
+        text.push_str(&format.entry(session, previous, message, number));
+        previous = Some(message);
     }
     text
 }
@@ -947,10 +1294,13 @@ struct SessionContent {
 }
 
 fn read_session(path: &Path, id: &SessionId) -> io::Result<SessionContent> {
-    let bytes = fs::read(path)?;
+    Ok(parse_session(&fs::read(path)?, id))
+}
+
+fn parse_session(bytes: &[u8], id: &SessionId) -> SessionContent {
     let mut meta = fallback_meta(id);
     let mut messages: Vec<Message> = Vec::new();
-    for (number, line) in (1..).zip(lines(&bytes)) {
+    for (number, line) in (1..).zip(lines(bytes)) {
         match serde_json::from_slice(line) {
             Ok(LogRecord::Session {
                 title, started_at, ..
@@ -986,7 +1336,7 @@ fn read_session(path: &Path, id: &SessionId) -> io::Result<SessionContent> {
         }
     }
     meta.message_count = messages.len() as u64;
-    Ok(SessionContent { meta, messages })
+    SessionContent { meta, messages }
 }
 
 fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {

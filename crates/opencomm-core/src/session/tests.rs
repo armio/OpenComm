@@ -34,6 +34,7 @@ fn speech(number: u16, sender: &str, text: &str, seconds: i64) -> NewMessage {
         time: at(seconds),
         kind: MessageKind::Speech,
         marker: None,
+        loss: None,
         channel: Some(channel(number)),
         sender: sender.into(),
         text: text.into(),
@@ -77,7 +78,6 @@ fn append_raw(path: &Path, bytes: &[u8]) {
 
 fn query(log: &SessionLog, query: TranscriptQuery) -> TranscriptReply {
     log.query(&query, |name| (name == "SM").then(|| channel(1)))
-        .unwrap()
 }
 
 #[test]
@@ -265,7 +265,11 @@ fn a_query_continues_where_the_last_one_ended() {
         (ids(&reply.messages), reply.has_more, reply.next_since_id),
         (vec![], false, 5)
     );
-    assert_eq!(query(&log, since(9, 3)).next_since_id, 9);
+    assert!(!reply.ids_restarted);
+    // An id of another log. Going on from it would hide every message until the ids reach it.
+    let reply = query(&log, since(9, 3));
+    assert!(reply.ids_restarted && reply.messages.is_empty());
+    assert_eq!(reply.next_since_id, 5);
 
     let newest = query(
         &log,
@@ -594,12 +598,18 @@ fn exports_have_the_right_form() {
     let time = |seconds| {
         at(seconds)
             .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S,UTC%:z")
+    };
+    let local = |seconds| {
+        at(seconds)
+            .with_timezone(&Local)
             .format("%Y-%m-%d %H:%M:%S")
     };
+    let day_time = |seconds| time(seconds).to_string().replace(',', " (") + ")";
     assert_eq!(
         export(&log, ExportFormat::Csv),
         format!(
-            "\u{feff}id,time,channel,sender,kind,language,text,duration_ms,keywords,flagged,unclear\r\n\
+            "\u{feff}id,time,utc_offset,channel,sender,kind,language,text,duration_ms,keywords,flagged,unclear\r\n\
              1,{},1,\"'=SM\",speech,es,\"'+Dijo \"\"dale\"\", 1 --> 2\",2500,\"FOH; audio\",false,false\r\n\
              2,{},,\"OpenComm\",system,unknown,\"Audio was missed\",0,\"\",false,false\r\n\
              3,{},2,\"Ana\",speech,es,\"Señal\",2500,\"\",true,false\r\n",
@@ -615,9 +625,9 @@ fn exports_have_the_right_form() {
          3\n01:01:01,000 --> 01:01:03,500\n=SM: +Dijo \"dale\", 1 -> 2\n\n"
     );
     let txt = export(&log, ExportFormat::Txt);
-    assert!(txt.starts_with(&format!("{}\n{}\n\n", log.current().title, time(0))));
+    assert!(txt.starts_with(&format!("{}\n{}\n\n", log.current().title, day_time(0))));
     assert!(
-        txt.contains(&format!("{}  * Ana: Señal\n", time(-5))),
+        txt.contains(&format!("{}  * Ana: Señal\n", local(-5))),
         "{txt}"
     );
     let json: serde_json::Value = serde_json::from_str(&export(&log, ExportFormat::Json)).unwrap();
@@ -707,4 +717,297 @@ fn a_clock_that_was_set_back_does_not_break_the_order() {
         texts(&query(&log, Default::default()).messages),
         ["one", "two"]
     );
+}
+
+#[test]
+fn a_query_that_needs_the_disk_can_run_on_another_thread() {
+    let home = home();
+    let mut log = home.open(0);
+    add(&mut log, "old", 1);
+    add(&mut log, "older than memory", 2);
+    log.recent.pop_front();
+    let since = |since_id| TranscriptQuery {
+        since_id: Some(since_id),
+        ..Default::default()
+    };
+    assert!(!log.prepare_query(&since(1), |_| None).needs_disk());
+    let job = log.prepare_query(&since(0), |_| None);
+    assert!(job.needs_disk());
+    let run = std::thread::spawn(move || job.run());
+    // The log goes on, and the job does not see it.
+    add(&mut log, "new", 3);
+    let reply = run.join().unwrap();
+    assert_eq!((ids(&reply.messages), reply.next_since_id), (vec![1, 2], 2));
+}
+
+#[test]
+fn a_log_in_memory_keeps_the_ids_going_and_reaches_the_disk_later() {
+    let home = home();
+    let mut log = home.open(0);
+    add(&mut log, "saved", 1);
+    drop(log);
+
+    let error = SessionLogError::NoMessage(0);
+    let options = options(&[LogFormat::Jsonl]);
+    let folder = home.paths.sessions.clone();
+    let away = home.paths.config_dir.join("away");
+    // Readable, but the new file cannot be made: the ids are known.
+    let log = SessionLog::open_in_memory(&home.paths, options.clone(), at(10), &error);
+    assert_eq!((log.last_id(), log.trouble().unwrap().unsaved), (1, 0));
+
+    // A file in place of the folder: nothing can be read or written, not even by root.
+    fs::rename(&folder, &away).unwrap();
+    fs::write(&folder, "").unwrap();
+    let mut log = SessionLog::open_in_memory(&home.paths, options, at(20), &error);
+    let first = MessageId::try_from(at(20).timestamp()).unwrap() + 1;
+    let appended = log.append(speech(1, "SM", "in memory", 21));
+    assert_eq!(appended.message.id, first);
+    assert!(appended.saved.is_err());
+    assert!(log.retry().is_err());
+    let trouble = log.trouble().unwrap();
+    assert_eq!((trouble.since, trouble.unsaved), (at(20), 1));
+    assert_eq!(
+        texts(&query(&log, TranscriptQuery::default()).messages),
+        ["in memory"]
+    );
+
+    fs::remove_file(&folder).unwrap();
+    fs::rename(&away, &folder).unwrap();
+    log.retry().unwrap();
+    assert_eq!(log.trouble(), None);
+    add(&mut log, "on disk again", 22);
+    drop(log);
+    let log = home.open(30);
+    let all: Vec<_> = log.recent().iter().map(|m| m.id).collect();
+    assert_eq!(all, [1, first, first + 1]);
+}
+
+#[test]
+fn speech_that_was_not_understood_has_a_placeholder_in_files() {
+    let home = home();
+    let mut log = SessionLog::open(
+        &home.paths,
+        options(&[LogFormat::Txt, LogFormat::Csv, LogFormat::Srt]),
+        at(0),
+    )
+    .unwrap();
+    let mut new = speech(1, "SM", "", 1);
+    new.unclear = true;
+    log.append(new).saved.unwrap();
+    for extension in ["txt", "csv", "srt"] {
+        let text = fs::read_to_string(home.file(&log, extension)).unwrap();
+        assert!(text.contains("(speech, not understood)"), "{text}");
+        assert!(!text.contains("[unclear]"), "{text}");
+    }
+}
+
+fn on_disk(home: &Home, log: &SessionLog) -> Vec<MessageId> {
+    let content = read_session(&home.file(log, "jsonl"), &log.current().id).unwrap();
+    ids(&content.messages)
+}
+
+#[test]
+fn a_folder_that_is_moved_or_deleted_while_open_is_made_again_with_everything() {
+    for deleted in [true, false] {
+        let home = home();
+        let formats = [LogFormat::Jsonl, LogFormat::Txt, LogFormat::Srt];
+        let mut log = SessionLog::open(&home.paths, options(&formats), at(0)).unwrap();
+        for (seconds, text) in [(1, "one"), (2, "two"), (3, "three")] {
+            assert!(!log.append(speech(1, "SM", text, seconds)).recreated);
+        }
+        log.set_flagged(2, true).unwrap();
+        // Older than the memory: it can only come from the file that is still open.
+        log.recent.pop_front();
+        let before = fs::read_to_string(home.file(&log, "txt")).unwrap();
+        if deleted {
+            fs::remove_dir_all(&home.paths.sessions).unwrap();
+        } else {
+            let away = home.paths.config_dir.join("away");
+            fs::rename(&home.paths.sessions, away).unwrap();
+        }
+
+        let appended = log.append(speech(1, "SM", "four", 4));
+        appended.saved.unwrap();
+        assert!(appended.recreated);
+        assert_eq!(on_disk(&home, &log), [1, 2, 3, 4]);
+        let txt = fs::read_to_string(home.file(&log, "txt")).unwrap();
+        assert!(
+            txt.starts_with(&before) && txt.ends_with("SM: four\n"),
+            "{txt}"
+        );
+        let srt = fs::read_to_string(home.file(&log, "srt")).unwrap();
+        assert!(srt.contains("\n4\n") && srt.starts_with("1\n"), "{srt}");
+        // Reported once.
+        let appended = log.append(speech(1, "SM", "five", 5));
+        assert!(!appended.recreated && appended.saved.is_ok());
+        assert_eq!(log.trouble(), None);
+
+        let log = home.open(6);
+        assert_eq!(log.current().message_count, 5);
+        assert!(log.recent()[1].flagged);
+    }
+}
+
+#[test]
+fn a_file_that_was_replaced_or_emptied_gets_what_it_lacks() {
+    let home = home();
+    let mut log = home.open(0);
+    for seconds in 1..=3 {
+        add(&mut log, "x", seconds);
+    }
+    let path = home.file(&log, "jsonl");
+
+    // An editor or a sync program writes a new file with the same content.
+    let copy = home.paths.sessions.join("copy");
+    fs::copy(&path, &copy).unwrap();
+    fs::rename(&copy, &path).unwrap();
+    assert!(!log.append(speech(1, "SM", "x", 4)).recreated);
+    assert_eq!(on_disk(&home, &log), [1, 2, 3, 4]);
+
+    // An old copy comes back, without the last messages.
+    let text = fs::read_to_string(&path).unwrap();
+    let old: Vec<&str> = text.lines().take(3).collect();
+    fs::write(&copy, old.join("\n")).unwrap();
+    fs::rename(&copy, &path).unwrap();
+    assert!(log.append(speech(1, "SM", "x", 5)).recreated);
+    assert_eq!(on_disk(&home, &log), [1, 2, 3, 4, 5]);
+
+    // Emptied in place: it is still the same file.
+    fs::write(&path, "").unwrap();
+    assert!(log.append(speech(1, "SM", "x", 6)).recreated);
+    assert_eq!(on_disk(&home, &log), [1, 2, 3, 4, 5, 6]);
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .starts_with(r#"{"type":"session""#)
+    );
+}
+
+#[test]
+fn a_file_that_vanished_while_it_was_closed_comes_back_from_memory() {
+    let home = home();
+    let mut log = home.open(0);
+    add(&mut log, "one", 1);
+    add(&mut log, "two", 2);
+    drop(log);
+    // Resumed, and not opened yet.
+    let mut log = home.open(3);
+    fs::remove_dir_all(&home.paths.sessions).unwrap();
+    let appended = log.append(speech(1, "SM", "three", 4));
+    assert!(appended.recreated);
+    assert_eq!(on_disk(&home, &log), [1, 2, 3]);
+
+    // The folder goes away and cannot be made again for a while.
+    fs::remove_dir_all(&home.paths.sessions).unwrap();
+    fs::write(&home.paths.sessions, "").unwrap();
+    let appended = log.append(speech(1, "SM", "four", 5));
+    assert!(appended.saved.is_err() && !appended.recreated);
+    assert_eq!(log.trouble().unwrap().unsaved, 1);
+    fs::remove_file(&home.paths.sessions).unwrap();
+    log.retry().unwrap();
+    assert_eq!(on_disk(&home, &log), [1, 2, 3, 4]);
+    // The end of the trouble tells it already.
+    assert!(!log.append(speech(1, "SM", "five", 6)).recreated);
+}
+
+#[test]
+fn a_new_session_starts_also_after_the_folder_was_deleted() {
+    let home = home();
+    let mut log = home.open(0);
+    add(&mut log, "one", 1);
+    let first = log.current().id.clone();
+    fs::remove_dir_all(&home.paths.sessions).unwrap();
+    log.start_session(None, at(60)).unwrap();
+    let sessions = log.sessions().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!((&sessions[1].id, sessions[1].message_count), (&first, 1));
+    assert_eq!(sessions[1].ended_at, Some(at(60)));
+}
+
+/// The time zone belongs to the process, so this test starts itself again in New York.
+#[test]
+fn the_hour_that_comes_twice_can_be_told_apart() {
+    const NAME: &str = "session::tests::the_hour_that_comes_twice_can_be_told_apart";
+    const ZONE: &str = "EST5EDT,M3.2.0,M11.1.0";
+    if std::env::var("TZ").as_deref() != Ok(ZONE) {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("TZ", ZONE)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
+        return;
+    }
+    let time = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+    let home = home();
+    let start = time("2026-11-01T04:00:00Z");
+    let both = [LogFormat::Txt, LogFormat::Csv];
+    let mut log = SessionLog::open(&home.paths, options(&both), start).unwrap();
+    for (at, text) in [
+        ("2026-11-01T05:30:00Z", "before"),
+        ("2026-11-01T06:30:00Z", "after"),
+        ("2026-11-01T06:31:00Z", "later"),
+    ] {
+        let mut message = speech(1, "SM", text, 0);
+        message.time = time(at);
+        log.append(message).saved.unwrap();
+    }
+    let read = |extension| fs::read_to_string(home.file(&log, extension)).unwrap();
+    let title = &log.current().title;
+    let txt = format!(
+        "{title}\n2026-11-01 00:00:00 (UTC-04:00)\n\n\
+         2026-11-01 01:30:00  SM: before\n\
+         --- from here on the times are UTC-05:00 ---\n\
+         2026-11-01 01:30:00  SM: after\n\
+         2026-11-01 01:31:00  SM: later\n"
+    );
+    assert_eq!(read("txt"), txt);
+    assert_eq!(export(&log, ExportFormat::Txt), txt);
+    let csv = read("csv");
+    assert!(
+        csv.starts_with("\u{feff}id,time,utc_offset,channel,"),
+        "{csv}"
+    );
+    assert!(
+        csv.contains("\n1,2026-11-01 01:30:00,UTC-04:00,1,"),
+        "{csv}"
+    );
+    assert!(
+        csv.contains("\n2,2026-11-01 01:30:00,UTC-05:00,1,"),
+        "{csv}"
+    );
+    assert_eq!(export(&log, ExportFormat::Csv), csv);
+}
+
+#[test]
+fn an_old_file_is_kept_open_until_its_messages_are_safe() {
+    let home = home();
+    let mut log = home.open(0);
+    for seconds in 1..=3 {
+        add(&mut log, "x", seconds);
+    }
+    log.recent.pop_front(); // older than the memory
+    fs::remove_dir_all(&home.paths.sessions).unwrap();
+    fs::write(&home.paths.sessions, "").unwrap();
+    assert!(log.append(speech(1, "SM", "x", 4)).saved.is_err());
+    assert!(log.append(speech(1, "SM", "x", 5)).saved.is_err());
+    fs::remove_file(&home.paths.sessions).unwrap();
+    let appended = log.append(speech(1, "SM", "x", 6));
+    assert!(appended.recreated && appended.saved.is_ok());
+    assert_eq!(appended.not_restored, 0);
+    assert_eq!(on_disk(&home, &log), [1, 2, 3, 4, 5, 6]);
+
+    // Without the old file, only the memory is left, and the reply says how much is missing.
+    log.recent.pop_front();
+    log.recent.pop_front();
+    log.file = None;
+    fs::remove_dir_all(&home.paths.sessions).unwrap();
+    let appended = log.append(speech(1, "SM", "x", 7));
+    assert!(appended.recreated);
+    assert_eq!(appended.not_restored, 3);
+    assert_eq!(on_disk(&home, &log), [4, 5, 6, 7]);
 }

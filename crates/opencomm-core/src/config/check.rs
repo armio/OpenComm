@@ -44,6 +44,7 @@ const RANGES: &[Range] = &[
     ),
     range("channels[].gate_dbfs", -100.0, -10.0, " dBFS"),
     whole("transcription.threads", 1.0, 16.0, ""),
+    whole("transcription.max_wait_s", 3.0, 120.0, " s"),
     whole("vad.sensitivity", 0.0, 100.0, ""),
     range("vad.advanced.open_threshold", 0.05, 0.99, ""),
     range("vad.advanced.close_threshold", 0.01, 0.99, ""),
@@ -88,7 +89,7 @@ impl Range {
 ///   `#RRGGBB`; `gate_dbfs` -100 to -10
 /// - numbers inside the ranges of their schema; `close_threshold` not above `open_threshold`
 ///   (compared after both defaults are applied); NaN and infinity are errors
-/// - `input.device`, `alerts.sound.device` and `transcription.model` not blank when set. Whether a
+/// - `input.device`, `input.device_name`, `alerts.sound.device` and `transcription.model` not blank when set. Whether a
 ///   device is connected or a model is known is not checked here
 /// - at most [`MAX_KEYWORDS`] keywords, no blank word or alias, and each must contain a letter or
 ///   a digit; at most [`MAX_VOCABULARY`] entries in the vocabulary, none blank, each on one line
@@ -124,6 +125,12 @@ pub fn validate(config: &Config) -> Vec<ConfigIssue> {
     if config.input.device.as_deref().is_some_and(is_blank) {
         bad(
             "input.device".into(),
+            "must not be empty; remove the key to unset it".into(),
+        );
+    }
+    if config.input.device_name.as_deref().is_some_and(is_blank) {
+        bad(
+            "input.device_name".into(),
             "must not be empty; remove the key to unset it".into(),
         );
     }

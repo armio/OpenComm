@@ -36,6 +36,7 @@ unicode-normalization = "0.1"
 
 # Files and configuration
 dirs = "6"
+libc = "0.2"
 notify = "9"
 tempfile = "3"
 toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
@@ -68,12 +69,14 @@ gpui_platform = { version = "0.3.0", features = ["font-kit"] } # without font-ki
 
 # macOS
 block2 = "0.6.2"
+coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audio_toolbox"] }
 dispatch2 = "0.3.1"
-libc = "0.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std"] }

@@ -14,8 +14,9 @@ use std::{
     time::Duration,
 };
 
-/// Blocks a [`frame_channel`] should hold: about 2.5 s for 16 channels with 10 ms blocks.
-pub const DEFAULT_FRAME_CAPACITY: usize = 4096;
+/// Blocks a [`frame_channel`] should hold: about 2.5 s for 64 channels with 10 ms blocks, and
+/// longer for fewer. It takes at most about 11 MB, and only while the engine is behind.
+pub const DEFAULT_FRAME_CAPACITY: usize = 16_384;
 
 /// Counts device streams. It changes each time a device is opened or reopened, and sample
 /// positions start again at 0.

@@ -8,6 +8,7 @@ use crate::{
     api::{ApiError, ErrorCode, SetInput, UpdateConfig},
     paths::AppPaths,
 };
+use chrono::{TimeDelta, Utc};
 use serde_json::{Map, Value, json};
 use std::{
     fs, io,
@@ -26,13 +27,26 @@ use std::{
 /// - An edit starts from the file on disk, not from memory, so a change by hand that the watcher
 ///   has not seen yet is kept.
 /// - After each successful load or write, the text is copied to `config.last-good.toml`.
-/// - `replace_invalid_file` first copies the broken file to `config.toml.bak`.
+/// - Every change that is asked for first copies the file as it was, valid or not, to
+///   `config.toml.bak-<UTC time>`, and the last [`BACKUPS`] copies stay. Two things make no copy, so
+///   that they cannot push out the one that somebody may need: what the store writes by itself (the
+///   default file, the name of the device), and a repeated change of the same single values, for
+///   example a slider that moves or mute on and off. For those, the copy from before the first
+///   change stays.
+/// - `input.device_name` belongs to `input.device`. When a change or an edit by hand sets another
+///   device and leaves the old name, the name is removed, from the file too. Otherwise the old
+///   device could be opened in place of the new one.
 pub struct ConfigStore {
     paths: AppPaths,
     active: Arc<Config>,
     /// Problems of the file on disk. Empty when `active` comes from it.
     issues: Vec<ConfigIssue>,
+    /// The newest copy that this store made, and the values that changed after it.
+    last_backup: Option<(Vec<String>, PathBuf)>,
 }
+
+/// Copies of `config.toml` that are kept.
+const BACKUPS: usize = 10;
 
 /// A validated change, saved or not.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +64,10 @@ pub struct ConfigChange {
     pub revision: u64,
     /// false for a dry run, and when nothing changed.
     pub applied: bool,
+    /// The copy of the file before this change, or before the first of several changes of the same
+    /// single values. Unset when the file was not written, for a new file
+    /// and for an edit by hand.
+    pub backup: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -170,8 +188,16 @@ impl ConfigStore {
         );
         let (active, issues) = match read_disk(&paths.config_file()) {
             Disk::Valid { text, config } => {
+                let mut config = *config;
+                let mut text = text;
+                // Somebody may have edited the file while the app was closed.
+                if let Disk::Valid { config: before, .. } =
+                    read_disk(&paths.last_good_config_file())
+                {
+                    drop_stale_name(paths, &before, &mut config, &mut text);
+                }
                 write_if_changed(&paths.last_good_config_file(), &text);
-                (*config, Vec::new())
+                (config, Vec::new())
             }
             Disk::Missing => {
                 let config = Config::default();
@@ -192,6 +218,7 @@ impl ConfigStore {
             paths: paths.clone(),
             active: Arc::new(active),
             issues,
+            last_backup: None,
         }
     }
 
@@ -210,7 +237,7 @@ impl ConfigStore {
     /// Reads the file again after a hint from the watcher. A file that is missing or empty for a
     /// moment, as some editors cause, is `Invalid`, not a reset to the defaults.
     pub fn reload(&mut self) -> ReloadOutcome {
-        let (text, config) = match read_disk(&self.paths.config_file()) {
+        let (mut text, mut config) = match read_disk(&self.paths.config_file()) {
             Disk::Valid { text, config } => (text, *config),
             Disk::Invalid { issues, .. } => {
                 self.issues = issues;
@@ -224,12 +251,15 @@ impl ConfigStore {
                 return ReloadOutcome::Invalid(self.issues.clone());
             }
         };
+        drop_stale_name(&self.paths, &self.active, &mut config, &mut text);
         write_if_changed(&self.paths.last_good_config_file(), &text);
         let had_issues = !std::mem::take(&mut self.issues).is_empty();
         if config != *self.active {
             let mut change = self.change_to(config);
             change.applied = true;
             self.active = change.new.clone();
+            // The next copy holds this edit.
+            self.last_backup = None;
             ReloadOutcome::Changed(change)
         } else if had_issues {
             ReloadOutcome::IssuesCleared
@@ -253,14 +283,48 @@ impl ConfigStore {
         self.patch(base, update.patch.clone(), update.dry_run)
     }
 
-    /// Turns the request into a patch of `input.device` and `channels` and applies it. A new channel
+    /// Saves the id and the name of the device that was opened for `input.device`. The controller
+    /// calls it when capture runs: the name is needed when the id changes, and the new id after the
+    /// device was found by its name. Does nothing when no device is configured, or when the user
+    /// chose it by its name. The change has no effects, because the device is already open, and
+    /// there is no backup.
+    pub fn remember_device(
+        &mut self,
+        id: &str,
+        name: &str,
+    ) -> Result<Option<ConfigChange>, ConfigStoreError> {
+        let input = &self.active.input;
+        let known =
+            input.device.as_deref() == Some(id) && input.device_name.as_deref() == Some(name);
+        if known || input.device.is_none() || input.device.as_deref() == Some(name) {
+            return Ok(None);
+        }
+        let mut base = self.base(false)?;
+        // An edit by hand that was not read yet wins.
+        if base.config.input != self.active.input {
+            return Ok(None);
+        }
+        base.previous = None;
+        let input = json!({ "device": id, "device_name": name });
+        let mut change = self.patch(base, Map::from_iter([("input".into(), input)]), false)?;
+        let device = |effect: &ConfigEffect| *effect == ConfigEffect::CaptureRestart;
+        change.effects.retain(|effect| !device(effect));
+        Ok(Some(change))
+    }
+
+    /// Turns the request into a patch of `input` and `channels` and applies it. It cannot know which
+    /// devices are connected, so `force` is for the caller. A new channel
     /// without a name is `invalid_config` at `channels[i].name`. The channels stay sorted by index.
     /// `remove` comes first, so a channel in both lists is replaced by a new one.
     pub fn set_input(&mut self, input: &SetInput) -> Result<ConfigChange, ConfigStoreError> {
         let base = self.base(false)?;
         let mut patch = Map::new();
         if let Some(device) = &input.device {
-            patch.insert("input".into(), json!({ "device": device }));
+            let mut wanted = Map::from_iter([("device".into(), device.as_str().into())]);
+            if let Some(name) = &input.device_name {
+                wanted.insert("device_name".into(), name.as_str().into());
+            }
+            patch.insert("input".into(), wanted.into());
         }
 
         let twice: Vec<ConfigIssue> = input
@@ -339,10 +403,10 @@ impl ConfigStore {
     fn base(&mut self, replace_invalid: bool) -> Result<Base, ConfigStoreError> {
         match read_disk(&self.paths.config_file()) {
             Disk::Valid { text, config } => Ok(Base {
+                previous: Some(text.clone().into_bytes()),
                 text,
                 config: *config,
                 must_write: false,
-                broken: None,
             }),
             Disk::Invalid { issues, .. } if !replace_invalid => {
                 self.issues = issues.clone();
@@ -355,7 +419,7 @@ impl ConfigStore {
                 text: render_toml(&self.active),
                 config: Config::clone(&self.active),
                 must_write: true,
-                broken: match disk {
+                previous: match disk {
                     Disk::Invalid { bytes, .. } => bytes,
                     _ => None,
                 },
@@ -372,8 +436,17 @@ impl ConfigStore {
         for value in patch.values_mut() {
             drop_nulls_in_arrays(value, false);
         }
+        let names_device = patch
+            .get("input")
+            .is_some_and(|input| input.get("device_name").is_some());
         let mut target = document::raw_value(&base.text);
         merge_patch(&mut target, &Value::Object(patch));
+        if !names_device
+            && let Ok(new) = from_value(target.clone())
+            && has_stale_name(&base.config, &new)
+        {
+            remove_name(&mut target);
+        }
         let want = from_value(target.clone()).map_err(invalid)?;
 
         let mut change = self.change_to(want);
@@ -387,9 +460,8 @@ impl ConfigStore {
             if let Value::Object(target) = &target {
                 text = document::edit_toml(&text, target, &change.new);
             }
-            if let Some(broken) = &base.broken {
-                let backup = self.paths.config_file().with_extension("toml.bak");
-                atomic_write(&backup, broken).map_err(io_error("cannot write", &backup))?;
+            if let Some(previous) = &base.previous {
+                change.backup = Some(self.back_up(previous, &change.changed, base.must_write)?);
             }
             let path = self.paths.config_file();
             atomic_write(&path, text.as_bytes()).map_err(io_error("cannot write", &path))?;
@@ -400,14 +472,53 @@ impl ConfigStore {
         Ok(change)
     }
 
+    /// `always`: the file was invalid, so no other copy has its text.
+    fn back_up(
+        &mut self,
+        text: &[u8],
+        changed: &[String],
+        always: bool,
+    ) -> Result<PathBuf, ConfigStoreError> {
+        const LISTS: [&str; 3] = ["channels", "alerts.keywords", "transcription.vocabulary"];
+        let is_list = |path: &String| LISTS.iter().any(|list| path.starts_with(list));
+        if !always
+            && !changed.iter().any(is_list)
+            && let Some((before, backup)) = &self.last_backup
+            && before == changed
+            && backup.exists()
+        {
+            return Ok(backup.clone());
+        }
+        let base = self.paths.backup_config_file();
+        let mut time = Utc::now();
+        let backup = loop {
+            let mut name = base.clone().into_os_string();
+            name.push(time.format("-%Y%m%d-%H%M%S-%3f").to_string());
+            let path = PathBuf::from(name);
+            if !path.exists() {
+                break path;
+            }
+            time += TimeDelta::milliseconds(1);
+        };
+        atomic_write(&backup, text).map_err(io_error("cannot write", &backup))?;
+        remove_old_backups(&base, &backup);
+        self.last_backup = Some((changed.to_vec(), backup.clone()));
+        Ok(backup)
+    }
+
     /// The difference to the active configuration, not applied.
     fn change_to(&self, new: Config) -> ConfigChange {
         let mut changed = Vec::new();
         difference(&self.active.to_value(), &new.to_value(), "", &mut changed);
         changed.sort();
         let is_changed = |paths: &[&str]| changed.iter().any(|path| paths.contains(&path.as_str()));
+        let device_effect = if new.input.device.is_some() {
+            ConfigEffect::CaptureRestart
+        } else {
+            ConfigEffect::CaptureStop
+        };
         let effects = [
-            (ConfigEffect::CaptureRestart, &["input.device"][..]),
+            (device_effect, &["input.device"][..]),
             (
                 ConfigEffect::ModelReload,
                 &["transcription.model", "transcription.threads"],
@@ -429,7 +540,66 @@ impl ConfigStore {
             revision: new.revision(),
             new: Arc::new(new),
             applied: false,
+            backup: None,
         }
+    }
+}
+
+/// A copy too many does no harm, so a problem is only logged.
+fn remove_old_backups(base: &Path, newest: &Path) {
+    let (Some(folder), Some(name)) = (base.parent(), base.file_name()) else {
+        return;
+    };
+    let prefix = [name.as_encoded_bytes(), b"-"].concat();
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(%error, "cannot look for old copies of config.toml");
+            return;
+        }
+    };
+    let mut old: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .filter(|path| path != newest)
+        .collect();
+    // The names sort by time.
+    old.sort();
+    let extra = (old.len() + 1).saturating_sub(BACKUPS);
+    for path in &old[..extra] {
+        if let Err(error) = fs::remove_file(path) {
+            tracing::warn!(%error, path = %path.display(), "cannot remove an old copy of config.toml");
+        }
+    }
+}
+
+/// The device changed, and the name of the old one is still there.
+fn has_stale_name(old: &Config, new: &Config) -> bool {
+    let (old, new) = (&old.input, &new.input);
+    new.device_name.is_some() && new.device != old.device && new.device_name == old.device_name
+}
+
+fn remove_name(target: &mut Value) {
+    if let Some(input) = target.get_mut("input").and_then(Value::as_object_mut) {
+        input.remove("device_name");
+    }
+}
+
+/// After an edit by hand. The file is corrected too: at the next start nobody could tell that the
+/// name belongs to another device.
+fn drop_stale_name(paths: &AppPaths, old: &Config, new: &mut Config, text: &mut String) {
+    if !has_stale_name(old, new) {
+        return;
+    }
+    new.input.device_name = None;
+    let mut target = document::raw_value(text);
+    remove_name(&mut target);
+    if let Value::Object(target) = &target {
+        *text = document::edit_toml(text, target, new);
+    }
+    if let Err(error) = atomic_write(&paths.config_file(), text.as_bytes()) {
+        tracing::error!(%error, "cannot remove the name of the old device from config.toml");
     }
 }
 
@@ -438,8 +608,8 @@ struct Base {
     config: Config,
     /// The file is missing or gets replaced, so it is written also without a change.
     must_write: bool,
-    /// Content of the invalid file, for the backup.
-    broken: Option<Vec<u8>>,
+    /// Content of the file, for the backup. `None` when it is missing or cannot be read.
+    previous: Option<Vec<u8>>,
 }
 
 fn invalid(issues: Vec<ConfigIssue>) -> ConfigStoreError {
@@ -806,12 +976,19 @@ mod tests {
         assert_eq!(code, ErrorCode::ConfigFileInvalid);
 
         update.replace_invalid_file = true;
-        assert!(store.update(&update).unwrap().applied);
-        assert!(store.issues().is_empty());
+        // Also when the change before was the same one.
+        home.write("[vad]\nsensitivity = 40\n");
+        store.reload();
+        for muted in [true, false] {
+            let update = patch(json!({"alerts": {"muted": muted}}));
+            store.update(&update).unwrap();
+        }
+        home.write(broken);
+        let change = store.update(&update).unwrap();
+        assert!(change.applied && store.issues().is_empty());
         let config = parse_toml(&home.text()).unwrap();
         assert_eq!((config.vad.sensitivity, config.alerts.muted), (40, true));
-        let backup = home.paths.config_dir.join("config.toml.bak");
-        assert_eq!(fs::read_to_string(backup).unwrap(), broken);
+        assert_eq!(fs::read_to_string(change.backup.unwrap()).unwrap(), broken);
     }
 
     #[test]
@@ -909,6 +1086,112 @@ mod tests {
             store.active().input.device.as_deref(),
             Some("coreaudio:DVS")
         );
+    }
+
+    #[test]
+    fn every_requested_change_keeps_the_file_before_it() {
+        let before = "# my show\n[vad]\nsensitivity = 40\n";
+        let home = home(Some(before));
+        let mut store = ConfigStore::open(&home.paths);
+        let mut update = patch(json!({"alerts": {"muted": true}}));
+        update.dry_run = true;
+        assert_eq!(store.update(&update).unwrap().backup, None);
+        update.dry_run = false;
+        let backup = store.update(&update).unwrap().backup.unwrap();
+        let name = backup.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("config.toml.bak-2"), "{name}");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), before);
+        // Nothing changes, so nothing is written.
+        assert_eq!(store.update(&update).unwrap().backup, None);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), before);
+    }
+
+    #[test]
+    fn small_changes_do_not_push_out_the_copy_with_the_channels() {
+        let before = "[[channels]]\nindex = 1\nname = \"SM\"\n";
+        let home = home(Some(before));
+        let mut store = ConfigStore::open(&home.paths);
+        let mut update = |value| store.update(&patch(value)).unwrap().backup.unwrap();
+        let careless = update(json!({"channels": null, "alerts": {"keywords": null}}));
+        // Somebody mutes and moves a slider for the rest of the show.
+        let mut last = careless.clone();
+        for i in 0..40 {
+            last = update(json!({"alerts": {"muted": i % 2 == 0}}));
+        }
+        for i in 0..40 {
+            last = update(json!({"vad": {"sensitivity": i}}));
+        }
+        assert_ne!(last, careless);
+        assert_eq!(fs::read_to_string(&careless).unwrap(), before);
+
+        // Other changes are kept one by one, the last ten of them.
+        let mut all = Vec::new();
+        for i in 1..=12 {
+            all.push(update(
+                json!({"transcription": {"vocabulary": [format!("w{i}")]}}),
+            ));
+        }
+        let kept: Vec<bool> = all.iter().map(|path| path.exists()).collect();
+        assert_eq!(kept.iter().filter(|kept| **kept).count(), 10);
+        assert!(!kept[0] && !kept[1] && !careless.exists());
+        let text = fs::read_to_string(&all[11]).unwrap();
+        assert!(text.contains("w11") && !text.contains("w12"), "{text}");
+        let mode = fs::metadata(&all[11]).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn the_name_of_a_device_never_stays_behind_with_another_device() {
+        let home = home(Some(
+            "[input]\ndevice = \"a\" # main\ndevice_name = \"Dante\"\n",
+        ));
+        let mut store = ConfigStore::open(&home.paths);
+        let name = |store: &ConfigStore| store.active().input.device_name.clone();
+        assert_eq!(name(&store).as_deref(), Some("Dante"));
+
+        // An edit by hand, while the app runs and while it is closed.
+        for (app_runs, device) in [(true, "b"), (false, "c")] {
+            home.write(&format!(
+                "[input]\ndevice = \"{device}\" # main\ndevice_name = \"Dante\"\n"
+            ));
+            if app_runs {
+                assert!(matches!(store.reload(), ReloadOutcome::Changed(_)));
+            } else {
+                store = ConfigStore::open(&home.paths);
+            }
+            assert_eq!(name(&store), None);
+            let text = home.text();
+            assert!(text.contains("# main") && !text.contains("Dante"), "{text}");
+            assert_eq!(store.reload(), ReloadOutcome::Unchanged);
+            let change = store.remember_device(device, "Dante").unwrap().unwrap();
+            assert_eq!(change.changed, ["input.device_name"]);
+            assert!(change.effects.is_empty() && change.backup.is_none());
+            assert_eq!(store.remember_device(device, "Dante").unwrap(), None);
+        }
+
+        let change = store.update(&patch(json!({"input": {"device": "d"}})));
+        assert_eq!(change.unwrap().effects, [ConfigEffect::CaptureRestart]);
+        assert_eq!(name(&store), None);
+        let both = SetInput {
+            device: Some("e".into()),
+            device_name: Some("Desk".into()),
+            ..Default::default()
+        };
+        store.set_input(&both).unwrap();
+        assert_eq!(name(&store).as_deref(), Some("Desk"));
+        // The device was found by its name, with a new id. It is open already.
+        let change = store.remember_device("e2", "Desk").unwrap().unwrap();
+        assert!(change.effects.is_empty());
+        assert_eq!(store.active().input.device.as_deref(), Some("e2"));
+
+        let change = store.update(&patch(json!({"input": {"device": null}})));
+        assert_eq!(change.unwrap().effects, [ConfigEffect::CaptureStop]);
+        assert_eq!(name(&store), None);
+        assert_eq!(store.remember_device("e2", "Desk").unwrap(), None);
+        store
+            .update(&patch(json!({"input": {"device": "Desk"}})))
+            .unwrap();
+        assert_eq!(store.remember_device("e2", "Desk").unwrap(), None);
     }
 
     #[test]

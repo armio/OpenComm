@@ -8,6 +8,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -31,7 +32,7 @@ impl CaptureState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureStatus {
     pub state: CaptureState,
-    /// Id of the open device, or the configured id or name when none is open.
+    /// Id of the open device, or the configured id or name when none is open. After the device was found again by its name this is its new id.
     pub device: Option<String>,
     /// Name of the open device, or the last known name.
     pub device_name: Option<String>,
@@ -43,6 +44,9 @@ pub struct CaptureStatus {
     pub since: Option<DateTime<Utc>>,
     /// Why the device is not open, for example "Dante Virtual Soundcard is not available".
     pub reason: Option<String>,
+    /// true while the audio driver does not answer a call to open, check or close the device. Reconnecting the device or restarting the computer may help.
+    #[serde(default)]
+    pub driver_stuck: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -73,6 +77,16 @@ pub enum ModelState {
     Failed,
 }
 
+/// Where a speech model runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelBackend {
+    /// The graphics processor, through Metal on a Mac.
+    Gpu,
+    /// The processor. Much slower: on a Mac with Apple silicon this is a problem.
+    Processor,
+}
+
 /// The configured model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelStatus {
@@ -83,16 +97,87 @@ pub struct ModelStatus {
     pub error: Option<String>,
     /// Model in memory. Differs from `id` while a new model is downloaded or loaded.
     pub loaded_id: Option<String>,
+    /// Where the model in memory runs. Unset while none is loaded, and when the model cannot tell.
+    #[serde(default)]
+    pub backend: Option<ModelBackend>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueueStatus {
-    /// Utterances waiting for transcription. Above about 5 the log is running late.
+    /// Utterances waiting for transcription.
     pub depth: u32,
-    /// Age of the oldest waiting utterance.
+    /// How far the transcription is behind: time since the end of the speech of the oldest waiting utterance, 0 when none waits.
     pub oldest_wait_ms: u32,
-    /// Utterances dropped because the queue was full, since the app started.
+    /// Utterances lost since the app started, because the queue was full or they waited longer than transcription.max_wait_s.
     pub dropped: u64,
+}
+
+/// The transcription is behind when the oldest utterance waits longer than this.
+pub const BEHIND_AFTER_MS: u32 = 4000;
+
+/// Decides when `ProblemKind::TranscriptionBehind` appears and goes away. The delay must stay on
+/// the other side of [`BEHIND_AFTER_MS`] for [`Self::HOLD`], so the band in the UI does not blink.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BehindDetector {
+    behind: bool,
+    /// Since when the delay contradicts `behind`.
+    since: Option<Instant>,
+}
+
+impl BehindDetector {
+    pub const HOLD: Duration = Duration::from_secs(2);
+
+    /// Call it about twice per second while capture is active or speech waits. Returns whether the
+    /// transcription is behind.
+    pub fn update(&mut self, oldest_wait_ms: u32, now: Instant) -> bool {
+        if (oldest_wait_ms > BEHIND_AFTER_MS) == self.behind {
+            self.since = None;
+        } else {
+            let since = *self.since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Self::HOLD {
+                self.behind = !self.behind;
+                self.since = None;
+            }
+        }
+        self.behind
+    }
+}
+
+/// What a lasting problem is about. The UI shows a translated title for each kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProblemKind {
+    /// Messages are not saved in the sessions folder. They are kept in memory until they are.
+    Log,
+    /// Audio clips are not saved.
+    Clips,
+    /// The configured model is not in memory.
+    Model,
+    /// The model works, but on the processor instead of the graphics processor: slow.
+    ModelOnProcessor,
+    /// Text comes late or speech is lost, because the model is too slow for this computer.
+    TranscriptionBehind,
+    /// The last download failed.
+    Download,
+    /// Capture could not start.
+    Capture,
+    /// The configured input device is not connected.
+    InputDevice,
+    /// The audio driver does not answer.
+    AudioDriver,
+    /// The last alert sound could not play.
+    Sound,
+    /// The command line and the MCP bridge cannot reach the app.
+    Socket,
+}
+
+/// Something that is wrong now. It disappears from the list by itself when it is solved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Problem {
+    pub kind: ProblemKind,
+    /// When it began.
+    pub since: DateTime<Utc>,
+    pub error: ApiError,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -162,5 +247,31 @@ pub struct Status {
     pub config_issues: Vec<ConfigIssue>,
     pub mcp_http: McpHttpStatus,
     pub permissions: Permissions,
+    /// Everything that is wrong now, oldest first, at most one of each kind. Empty when all is well.
+    #[serde(default)]
+    pub problems: Vec<Problem>,
+    /// The newest entry of problems.
     pub last_error: Option<ApiError>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_delay_is_no_problem_and_a_long_one_clears_by_itself() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut detector = BehindDetector::default();
+        assert!(!detector.update(BEHIND_AFTER_MS + 1, at(0)));
+        assert!(!detector.update(BEHIND_AFTER_MS + 1, at(1)));
+        // One utterance was long. The delay is gone before anybody needs to know.
+        assert!(!detector.update(0, at(2)));
+        assert!(!detector.update(BEHIND_AFTER_MS + 1, at(3)));
+        assert!(detector.update(BEHIND_AFTER_MS + 1, at(5)));
+        assert!(detector.update(BEHIND_AFTER_MS, at(6)));
+        assert!(detector.update(BEHIND_AFTER_MS + 1, at(7)));
+        assert!(detector.update(BEHIND_AFTER_MS, at(8)));
+        assert!(!detector.update(BEHIND_AFTER_MS, at(10)));
+    }
 }

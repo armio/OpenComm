@@ -24,29 +24,41 @@ impl TextFormat {
     pub fn header(self, session: &SessionMeta) -> String {
         match self {
             Self::Txt => format!(
-                "{}\n{}\n\n",
+                "{}\n{} ({})\n\n",
                 one_line(&session.title),
-                local(session.started_at)
+                local(session.started_at),
+                utc_offset(session.started_at)
             ),
             // Without the byte order mark, Excel shows "micrófono" as "micrÃ³fono".
             Self::Csv => {
-                "\u{feff}id,time,channel,sender,kind,language,text,duration_ms,keywords,flagged,unclear\r\n"
+                "\u{feff}id,time,utc_offset,channel,sender,kind,language,text,duration_ms,keywords,flagged,unclear\r\n"
                     .into()
             }
             Self::Srt => String::new(),
         }
     }
 
-    /// `number` counts the entries of the file from 1.
-    pub fn entry(self, session: &SessionMeta, message: &Message, number: u64) -> String {
+    /// `previous` is the message before in the same file. `number` counts the entries of the file
+    /// from 1.
+    pub fn entry(
+        self,
+        session: &SessionMeta,
+        previous: Option<&Message>,
+        message: &Message,
+        number: u64,
+    ) -> String {
         match self {
             Self::Txt => format!(
-                "{}  {}{}: {}{}\n",
+                "{}{}  {}{}: {}{}\n",
+                offset_change(
+                    previous.map_or(session.started_at, |m| m.time),
+                    message.time
+                ),
                 local(message.time),
                 if message.flagged { "* " } else { "" },
                 one_line(&message.sender),
                 unclear_tag(message),
-                one_line(&message.text)
+                one_line(message.readable_text())
             ),
             Self::Csv => csv_row(message),
             Self::Srt => {
@@ -58,7 +70,7 @@ impl TextFormat {
                     // An arrow in the text would look like the time line of a cue.
                     one_line(&message.sender).replace("-->", "->"),
                     unclear_tag(message),
-                    one_line(&message.text).replace("-->", "->")
+                    one_line(message.readable_text()).replace("-->", "->")
                 )
             }
         }
@@ -67,12 +79,33 @@ impl TextFormat {
 
 /// A reader must not take a bad guess of the speech model for what was said.
 fn unclear_tag(message: &Message) -> &'static str {
-    if message.unclear { "[unclear] " } else { "" }
+    // The placeholder for a message without text says it already.
+    if message.unclear && !message.not_understood() {
+        "[unclear] "
+    } else {
+        ""
+    }
 }
 
 fn local(time: DateTime<Utc>) -> String {
     let local = time.with_timezone(&Local);
     local.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// In its own column, because a spreadsheet does not read a time with an offset as a time, and would
+/// take "-04:00" for a formula.
+fn utc_offset(time: DateTime<Utc>) -> String {
+    format!("UTC{}", time.with_timezone(&Local).format("%:z"))
+}
+
+/// When summer time ends, the same hour comes twice.
+fn offset_change(before: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let offset = utc_offset(now);
+    if offset == utc_offset(before) {
+        String::new()
+    } else {
+        format!("--- from here on the times are {offset} ---\n")
+    }
 }
 
 fn one_line(text: &str) -> String {
@@ -93,13 +126,14 @@ fn csv_row(message: &Message) -> String {
     }
     let channel = message.channel.map(|channel| channel.to_string());
     format!(
-        "{},{},{},{},{kind},{},{},{},{},{},{}\r\n",
+        "{},{},{},{},{},{kind},{},{},{},{},{},{}\r\n",
         message.id,
         local(message.time),
+        utc_offset(message.time),
         channel.unwrap_or_default(),
         csv_text(&message.sender),
         language.as_str().unwrap_or_default(),
-        csv_text(&message.text),
+        csv_text(message.readable_text()),
         message.duration_ms,
         csv_text(&keywords.join("; ")),
         message.flagged,

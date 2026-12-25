@@ -100,6 +100,9 @@ pub struct InputConfig {
     /// Input device: the exact `id` (preferred, stable) or `name` from list_audio_devices. Unset = no device chosen yet; the app never guesses and never changes to another device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Name of that device, written by the app. When no device has the id, the only input with this name is used. Remove it when you change device by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     /// Start capturing when the app launches.
     pub auto_start: bool,
 }
@@ -157,6 +160,9 @@ pub struct TranscriptionConfig {
     /// CPU threads for speech recognition, 1 to 16. The graphics processor does most of the work on a Mac.
     #[schemars(range(min = 1, max = 16))]
     pub threads: u16,
+    /// Seconds that speech may wait for its transcription, 3 to 120. Older speech is not transcribed; the log says how much was lost on which channel. A low value keeps the log current when the model is too slow.
+    #[schemars(range(min = 3, max = 120))]
+    pub max_wait_s: u16,
 }
 
 impl Default for TranscriptionConfig {
@@ -165,6 +171,7 @@ impl Default for TranscriptionConfig {
             model: DEFAULT_MODEL_ID.to_owned(),
             vocabulary: Vec::new(),
             threads: 2,
+            max_wait_s: 12,
         }
     }
 }
@@ -337,7 +344,7 @@ pub struct AlertsConfig {
     pub dock: bool,
     /// Silences sound, notifications and the Dock bounce. The flash and the unread count stay.
     pub muted: bool,
-    /// Words that raise the stronger alert: a text, or a table with word and aliases. Matches whole words, ignores case, accents and punctuation, so FOH also matches F-O-H and F.O.H.
+    /// Words that raise the stronger alert: a text, or a table with word and aliases. Matches whole words, ignores case, accents and punctuation, so FOH also matches F-O-H and F.O.H. Also matches other spellings of the speech model: standby = "stand by", CH12 = "CH 12" = "CH twelve", Q42 = "cue 42" = "pie 42" = "cue cuarenta y dos". standby also matches the Spanish calls "prevenidos" and "atentos".
     #[schemars(length(max = 100))]
     pub keywords: Vec<Keyword>,
     pub sound: SoundConfig,
@@ -493,12 +500,22 @@ impl Default for McpConfig {
     }
 }
 
+/// Whether an agent that is connected through MCP may change the value at this path, one of
+/// `ConfigChange::changed`. The settings of the agent server belong to the user: with them an agent
+/// could lock itself out, or give itself more access. The port is allowed, because an agent has to
+/// change it when another program uses it. The command line, the file and the UI may change all.
+pub fn agent_may_change(path: &str) -> bool {
+    path == "mcp.port" || !(path == "mcp" || path.starts_with("mcp."))
+}
+
 /// What a configuration change does to a running show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigEffect {
     /// The input device is reopened: about a second of audio is missed.
     CaptureRestart,
+    /// The input device was removed: capture stops. It starts again by itself when a device is set, unless the user stops it.
+    CaptureStop,
     /// The speech model is loaded again. The old one stays in use until then.
     ModelReload,
     /// HTTP clients must connect again.
@@ -563,6 +580,16 @@ pub fn json_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_cannot_change_their_own_access() {
+        for path in ["mcp", "mcp.access", "mcp.enabled", "mcp.require_token"] {
+            assert!(!agent_may_change(path), "{path}");
+        }
+        for path in ["mcp.port", "vad.sensitivity", "channels[0].name"] {
+            assert!(agent_may_change(path), "{path}");
+        }
+    }
 
     #[test]
     fn defaults_survive_a_json_round_trip() {

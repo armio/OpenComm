@@ -11,8 +11,8 @@
 use crate::{
     api::{ApiError, ModelInfo},
     config::{Config, ConfigEffect, ConfigIssue},
-    model::{ChannelIndex, Message, MessageId, SessionMeta, UtteranceId},
-    status::{CaptureStatus, McpHttpStatus, ModelState},
+    model::{ChannelIndex, LossCause, Message, MessageId, SessionMeta, UtteranceId},
+    status::{CaptureStatus, McpHttpStatus, ModelState, Problem, QueueStatus},
     traits::Transcript,
 };
 use chrono::{DateTime, Utc};
@@ -29,15 +29,34 @@ pub type EventSink<E> = Arc<dyn Fn(E) + Send + Sync>;
 pub enum CaptureEvent {
     /// Sent on every change of the status, including each new `reason`.
     State(CaptureStatus),
-    /// The running device disappeared or stopped sending audio. Followed by `State` with
-    /// `Reconnecting`.
+    /// The device is not there although capture is wanted: it disappeared, stopped sending audio,
+    /// its driver does not answer, or it could not be opened within a few seconds after `start`.
+    /// Followed by `State` with `Reconnecting`.
+    ///
+    /// Sent as soon as the loss is known, before the old stream is closed, because closing can block
+    /// for ever when the driver hangs. Sent once for each outage.
     DeviceLost { device_name: String },
-    /// The same device runs again after `DeviceLost`.
+    /// The device runs again after `DeviceLost`. `missed_ms` is the time from the last audio before
+    /// the outage to the first audio after it, or from the `start` when there was none before. That
+    /// time is never reported as `AudioLost` too.
     DeviceRecovered { device_name: String, missed_ms: u64 },
     /// The device reopened with another rate or number of channels.
     FormatChanged { sample_rate_hz: u32, channels: u16 },
-    /// Audio was lost because the computer was too busy. Sent at most once per second, with the sum.
-    Overrun { lost_ms: u32 },
+    /// Audio of a device that is present did not reach the engine. This is the only event for such
+    /// losses; an outage with `DeviceLost` is measured by `DeviceRecovered` instead, and no stretch
+    /// of audio is ever in both.
+    ///
+    /// For each cause sent at most once per second with the sum, and once more for the rest when
+    /// the stream ends. The controller turns it into an `AudioMissed` marker with this cause.
+    AudioLost {
+        /// `Overrun`, `EngineBusy`, `Paused` or `Reopened`.
+        cause: LossCause,
+        /// Real time that is missing. When several channels lost the same stretch, it counts once:
+        /// the value of the channel that lost most. A step of the wall clock is not lost audio.
+        lost_ms: u32,
+        /// Wall clock time at which the first loss in this sum began.
+        at: DateTime<Utc>,
+    },
 }
 
 /// Why a stretch of speech gave no message.
@@ -50,18 +69,37 @@ pub enum DropReason {
     Filtered,
     /// The transcription queue was full. The controller adds an `AudioMissed` marker.
     QueueFull,
+    /// It waited longer than `transcription.max_wait_s` for its transcription to start. The
+    /// controller adds an `AudioMissed` marker.
+    TooLate,
     /// No model is loaded. The controller adds an `AudioMissed` marker, and an error once.
     NoModel,
     /// The model returned an error. The controller adds a `TranscriptionFailed` marker.
     EngineError,
-    /// Capture was stopped or the engine shut down before the text was ready.
+    /// Stopped on purpose, and nobody needs to know, for example when a test ends. Never used for
+    /// speech that waited when the app was closed: that is `Shutdown`.
     Cancelled,
+    /// The app was closed while the speech waited or was being transcribed. The controller adds
+    /// `AudioMissed` markers before it closes the session.
+    Shutdown,
 }
 
 impl DropReason {
     /// Real speech was lost, so the user must see a marker in the log.
     pub fn is_loss(self) -> bool {
-        matches!(self, Self::QueueFull | Self::NoModel | Self::EngineError)
+        self.loss_cause().is_some()
+    }
+
+    /// The cause for the marker in the log. `None` when nothing of value was lost.
+    pub fn loss_cause(self) -> Option<LossCause> {
+        match self {
+            Self::QueueFull => Some(LossCause::QueueFull),
+            Self::TooLate => Some(LossCause::TooLate),
+            Self::NoModel => Some(LossCause::NoModel),
+            Self::EngineError => Some(LossCause::EngineError),
+            Self::Shutdown => Some(LossCause::Shutdown),
+            Self::NotSpeech | Self::Filtered | Self::Cancelled => None,
+        }
     }
 }
 
@@ -76,7 +114,8 @@ pub struct TranscribedUtterance {
     pub duration_ms: u32,
     /// From the end of the speech to now.
     pub latency_ms: u32,
-    /// `rejected` is always `None` here.
+    /// `rejected` is always `None` here. An empty text with `unclear` means that somebody spoke and
+    /// the model understood nothing: it becomes a message like any other.
     pub transcript: Transcript,
     /// The utterance before this one on the same channel was cut at the length limit.
     pub continued: bool,
@@ -117,9 +156,14 @@ pub enum EngineEvent {
         detail: Option<String>,
     },
     /// Loading, ready or failed. `Downloaded` means that the model was unloaded.
+    ///
+    /// Sent again with `Ready` when the model was loaded again after a failure of the graphics
+    /// processor. `EngineSnapshot::backend` then tells where it runs.
     Model {
         id: String,
         state: ModelState,
+        /// Why it failed. With `Ready`: why the model runs on the processor although it was meant
+        /// for the graphics processor. The controller shows it as `ProblemKind::ModelOnProcessor`.
         error: Option<String>,
     },
 }
@@ -202,6 +246,11 @@ pub enum AppEvent {
         reason: DropReason,
     },
     CaptureChanged(CaptureStatus),
+    /// How far the transcription is behind. At most one per second, and only when it changed.
+    QueueChanged(QueueStatus),
+    /// The complete list of the problems that exist now, the same as `Status::problems`. Sent when
+    /// one appears, changes or goes away. A new problem is also sent as `Error` once.
+    ProblemsChanged(Vec<Problem>),
     DeviceLost {
         device_name: String,
         at: DateTime<Utc>,
