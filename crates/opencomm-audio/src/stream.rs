@@ -50,12 +50,13 @@ pub struct OpenStream {
     pub guard: Box<dyn Send>,
 }
 
-/// Opens streams. Lives on the supervisor thread, where it may block.
-pub trait Opener {
-    fn open(&mut self, device: &str) -> Result<OpenStream, OpenError>;
+/// Opens streams. Lives on the thread of [`crate::driver::Driver`], where it may block.
+pub trait Opener: Send {
+    /// `device` is an id or a name. `name` is the last known name, for a device whose id changed.
+    fn open(&mut self, device: &str, name: Option<&str>) -> Result<OpenStream, OpenError>;
 
     /// The format that `open` would use now. `None` when unknown.
-    fn probe(&mut self, _device: &str) -> Option<StreamFormat> {
+    fn probe(&mut self, _device: &str, _name: Option<&str>) -> Option<StreamFormat> {
         None
     }
 

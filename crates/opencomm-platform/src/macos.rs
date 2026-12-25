@@ -5,7 +5,7 @@
 
 use crate::alert::AlertPlayer;
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::{
     MainThreadMarker,
     rc::{Retained, autoreleasepool},
@@ -15,6 +15,7 @@ use objc2_app_kit::{
     NSApplication, NSRequestUserAttentionType, NSWindow, NSWindowCollectionBehavior, NSWindowLevel,
 };
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+use objc2_core_foundation::{CFString, CFUserNotification, kCFUserNotificationStopAlertLevel};
 use objc2_foundation::{NSActivityOptions, NSBundle, NSError, NSInteger, NSProcessInfo, NSString};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent,
@@ -33,6 +34,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     time::{Duration, Instant},
@@ -80,8 +82,18 @@ impl Platform for MacPlatform {
             .update(|work| work.attention = work.attention.max(Some(level)));
     }
 
+    fn cancel_attention(&self) {
+        self.main.update(Work::cancel_attention);
+    }
+
     fn set_badge(&self, unread: u32) {
-        self.main.update(|work| work.badge = Some(unread));
+        self.main.update(|work| {
+            work.badge = Some(unread);
+            // Everything was read, or the Dock was switched off in the settings.
+            if unread == 0 {
+                work.cancel_attention();
+            }
+        });
     }
 
     fn set_keep_awake(&self, mode: KeepAwake) {
@@ -123,7 +135,9 @@ impl Platform for MacPlatform {
         });
         // SAFETY: the media type is audio, which this method accepts. The handler may run on any
         // queue: it owns only a Send closure behind a mutex.
-        unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &handler) };
+        autoreleasepool(|_| unsafe {
+            AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &handler);
+        });
     }
 
     fn notification_permission(&self) -> PermissionState {
@@ -198,13 +212,46 @@ fn microphone_permission() -> PermissionState {
     let Some(audio) = (unsafe { AVMediaTypeAudio }) else {
         return PermissionState::NotApplicable;
     };
+    // The caller is a plain thread that asks every second and has no pool of its own.
     // SAFETY: the media type is audio, which this method accepts.
-    match unsafe { AVCaptureDevice::authorizationStatusForMediaType(audio) } {
+    let status =
+        autoreleasepool(|_| unsafe { AVCaptureDevice::authorizationStatusForMediaType(audio) });
+    match status {
         AVAuthorizationStatus::Authorized => PermissionState::Granted,
         AVAuthorizationStatus::Denied => PermissionState::Denied,
         AVAuthorizationStatus::Restricted => PermissionState::Restricted,
         _ => PermissionState::NotDetermined,
     }
+}
+
+/// A window of the system with one button. It needs neither a bundle nor NSApplication, whose shared
+/// object must stay untouched until GPUI has registered its own class. Without `timeout` it waits for
+/// the user. False when the system cannot show it.
+pub fn show_alert(title: &str, text: &str, timeout: Option<Duration>) -> bool {
+    let (title, text) = (CFString::from_str(title), CFString::from_str(text));
+    let button = CFString::from_static_str("OK");
+    let mut response = 0;
+    // SAFETY: the optional arguments may be null, the others are valid strings, and `response` lives
+    // through the call. A timeout of 0 means none. No sound: `sound_url` is null.
+    let status = autoreleasepool(|_| unsafe {
+        CFUserNotification::display_alert(
+            timeout.map_or(0.0, |timeout| timeout.as_secs_f64()),
+            kCFUserNotificationStopAlertLevel,
+            None,
+            None,
+            None,
+            Some(&title),
+            Some(&text),
+            Some(&button),
+            None,
+            None,
+            &mut response,
+        )
+    });
+    if status != 0 {
+        tracing::warn!("cannot show an alert window: error {status}");
+    }
+    status == 0
 }
 
 // ---------- keep awake ----------
@@ -247,6 +294,8 @@ impl Drop for Activity {
 struct Work {
     scheduled: bool,
     badge: Option<u32>,
+    /// Ends the bounce of an earlier run, before `attention` starts a new one.
+    end_bounce: bool,
     attention: Option<AlertLevel>,
     main: WindowWork,
     overlay: WindowWork,
@@ -259,6 +308,12 @@ struct WindowWork {
 }
 
 impl Work {
+    /// Also forgets a request that did not run yet.
+    fn cancel_attention(&mut self) {
+        self.attention = None;
+        self.end_bounce = true;
+    }
+
     fn window(&mut self, window: AppWindow) -> &mut WindowWork {
         match window {
             AppWindow::Main => &mut self.main,
@@ -267,10 +322,13 @@ impl Work {
     }
 }
 
+/// Somebody who works in another app and reads the overlay never activates this one.
+const MAX_BOUNCE: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 struct MainThread {
     work: Mutex<Work>,
-    /// The Dock bounce that goes on until the app is activated.
+    /// The last Dock bounce for a keyword. The system repeats it until the app is activated.
     critical_request: Mutex<Option<NSInteger>>,
 }
 
@@ -288,7 +346,7 @@ impl MainThread {
         }
     }
 
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
         let mut work = std::mem::take(&mut *lock(&self.work));
         let Some(mtm) = MainThreadMarker::new() else {
             tracing::error!("the main queue does not run on the main thread");
@@ -302,6 +360,9 @@ impl MainThread {
                 _ => Some(NSString::from_str("99+")),
             };
             app.dockTile().setBadgeLabel(label.as_deref());
+        }
+        if work.end_bounce {
+            self.end_bounce(&app, None);
         }
         if let Some(level) = work.attention
             && !app.isActive()
@@ -327,19 +388,42 @@ impl MainThread {
         }
     }
 
-    fn bounce(&self, app: &NSApplication, level: AlertLevel) {
+    fn bounce(self: &Arc<Self>, app: &NSApplication, level: AlertLevel) {
         match level {
             AlertLevel::Normal => {
                 app.requestUserAttention(NSRequestUserAttentionType::InformationalRequest);
             }
             AlertLevel::Keyword => {
-                let mut request = lock(&self.critical_request);
-                if let Some(old) = request.take() {
-                    app.cancelUserAttentionRequest(old);
-                }
-                *request =
-                    Some(app.requestUserAttention(NSRequestUserAttentionType::CriticalRequest));
+                self.end_bounce(app, None);
+                let request = app.requestUserAttention(NSRequestUserAttentionType::CriticalRequest);
+                *lock(&self.critical_request) = Some(request);
+                self.end_bounce_later(request);
             }
+        }
+    }
+
+    fn end_bounce_later(self: &Arc<Self>, request: NSInteger) {
+        let this = self.clone();
+        let end = move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                this.end_bounce(&NSApplication::sharedApplication(mtm), Some(request));
+            }
+        };
+        let Ok(when) = DispatchTime::try_from(MAX_BOUNCE) else {
+            return;
+        };
+        if DispatchQueue::main().after(when, end).is_err() {
+            tracing::warn!("the Dock icon bounces until the app is activated");
+        }
+    }
+
+    /// With `only`, a newer bounce goes on.
+    fn end_bounce(&self, app: &NSApplication, only: Option<NSInteger>) {
+        let mut current = lock(&self.critical_request);
+        if (only.is_none() || *current == only)
+            && let Some(request) = current.take()
+        {
+            app.cancelUserAttentionRequest(request);
         }
     }
 }
@@ -393,14 +477,8 @@ struct Notifications {
 
 struct NotificationState {
     permission: Mutex<PermissionState>,
-    prompt: Mutex<Prompt>,
-}
-
-#[derive(Default)]
-struct Prompt {
-    open: bool,
-    /// Shown when the user allows notifications.
-    waiting: Option<Notification>,
+    /// The system question is on the screen.
+    asking: AtomicBool,
 }
 
 impl Notifications {
@@ -411,7 +489,7 @@ impl Notifications {
             } else {
                 PermissionState::NotApplicable
             }),
-            prompt: Mutex::default(),
+            asking: AtomicBool::new(false),
         });
         let this = Self {
             commands: bundled.then(|| Self::spawn(state.clone())).flatten(),
@@ -468,49 +546,34 @@ impl Notifications {
 impl NotificationState {
     fn handle(self: &Arc<Self>, command: Task) {
         match command {
+            // Never asks for the permission: the question would cover the screen during a show.
             Task::Show(notification) => {
                 if *lock(&self.permission) == PermissionState::Granted {
                     post(&notification);
                 } else {
-                    // Asks the user once. When the answer is known, the system repeats it silently.
-                    self.request(Some(notification));
+                    // The known state can be old: the user may have just allowed it in the settings.
+                    self.refresh(Some(notification));
                 }
             }
-            Task::RequestPermission => self.request(None),
-            Task::Refresh => self.refresh(),
+            Task::RequestPermission => self.request(),
+            Task::Refresh => self.refresh(None),
         }
     }
 
-    fn request(self: &Arc<Self>, notification: Option<Notification>) {
-        {
-            let mut prompt = lock(&self.prompt);
-            if notification.is_some() {
-                prompt.waiting = notification;
-            }
-            if std::mem::replace(&mut prompt.open, true) {
-                return;
-            }
+    /// The system shows the question once. When the answer is known, it repeats it silently.
+    fn request(self: &Arc<Self>) {
+        if self.asking.swap(true, Relaxed) {
+            return;
         }
         let this = self.clone();
-        let done = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+        let done = RcBlock::new(move |_granted: Bool, error: *mut NSError| {
             // SAFETY: the error is null or valid during the callback.
             if let Some(error) = unsafe { error.as_ref() } {
                 tracing::warn!("notification permission: {}", error.localizedDescription());
             }
-            let waiting = {
-                let mut prompt = lock(&this.prompt);
-                prompt.open = false;
-                prompt.waiting.take()
-            };
-            if granted.as_bool() {
-                *lock(&this.permission) = PermissionState::Granted;
-                if let Some(notification) = waiting {
-                    post(&notification);
-                }
-            } else {
-                // Refused, or an error left the question open: ask the system which.
-                this.refresh();
-            }
+            this.asking.store(false, Relaxed);
+            // An error can leave the question open, so the system tells the state.
+            this.refresh(None);
         });
         // No Sound option, see the top of this file. Badge, because the user's setting for badges
         // also covers the Dock label of an app that is registered for notifications.
@@ -521,16 +584,23 @@ impl NotificationState {
             );
     }
 
-    fn refresh(self: &Arc<Self>) {
+    /// Reads the state from the system and then shows `waiting` if that is allowed.
+    fn refresh(self: &Arc<Self>, waiting: Option<Notification>) {
         let this = self.clone();
         let done = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
             // SAFETY: the settings object is valid during the callback.
             let status = unsafe { settings.as_ref() }.authorizationStatus();
-            *lock(&this.permission) = match status {
+            let permission = match status {
                 UNAuthorizationStatus::NotDetermined => PermissionState::NotDetermined,
                 UNAuthorizationStatus::Denied => PermissionState::Denied,
                 _ => PermissionState::Granted,
             };
+            *lock(&this.permission) = permission;
+            if permission == PermissionState::Granted
+                && let Some(notification) = &waiting
+            {
+                post(notification);
+            }
         });
         UNUserNotificationCenter::currentNotificationCenter()
             .getNotificationSettingsWithCompletionHandler(&done);
@@ -633,6 +703,41 @@ mod tests {
         assert_eq!(work.attention, Some(AlertLevel::Keyword));
         assert!(work.main.raise && !work.overlay.raise);
         assert_eq!(work.overlay.always_on_top, Some(true));
+    }
+
+    #[test]
+    fn reading_or_muting_ends_a_bounce_and_a_later_keyword_starts_a_new_one() {
+        type Change = fn(&MacPlatform);
+        let changes: [Change; 2] = [|p| p.cancel_attention(), |p| p.set_badge(0)];
+        for cancel in changes {
+            let platform = platform();
+            platform.set_badge(1);
+            platform.request_attention(AlertLevel::Keyword);
+            assert!(!lock(&platform.main.work).end_bounce);
+            cancel(&platform);
+            {
+                let work = lock(&platform.main.work);
+                assert!(work.end_bounce);
+                assert_eq!(work.attention, None);
+            }
+            platform.request_attention(AlertLevel::Keyword);
+            let work = lock(&platform.main.work);
+            assert!(work.end_bounce);
+            assert_eq!(work.attention, Some(AlertLevel::Keyword));
+        }
+    }
+
+    /// Shows a window for one second when somebody is logged in at the screen.
+    #[test]
+    fn the_alert_for_a_failed_start_works_without_an_app() {
+        let start = Instant::now();
+        let shown = show_alert(
+            "OpenComm test",
+            "Closes by itself",
+            Some(Duration::from_secs(1)),
+        );
+        println!("shown: {shown}");
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

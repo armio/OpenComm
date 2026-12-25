@@ -12,13 +12,16 @@ opencomm-core.workspace = true
 chrono.workspace = true
 cpal.workspace = true
 hound.workspace = true
+libc.workspace = true
 rtrb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-# Device list change listener, and the test for the internal speakers.
+# The input unit, listeners for devices, and the test for the internal speakers.
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-audio-toolbox = { workspace = true, features = ["AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties", "objc2-core-audio", "objc2-core-audio-types"] }
 objc2-core-audio = { workspace = true, features = ["AudioHardware", "objc2-core-audio-types"] }
+objc2-core-audio-types = { workspace = true, features = ["CoreAudioBaseTypes"] }
 objc2-core-foundation = { workspace = true, features = ["CFString"] }
 
 [dev-dependencies]

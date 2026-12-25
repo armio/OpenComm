@@ -4,31 +4,27 @@ use objc2_core_audio::{
     AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectID,
     AudioObjectPropertyAddress, AudioObjectPropertyScope, AudioObjectPropertySelector,
     AudioObjectRemovePropertyListener, kAudioDevicePropertyDataSource,
-    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBuiltIn,
-    kAudioHardwarePropertyDevices, kAudioHardwarePropertyTranslateUIDToDevice,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyTransportType,
+    kAudioDeviceTransportTypeBuiltIn, kAudioHardwarePropertyDevices,
+    kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
 use objc2_core_foundation::CFString;
 use std::{ffi::c_void, ptr::NonNull};
 
 type Callback = Box<dyn Fn() + Send + Sync>;
 
-const DEVICE_LIST: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
-    mSelector: kAudioHardwarePropertyDevices,
-    mScope: kAudioObjectPropertyScopeGlobal,
-    mElement: kAudioObjectPropertyElementMain,
-};
-
-/// Calls a function on a CoreAudio thread when a device appears or disappears.
-pub struct DeviceListListener {
+/// Calls a function on a CoreAudio thread when a property changes.
+pub struct PropertyListener {
+    object: AudioObjectID,
+    address: AudioObjectPropertyAddress,
     context: *mut Callback,
 }
 
 // SAFETY: `context` is only used through a shared reference to a `Fn + Send + Sync`.
-unsafe impl Send for DeviceListListener {}
+unsafe impl Send for PropertyListener {}
 // SAFETY: as above; the listener has no methods that take `&self`.
-unsafe impl Sync for DeviceListListener {}
+unsafe impl Sync for PropertyListener {}
 
 unsafe extern "C-unwind" fn on_change(
     _object: AudioObjectID,
@@ -43,16 +39,26 @@ unsafe extern "C-unwind" fn on_change(
     0
 }
 
-impl DeviceListListener {
+impl PropertyListener {
     /// `Err` holds the CoreAudio status.
-    pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Result<Self, i32> {
+    pub fn new(
+        object: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope,
+        callback: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, i32> {
+        let address = AudioObjectPropertyAddress {
+            mSelector: selector,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain,
+        };
         let context = Box::into_raw(Box::new(Box::new(callback) as Callback));
         // SAFETY: the address is valid, the function has the right signature, and `context` lives
         // longer than the registration.
         let status = unsafe {
             AudioObjectAddPropertyListener(
-                kAudioObjectSystemObject as AudioObjectID,
-                NonNull::from(&DEVICE_LIST),
+                object,
+                NonNull::from(&address),
                 Some(on_change),
                 context.cast(),
             )
@@ -62,17 +68,31 @@ impl DeviceListListener {
             drop(unsafe { Box::from_raw(context) });
             return Err(status);
         }
-        Ok(Self { context })
+        Ok(Self {
+            object,
+            address,
+            context,
+        })
+    }
+
+    /// A device appeared or disappeared.
+    pub fn device_list(callback: impl Fn() + Send + Sync + 'static) -> Result<Self, i32> {
+        Self::new(
+            kAudioObjectSystemObject as AudioObjectID,
+            kAudioHardwarePropertyDevices,
+            kAudioObjectPropertyScopeGlobal,
+            callback,
+        )
     }
 }
 
-impl Drop for DeviceListListener {
+impl Drop for PropertyListener {
     fn drop(&mut self) {
         // SAFETY: the same arguments as in `new`.
         unsafe {
             AudioObjectRemovePropertyListener(
-                kAudioObjectSystemObject as AudioObjectID,
-                NonNull::from(&DEVICE_LIST),
+                self.object,
+                NonNull::from(&self.address),
                 Some(on_change),
                 self.context.cast(),
             );
@@ -103,7 +123,7 @@ pub fn is_internal_speaker(uid: &str) -> bool {
         && source.map_or(uid == "BuiltInSpeakerDevice", |s| s == INTERNAL_SPEAKER)
 }
 
-fn device_from_uid(uid: &str) -> Option<AudioObjectID> {
+pub fn device_from_uid(uid: &str) -> Option<AudioObjectID> {
     let uid = CFString::from_str(uid);
     let uid_ptr: *const CFString = &*uid;
     let address = AudioObjectPropertyAddress {
@@ -127,19 +147,45 @@ fn device_from_uid(uid: &str) -> Option<AudioObjectID> {
     (status == 0 && device != 0).then_some(device)
 }
 
-fn property_u32(
+pub fn property_u32(
     object: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope,
 ) -> Option<u32> {
+    // SAFETY: every property read through this helper is a 32 bit integer.
+    unsafe { property(object, selector, scope, 0u32) }
+}
+
+/// The current sample rate of a device.
+pub fn nominal_rate(device: AudioObjectID) -> Option<f64> {
+    // SAFETY: the property is a 64 bit float.
+    unsafe {
+        property(
+            device,
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeGlobal,
+            0f64,
+        )
+    }
+}
+
+/// Reads a property of fixed size into `value`.
+///
+/// # Safety
+/// `T` must be the C type of the property.
+pub unsafe fn property<T: Copy>(
+    object: AudioObjectID,
+    selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope,
+    mut value: T,
+) -> Option<T> {
     let address = AudioObjectPropertyAddress {
         mSelector: selector,
         mScope: scope,
         mElement: kAudioObjectPropertyElementMain,
     };
-    let mut value = 0u32;
-    let mut size = size_of::<u32>() as u32;
-    // SAFETY: both properties read through this helper are 32 bit integers.
+    let mut size = size_of::<T>() as u32;
+    // SAFETY: valid pointers, and `size` limits the write to `value`.
     let status = unsafe {
         AudioObjectGetPropertyData(
             object,

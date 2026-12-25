@@ -1,17 +1,21 @@
-//! The thread that owns the stream: open, watch, close, try again.
+//! Watches the stream: open, watch, close, try again. The calls that open, check and
+//! close a device run on another thread ([`Driver`]), so nothing here hangs with a driver.
 
 use crate::{
-    capture::CaptureParts,
+    capture::{CaptureParts, OpenerFactory},
+    clock,
     devices::DeviceWatch,
+    driver::{Call, Driver, Poll},
+    loss::{LossSum, micros},
     ring::{Fault, StreamStats},
-    stream::{OpenStream, Opener, StreamFormat, WorkerSignal},
+    stream::{OpenStream, StreamFormat, WorkerSignal},
     worker::{Selection, Worker, WorkerParts},
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use opencomm_core::{
     events::CaptureEvent,
     frames::StreamId,
-    model::ChannelIndex,
+    model::{ChannelIndex, LossCause},
     status::{CaptureState, CaptureStatus},
     traits::CaptureRequest,
 };
@@ -20,13 +24,16 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{
             AtomicU64,
-            Ordering::{Relaxed, Release},
+            Ordering::{AcqRel, Relaxed, Release},
         },
         mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread,
     time::{Duration, Instant},
 };
+
+const STUCK: &str = "the audio driver does not answer";
+const CRASHED: &str = "audio capture crashed, start it again";
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -38,8 +45,15 @@ pub struct Timing {
     pub healthy: Duration,
     /// Changes of the device list come in groups.
     pub settle: Duration,
-    pub overrun_report: Duration,
+    /// Between two events about the same kind of lost audio.
+    pub loss_report: Duration,
     pub poll: Duration,
+    /// A device that does not run this long after the start counts as lost.
+    pub grace: Duration,
+    /// A driver that takes longer for one call is stuck.
+    pub driver: Duration,
+    /// The same for the close when capture stops, because somebody waits for it.
+    pub close: Duration,
 }
 
 impl Default for Timing {
@@ -50,8 +64,11 @@ impl Default for Timing {
             stall: Duration::from_secs(3),
             healthy: Duration::from_secs(5),
             settle: Duration::from_millis(300),
-            overrun_report: Duration::from_secs(1),
+            loss_report: Duration::from_secs(1),
             poll: Duration::from_millis(50),
+            grace: Duration::from_secs(3),
+            driver: Duration::from_secs(3),
+            close: Duration::from_secs(1),
         }
     }
 }
@@ -128,28 +145,56 @@ enum Handled {
 
 /// Why a stream is over.
 enum Exit {
-    /// It never delivered audio, so it counts as a failed attempt to open.
-    NeverRan(String),
-    Lost {
-        reason: String,
-        /// When the audio stopped.
-        at: DateTime<Utc>,
-    },
-    /// The device is there, but the stream must be opened again.
-    Invalidated(String),
+    Failed(Failure, String),
     Ended,
     Leave(Next),
 }
 
-/// Time without audio after the device had been running.
+#[derive(Clone, Copy, PartialEq)]
+enum Failure {
+    /// It never delivered audio, so it counts as a failed attempt to open.
+    NeverRan,
+    /// The device is gone or does not work.
+    Lost,
+    /// The device is there, but the stream must be opened again.
+    Invalidated,
+}
+
+/// The result of a call into the driver.
+enum Answer<T> {
+    Done(T),
+    Crashed,
+    /// A command came first. The call is left alone.
+    Leave(Next),
+}
+
+/// Time without audio.
 struct Outage {
-    since: DateTime<Utc>,
+    /// The last audio, or the start when there was none. By [`clock::steady`].
+    since: Duration,
+    at: DateTime<Utc>,
+    /// The device had been running.
+    had_audio: bool,
     /// `DeviceLost` was sent.
     reported: bool,
+    /// Before this, a device that never ran is not lost yet.
+    grace: Instant,
+}
+
+impl Outage {
+    fn length(&self, until: Duration) -> Duration {
+        until.saturating_sub(self.since)
+    }
 }
 
 pub struct Supervisor {
-    opener: Box<dyn Opener>,
+    opener: OpenerFactory,
+    driver: Driver,
+    /// Drivers that did not answer when their device was given up. A device is not touched again
+    /// while a call for it is on its way.
+    stuck_drivers: Vec<Driver>,
+    /// The current call takes too long.
+    stuck: bool,
     parts: CaptureParts,
     timing: Timing,
     shared: Arc<Shared>,
@@ -157,11 +202,18 @@ pub struct Supervisor {
     selection: Selection,
     /// Device as requested, an id or a name.
     device: String,
+    /// All requests that meant this device. Its id can change while it is in use.
+    asked: Vec<String>,
     /// Id and name of the device when it was last open.
     open_id: Option<String>,
+    /// Also from the request, before the device was open.
     name: Option<String>,
     last_format: Option<StreamFormat>,
     outage: Option<Outage>,
+    /// Why there is no audio.
+    reason: Option<String>,
+    /// The device list changed while a call was running.
+    devices_changed: bool,
     /// Failed attempts in a row.
     failures: u32,
     sent: Option<CaptureStatus>,
@@ -169,24 +221,30 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn new(
-        opener: Box<dyn Opener>,
+        opener: OpenerFactory,
         parts: CaptureParts,
         timing: Timing,
         shared: Arc<Shared>,
         commands: Receiver<Command>,
     ) -> Self {
         Self {
+            driver: Driver::new(&opener),
             opener,
+            stuck_drivers: vec![],
+            stuck: false,
             parts,
             timing,
             shared,
             commands,
             selection: Selection::default(),
             device: String::new(),
+            asked: vec![],
             open_id: None,
             name: None,
             last_format: None,
             outage: None,
+            reason: None,
+            devices_changed: false,
             failures: 0,
             sent: None,
         }
@@ -194,7 +252,7 @@ impl Supervisor {
 
     /// Runs until `Quit`. `own_commands` is the sending end of its own queue, for the device watch.
     pub fn run(mut self, own_commands: Sender<Command>) {
-        let _watch = self.opener.uses_devices().then(|| {
+        let _watch = self.driver.uses_devices.then(|| {
             DeviceWatch::new(move || {
                 let _ = own_commands.send(Command::DevicesChanged);
             })
@@ -204,6 +262,7 @@ impl Supervisor {
             next = match next {
                 Next::Start(request) => self.session(request),
                 Next::Stopped { reason, ack } => {
+                    let reason = reason.or_else(|| self.stuck.then(|| STUCK.into()));
                     self.publish(CaptureState::Stopped, reason, None);
                     acknowledge(ack);
                     self.idle()
@@ -225,12 +284,25 @@ impl Supervisor {
 
     fn idle(&mut self) -> Next {
         loop {
-            match self.commands.recv() {
+            let command = if self.stuck {
+                self.commands.recv_timeout(self.timing.poll)
+            } else {
+                self.commands
+                    .recv()
+                    .map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match command {
                 Ok(Command::Start(request)) => return Next::Start(request),
                 Ok(Command::Stop(ack)) => acknowledge(Some(ack)),
                 Ok(Command::Quit(ack)) => return Next::Quit(Some(ack)),
                 Ok(Command::Channels(_) | Command::DevicesChanged) => {}
-                Err(_) => return Next::Quit(None),
+                Err(RecvTimeoutError::Timeout) => {
+                    if !self.driver.is_busy() {
+                        self.stuck = false;
+                        self.publish(CaptureState::Stopped, None, None);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Next::Quit(None),
             }
         }
     }
@@ -238,52 +310,42 @@ impl Supervisor {
     /// From a start request until capture stops or another device is requested.
     fn session(&mut self, request: CaptureRequest) -> Next {
         self.selection.set(request.channels);
-        if request.device != self.device && self.open_id.as_ref() != Some(&request.device) {
+        if !self.is_same(&request.device) {
             self.open_id = None;
             self.name = None;
+            self.asked.clear();
         }
-        self.device = request.device;
+        self.remember(request.device, request.device_name);
+        self.choose_driver();
         self.last_format = None;
-        self.outage = None;
+        self.outage = Some(Outage {
+            since: clock::steady(),
+            at: Utc::now(),
+            had_audio: false,
+            reported: false,
+            grace: Instant::now() + self.timing.grace,
+        });
+        self.reason = None;
         self.failures = 0;
         self.publish(CaptureState::Starting, None, None);
         loop {
-            let exit = match self.opener.open(&self.device) {
-                Ok(stream) => self.stream(stream),
-                Err(error) => Exit::NeverRan(error.to_string()),
+            let (device, name) = (self.device.clone(), self.name.clone());
+            let opening = self
+                .driver
+                .ask(move |opener| opener.open(&device, name.as_deref()));
+            let next = match self.answer(&opening) {
+                Answer::Done(Ok(stream)) => self.stream(stream),
+                Answer::Done(Err(error)) => {
+                    self.fail(Failure::NeverRan, error.to_string(), None);
+                    None
+                }
+                Answer::Crashed => Some(self.crashed()),
+                Answer::Leave(next) => Some(next),
             };
-            let reason = match exit {
-                Exit::Leave(next) => return next,
-                Exit::Ended => {
-                    return Next::Stopped {
-                        reason: Some("the audio file has ended".into()),
-                        ack: None,
-                    };
-                }
-                Exit::NeverRan(reason) => {
-                    self.report_loss();
-                    reason
-                }
-                Exit::Lost { reason, at } => {
-                    self.outage = Some(Outage {
-                        since: at,
-                        reported: false,
-                    });
-                    self.report_loss();
-                    reason
-                }
-                Exit::Invalidated(reason) => {
-                    self.outage = Some(Outage {
-                        since: Utc::now(),
-                        reported: false,
-                    });
-                    reason
-                }
-            };
-            tracing::warn!(device = %self.device, %reason, "audio input is not running");
-            self.publish(CaptureState::Reconnecting, Some(reason), None);
-            // Also after a change of the sample rate: cpal would write an old rate to a device that
-            // is still changing.
+            if let Some(next) = next {
+                return next;
+            }
+            // Also after a change of the sample rate, because the device may still be changing.
             let factor = 1u32 << self.failures.min(16);
             let delay = (self.timing.first_retry * factor).min(self.timing.max_retry);
             self.failures += 1;
@@ -293,10 +355,115 @@ impl Supervisor {
         }
     }
 
+    /// The request means the device of this session, under its old or its new id.
+    fn is_same(&self, device: &str) -> bool {
+        self.driver.ignores_device
+            || self.asked.iter().any(|asked| asked == device)
+            || self.open_id.as_deref() == Some(device)
+    }
+
+    fn remember(&mut self, device: String, name: Option<String>) {
+        if !self.asked.contains(&device) {
+            self.asked.push(device.clone());
+        }
+        self.device = device;
+        // The name that the device had when it was open is newer.
+        self.name = self.name.take().or(name);
+    }
+
+    /// Takes the driver thread that still has a call for this device, or else a free one.
+    fn choose_driver(&mut self) {
+        let device: Vec<String> = self
+            .asked
+            .iter()
+            .chain(&self.open_id)
+            .chain(&self.name)
+            .cloned()
+            .collect();
+        self.stuck_drivers.retain(Driver::is_busy);
+        let same = |driver: &Driver| driver.device.iter().any(|d| device.contains(d));
+        let waiting = self.stuck_drivers.iter().position(same);
+        if self.driver.is_busy() && !same(&self.driver) || waiting.is_some() {
+            let driver = match waiting {
+                Some(index) => self.stuck_drivers.swap_remove(index),
+                None => Driver::new(&self.opener),
+            };
+            let old = std::mem::replace(&mut self.driver, driver);
+            if old.is_busy() {
+                self.stuck_drivers.push(old);
+            }
+        } else if !self.driver.is_alive() {
+            self.driver = Driver::new(&self.opener);
+        }
+        self.driver.device = device;
+        self.stuck = false;
+    }
+
+    fn replace_driver(&mut self) {
+        let device = std::mem::take(&mut self.driver.device);
+        self.driver = Driver::new(&self.opener);
+        self.driver.device = device;
+    }
+
+    /// The next start gets a new driver thread.
+    fn crashed(&mut self) -> Next {
+        self.replace_driver();
+        Next::Stopped {
+            reason: Some(CRASHED.into()),
+            ack: None,
+        }
+    }
+
+    /// Waits for a call and handles commands meanwhile. A call that takes too long is reported, but
+    /// only a command or its return ends the wait.
+    fn answer<T: Send + 'static>(&mut self, call: &Call<T>) -> Answer<T> {
+        let asked = Instant::now();
+        loop {
+            let done = match call.poll() {
+                Poll::Done(value) => Some(Answer::Done(value)),
+                Poll::Crashed => Some(Answer::Crashed),
+                Poll::Waiting => None,
+            };
+            if let Some(done) = done {
+                if self.stuck {
+                    tracing::info!("the audio driver answers again");
+                    self.stuck = false;
+                    self.publish(CaptureState::Reconnecting, self.reason.clone(), None);
+                }
+                return done;
+            }
+            if !self.stuck && asked.elapsed() >= self.timing.driver {
+                tracing::error!(device = %self.device, "{STUCK}");
+                self.stuck = true;
+                self.report_loss();
+                self.publish(CaptureState::Reconnecting, Some(STUCK.into()), None);
+            }
+            self.check_grace();
+            match self.commands.recv_timeout(self.timing.poll / 5) {
+                Ok(command) => match self.handle(command) {
+                    Handled::Done | Handled::RetryNow => {}
+                    Handled::DevicesChanged => self.devices_changed = true,
+                    Handled::Leave(next) => return Answer::Leave(next),
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Answer::Leave(Next::Quit(None)),
+            }
+        }
+    }
+
     fn wait(&mut self, delay: Duration) -> Option<Next> {
         let mut deadline = Instant::now() + delay;
+        if std::mem::take(&mut self.devices_changed) {
+            deadline = deadline.min(Instant::now() + self.timing.settle);
+        }
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            self.check_grace();
+            let grace = self
+                .outage
+                .as_ref()
+                .filter(|outage| !outage.reported && !outage.had_audio)
+                .map_or(deadline, |outage| outage.grace.min(deadline));
+            let left = grace.saturating_duration_since(Instant::now());
             match self.commands.recv_timeout(left) {
                 Ok(command) => match self.handle(command) {
                     Handled::Done => {}
@@ -306,6 +473,7 @@ impl Supervisor {
                     }
                     Handled::Leave(next) => return Some(next),
                 },
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
                 Err(RecvTimeoutError::Timeout) => return None,
                 Err(RecvTimeoutError::Disconnected) => return Some(Next::Quit(None)),
             }
@@ -315,13 +483,10 @@ impl Supervisor {
     fn handle(&mut self, command: Command) -> Handled {
         match command {
             Command::Start(request) => {
-                let same = self.opener.ignores_device()
-                    || request.device == self.device
-                    || self.open_id.as_ref() == Some(&request.device);
-                if !same {
+                if !self.is_same(&request.device) {
                     return Handled::Leave(Next::Start(request));
                 }
-                self.device = request.device;
+                self.remember(request.device, request.device_name);
                 self.selection.set(request.channels);
                 Handled::RetryNow
             }
@@ -338,8 +503,8 @@ impl Supervisor {
         }
     }
 
-    /// Runs one open stream to its end and closes it.
-    fn stream(&mut self, stream: OpenStream) -> Exit {
+    /// Runs one open stream to its end and closes it. `None` means: open it again.
+    fn stream(&mut self, stream: OpenStream) -> Option<Next> {
         let OpenStream {
             format,
             id,
@@ -350,6 +515,11 @@ impl Supervisor {
             lossless,
             guard,
         } = stream;
+        for known in [&id, &name] {
+            if !self.driver.device.contains(known) {
+                self.driver.device.push(known.clone());
+            }
+        }
         self.open_id = Some(id);
         self.name = Some(name);
         let signal = Arc::<WorkerSignal>::default();
@@ -362,44 +532,70 @@ impl Supervisor {
             sink: self.parts.sink.clone(),
             meters: self.parts.meters.clone(),
             signal: signal.clone(),
+            events: self.parts.events.clone(),
+            loss_report: self.timing.loss_report,
         });
-        let Some(worker) = worker else {
-            return Exit::NeverRan(format!("{} Hz is not supported", format.sample_rate));
-        };
         let thread_init = self.parts.thread_init.clone();
-        let spawned = thread::Builder::new()
-            .name("audio-worker".into())
-            .spawn(move || {
-                thread_init();
-                worker.run(reader);
+        let worker = worker
+            .ok_or_else(|| format!("{} Hz is not supported", format.sample_rate))
+            .and_then(|worker| {
+                thread::Builder::new()
+                    .name("audio-worker".into())
+                    .spawn(move || {
+                        thread_init();
+                        worker.run(reader);
+                    })
+                    .map_err(|error| format!("cannot start a thread: {error}"))
             });
-        let worker = match spawned {
-            Ok(worker) => worker,
-            Err(error) => return Exit::NeverRan(format!("cannot start a thread: {error}")),
-        };
 
-        let mut overruns = Overruns::new(format, stats.clone());
-        let exit = self.watch(format, &stats, lossless, &worker, &mut overruns);
+        let mut overruns = Overruns::new(format, stats.clone(), self.timing.loss_report);
+        let (mut exit, worker) = match worker {
+            Ok(worker) => {
+                let exit = self.watch(format, &stats, lossless, &worker, &mut overruns);
+                (exit, Some(worker))
+            }
+            Err(reason) => (Exit::Failed(Failure::NeverRan, reason), None),
+        };
+        if let Exit::Failed(failure, reason) = &exit {
+            // Before the close, which can take for ever.
+            self.fail(*failure, reason.clone(), Some(&stats));
+        }
         if lossless && !matches!(exit, Exit::Ended) {
             // The rest of a file can take as long as the engine needs for it.
             signal.quit.store(true, Relaxed);
         }
-        // First the stream, then the worker, which still empties the ring.
-        drop(guard);
+
+        let closing = self.driver.ask(move |_| drop(guard));
+        if !matches!(exit, Exit::Failed(..)) && !closing.wait(self.timing.close) {
+            tracing::error!(device = %self.device, "{STUCK}");
+            self.stuck = true;
+            stats.give_up();
+        }
+        // Now nothing is written to the ring any more, and the worker still empties it.
         signal.closed.store(true, Release);
-        let crashed = worker.join().is_err();
+        let crashed = worker.is_some_and(|worker| worker.join().is_err());
         overruns.report(self, true);
         let xruns = stats.xruns.load(Relaxed);
         if xruns > 0 {
             tracing::warn!(xruns, "the audio system reported overloads in this stream");
         }
-        if crashed && !matches!(exit, Exit::Leave(_)) {
-            return Exit::Lost {
-                reason: "the audio worker crashed".into(),
-                at: Utc::now(),
-            };
+        if crashed && matches!(exit, Exit::Ended) {
+            let reason = "the audio worker crashed".to_owned();
+            self.fail(Failure::Lost, reason.clone(), Some(&stats));
+            exit = Exit::Failed(Failure::Lost, reason);
         }
-        exit
+        match exit {
+            Exit::Leave(next) => Some(next),
+            Exit::Ended => Some(Next::Stopped {
+                reason: Some("the audio file has ended".into()),
+                ack: None,
+            }),
+            Exit::Failed(..) => match self.answer(&closing) {
+                Answer::Done(()) => None,
+                Answer::Crashed => Some(self.crashed()),
+                Answer::Leave(next) => Some(next),
+            },
+        }
     }
 
     fn watch(
@@ -414,6 +610,8 @@ impl Supervisor {
         let (mut callbacks, mut last_callback) = (0, opened);
         let mut running = false;
         let mut check_format_at: Option<Instant> = None;
+        // The audio goes on during this call, so a slow driver is no problem here.
+        let mut check: Option<Call<Option<StreamFormat>>> = None;
         loop {
             // The fault first: after the end of a file the number of callbacks is final.
             let fault = stats.fault();
@@ -422,7 +620,7 @@ impl Supervisor {
                 (callbacks, last_callback) = (seen, Instant::now());
                 if !running {
                     running = true;
-                    self.report_running(format);
+                    self.report_running(format, stats.last_callback());
                 }
                 if opened.elapsed() > self.timing.healthy {
                     self.failures = 0;
@@ -435,45 +633,58 @@ impl Supervisor {
                     return Exit::Ended;
                 }
             } else if let Some(fault) = fault {
-                let reason = match fault {
-                    Fault::Invalidated => format!("the format of {name} changed"),
-                    Fault::Failed => format!("{name} reported an error"),
-                    _ => format!("{name} was disconnected"),
+                let (failure, reason) = match fault {
+                    Fault::Invalidated => (
+                        Failure::Invalidated,
+                        format!("the format of {name} changed"),
+                    ),
+                    Fault::Failed => (Failure::Lost, format!("{name} reported an error")),
+                    _ => (Failure::Lost, format!("{name} was disconnected")),
                 };
-                return match fault {
-                    _ if !running => Exit::NeverRan(reason),
-                    Fault::Invalidated => Exit::Invalidated(reason),
-                    _ => Exit::Lost {
-                        reason,
-                        at: Utc::now(),
-                    },
-                };
+                let failure = if running { failure } else { Failure::NeverRan };
+                return Exit::Failed(failure, reason);
             } else if worker.is_finished() {
                 // A file may have ended after the first look at the fault.
                 if stats.fault() == Some(Fault::Ended) {
                     return Exit::Ended;
                 }
-                return Exit::Lost {
-                    reason: "audio processing stopped".into(),
-                    at: Utc::now(),
-                };
+                return Exit::Failed(Failure::Lost, "audio processing stopped".into());
             } else if !lossless && last_callback.elapsed() > self.timing.stall {
-                let reason = format!("{name} sends no audio");
-                if !running {
-                    return Exit::NeverRan(reason);
-                }
-                let silent = TimeDelta::from_std(last_callback.elapsed()).unwrap_or_default();
-                return Exit::Lost {
-                    reason,
-                    at: Utc::now() - silent,
+                let failure = if running {
+                    Failure::Lost
+                } else {
+                    Failure::NeverRan
                 };
+                return Exit::Failed(failure, format!("{name} sends no audio"));
             }
-            if check_format_at.is_some_and(|at| Instant::now() >= at) {
+            if !running {
+                self.check_grace();
+            }
+            if stats.check_format.swap(false, AcqRel) {
+                check_format_at = Some(Instant::now() + self.timing.settle);
+            }
+            if check.is_none() && check_format_at.is_some_and(|at| Instant::now() >= at) {
                 check_format_at = None;
-                // cpal says nothing when only the number of channels changes.
-                let now = self.opener.probe(&self.device);
-                if running && now.is_some_and(|now| now != format) {
-                    return Exit::Invalidated(format!("the format of {name} changed"));
+                // Nothing else tells when only the number of channels changes.
+                let device = self.open_id.clone().unwrap_or_else(|| self.device.clone());
+                let name = self.name.clone();
+                let ask = move |opener: &mut dyn crate::stream::Opener| {
+                    opener.probe(&device, name.as_deref())
+                };
+                check = Some(self.driver.ask(ask));
+            }
+            match check.as_ref().map(Call::poll) {
+                None | Some(Poll::Waiting) => {}
+                Some(Poll::Done(now)) => {
+                    check = None;
+                    if running && now.is_some_and(|now| now != format) {
+                        let reason = format!("the format of {name} changed");
+                        return Exit::Failed(Failure::Invalidated, reason);
+                    }
+                }
+                Some(Poll::Crashed) => {
+                    check = None;
+                    self.replace_driver();
                 }
             }
             overruns.report(self, false);
@@ -497,13 +708,15 @@ impl Supervisor {
         }
     }
 
-    fn report_running(&mut self, format: StreamFormat) {
+    /// `first` is the time of the first audio.
+    fn report_running(&mut self, format: StreamFormat, first: Duration) {
         tracing::info!(
             device = self.display_name(),
             rate = format.sample_rate,
             channels = format.channels,
             "audio input is running"
         );
+        self.reason = None;
         self.publish(CaptureState::Running, None, Some(format));
         if self.last_format.is_some_and(|last| last != format) {
             (self.parts.events)(CaptureEvent::FormatChanged {
@@ -512,12 +725,61 @@ impl Supervisor {
             });
         }
         self.last_format = Some(format);
-        if let Some(outage) = self.outage.take().filter(|outage| outage.reported) {
-            let missed = Utc::now() - outage.since;
+        let Some(outage) = self.outage.take() else {
+            return;
+        };
+        let missed_ms = u64::try_from(outage.length(first).as_millis()).unwrap_or(u64::MAX);
+        if outage.reported {
             (self.parts.events)(CaptureEvent::DeviceRecovered {
                 device_name: self.display_name(),
-                missed_ms: missed.num_milliseconds().max(0) as u64,
+                missed_ms,
             });
+        } else if outage.had_audio && missed_ms > 0 {
+            (self.parts.events)(CaptureEvent::AudioLost {
+                cause: LossCause::Reopened,
+                lost_ms: u32::try_from(missed_ms).unwrap_or(u32::MAX),
+                at: outage.at,
+            });
+        }
+    }
+
+    /// There is no audio now. `stats` belongs to the stream that is over.
+    fn fail(&mut self, failure: Failure, reason: String, stats: Option<&StreamStats>) {
+        tracing::warn!(device = %self.device, %reason, "audio input is not running");
+        let last = stats.map(StreamStats::give_up);
+        if let Some(since) = last
+            && failure != Failure::NeverRan
+        {
+            let silent = clock::steady().saturating_sub(since);
+            self.outage = Some(Outage {
+                since,
+                at: Utc::now() - TimeDelta::from_std(silent).unwrap_or_default(),
+                had_audio: true,
+                reported: false,
+                grace: Instant::now(),
+            });
+        }
+        let had_audio = self.outage.as_ref().is_some_and(|o| o.had_audio);
+        if failure == Failure::Lost || failure == Failure::NeverRan && had_audio {
+            self.report_loss();
+        }
+        self.reason = Some(reason.clone());
+        self.publish(CaptureState::Reconnecting, Some(reason), None);
+    }
+
+    /// A device that does not come up after the start is lost too.
+    fn check_grace(&mut self) {
+        let over = |o: &Outage| !o.reported && !o.had_audio && Instant::now() >= o.grace;
+        if self.outage.as_ref().is_some_and(over) {
+            self.report_loss();
+            let reason = if self.stuck {
+                STUCK.into()
+            } else {
+                self.reason
+                    .clone()
+                    .unwrap_or_else(|| format!("{} sends no audio", self.display_name()))
+            };
+            self.publish(CaptureState::Reconnecting, Some(reason), None);
         }
     }
 
@@ -547,6 +809,7 @@ impl Supervisor {
             device_channels: open.map(|f| f.channels),
             since: None,
             reason,
+            driver_stuck: self.stuck,
         });
         if self.sent.as_ref() != Some(&status) {
             self.sent = Some(status.clone());
@@ -561,25 +824,23 @@ fn acknowledge(ack: Option<SyncSender<()>>) {
     }
 }
 
-/// Turns the counter of the callback into events, at most one per second.
+/// Turns the counter of the callback into events. The supervisor does it and not the worker,
+/// because a full ring often means that the worker does not run.
 struct Overruns {
     stats: Arc<StreamStats>,
-    rate: u64,
-    /// Lost frames that the meters know.
+    rate: u32,
+    /// Lost frames that were seen.
     counted: u64,
-    /// Lost frames that an event told.
-    told: u64,
-    last_event: Option<Instant>,
+    sum: LossSum,
 }
 
 impl Overruns {
-    fn new(format: StreamFormat, stats: Arc<StreamStats>) -> Self {
+    fn new(format: StreamFormat, stats: Arc<StreamStats>, every: Duration) -> Self {
         Self {
             stats,
-            rate: u64::from(format.sample_rate),
+            rate: format.sample_rate,
             counted: 0,
-            told: 0,
-            last_event: None,
+            sum: LossSum::new(LossCause::Overrun, every),
         }
     }
 
@@ -587,19 +848,13 @@ impl Overruns {
         let lost = self.stats.frames_dropped.load(Relaxed);
         if lost > self.counted {
             supervisor.parts.meters.add_lost_frames(lost - self.counted);
+            // The difference of two totals, so that nothing is lost by rounding.
+            let new = micros(lost, self.rate) - micros(self.counted, self.rate);
+            let length = TimeDelta::microseconds(i64::try_from(new).unwrap_or(0));
+            self.sum.add(new, Utc::now() - length);
             self.counted = lost;
         }
-        let due = self
-            .last_event
-            .is_none_or(|at| at.elapsed() >= supervisor.timing.overrun_report);
-        if lost > self.told && (due || last) {
-            let lost_ms = ((lost - self.told) * 1000).div_ceil(self.rate);
-            self.told = lost;
-            self.last_event = Some(Instant::now());
-            (supervisor.parts.events)(CaptureEvent::Overrun {
-                lost_ms: u32::try_from(lost_ms).unwrap_or(u32::MAX),
-            });
-        }
+        self.sum.report(&supervisor.parts.events, last);
     }
 }
 
@@ -609,7 +864,7 @@ mod tests {
     use crate::{
         AudioCapture,
         ring::{RtSink, rt_ring},
-        stream::OpenError,
+        stream::{OpenError, Opener},
         test_util::channel,
     };
     use opencomm_core::{
@@ -632,6 +887,31 @@ mod tests {
         closed: Receiver<()>,
     }
 
+    /// Something that hangs until the test lets it go.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<Mutex<()>>);
+
+    impl Gate {
+        fn shut(&self) -> std::sync::MutexGuard<'_, ()> {
+            self.0.lock().unwrap()
+        }
+
+        fn pass(&self) {
+            drop(self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+    }
+
+    struct FakeGuard {
+        close: Gate,
+        _closed: Sender<()>,
+    }
+
+    impl Drop for FakeGuard {
+        fn drop(&mut self) {
+            self.close.pass();
+        }
+    }
+
     impl FakeStream {
         fn play(&mut self, frames: usize) {
             self.sink.push(&vec![0.25f32; frames * 2], |s| s);
@@ -645,10 +925,16 @@ mod tests {
         opened: Arc<Mutex<Vec<FakeStream>>>,
         attempts: Arc<Mutex<Vec<(String, Instant)>>>,
         probed: Arc<Mutex<Option<StreamFormat>>>,
+        names: Arc<Mutex<Vec<Option<String>>>>,
+        /// The id that the device has now. Without one it is made from the request.
+        id: Arc<Mutex<Option<String>>>,
+        opening: Gate,
+        closing: Gate,
     }
 
     impl Opener for FakeOpener {
-        fn open(&mut self, device: &str) -> Result<OpenStream, OpenError> {
+        fn open(&mut self, device: &str, name: Option<&str>) -> Result<OpenStream, OpenError> {
+            self.names.lock().unwrap().push(name.map(str::to_owned));
             self.attempts
                 .lock()
                 .unwrap()
@@ -659,8 +945,14 @@ mod tests {
                 .unwrap()
                 .pop()
                 .ok_or_else(|| OpenError::NotFound(device.into()))?;
+            self.opening.pass();
             let (sink, reader, stats) = rt_ring(format.channels, 4_800);
-            let (guard, closed) = mpsc::channel::<()>();
+            let (_closed, closed) = mpsc::channel::<()>();
+            let guard = FakeGuard {
+                close: self.closing.clone(),
+                _closed,
+            };
+            let id = self.id.lock().unwrap().clone();
             self.opened.lock().unwrap().push(FakeStream {
                 sink,
                 stats: stats.clone(),
@@ -668,8 +960,8 @@ mod tests {
             });
             Ok(OpenStream {
                 format,
-                id: format!("fake:{device}"),
-                name: device.into(),
+                id: id.unwrap_or_else(|| format!("fake:{device}")),
+                name: name.unwrap_or(device).into(),
                 started_at: Utc::now(),
                 reader,
                 stats,
@@ -678,7 +970,7 @@ mod tests {
             })
         }
 
-        fn probe(&mut self, _device: &str) -> Option<StreamFormat> {
+        fn probe(&mut self, _device: &str, _name: Option<&str>) -> Option<StreamFormat> {
             *self.probed.lock().unwrap()
         }
     }
@@ -714,8 +1006,11 @@ mod tests {
                 stall: ms(1000),
                 healthy: Duration::from_secs(60),
                 settle: ms(10),
-                overrun_report: ms(200),
+                loss_report: ms(200),
                 poll: ms(5),
+                grace: ms(1500),
+                driver: ms(400),
+                close: ms(300),
             },
         );
         Rig {
@@ -735,6 +1030,7 @@ mod tests {
         fn start(&self, device: &str, channels: &[u16]) {
             self.capture.start(CaptureRequest {
                 device: device.into(),
+                device_name: None,
                 channels: channels.iter().map(|&n| channel(n)).collect(),
             });
         }
@@ -747,6 +1043,25 @@ mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
             panic!("no stream was opened");
+        }
+
+        /// The driver closed the stream. Its loss is told before that.
+        fn is_closed(&self, stream: &FakeStream) -> bool {
+            let end = stream.closed.recv_timeout(Duration::from_secs(5));
+            end == Err(RecvTimeoutError::Disconnected)
+        }
+
+        /// Waits for a state that `wanted` accepts and returns all events before it too.
+        fn until(&self, wanted: impl Fn(&CaptureStatus) -> bool) -> Vec<CaptureEvent> {
+            let mut events = vec![];
+            loop {
+                let event = self.event();
+                let done = matches!(&event, CaptureEvent::State(status) if wanted(status));
+                events.push(event);
+                if done {
+                    return events;
+                }
+            }
         }
 
         fn event(&self) -> CaptureEvent {
@@ -842,15 +1157,13 @@ mod tests {
         let waiting = rig.state();
         assert_eq!(waiting.state, CaptureState::Reconnecting);
         assert_eq!(waiting.sample_rate_hz, None);
-        assert_eq!(rig.meters.channels(), 0);
-        assert_eq!(
-            stream.closed.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
-        );
+        assert!(rig.is_closed(&stream));
         assert_eq!(
             rig.state().reason.as_deref(),
             Some("Dante Virtual Soundcard is not available")
         );
+        // The old stream ended completely before the next attempt.
+        assert_eq!(rig.meters.channels(), 0);
 
         rig.device_is_there();
         let mut again = rig.stream();
@@ -895,6 +1208,11 @@ mod tests {
                 channels: 2
             }
         );
+        // The time without audio is told even though the device was never lost.
+        assert!(matches!(
+            rig.event(),
+            CaptureEvent::AudioLost { cause: LossCause::Reopened, lost_ms, .. } if lost_ms >= 40
+        ));
         // Now it changes again and does not come back.
         stream.stats.set_fault(Fault::Invalidated);
         assert_eq!(rig.state().state, CaptureState::Reconnecting);
@@ -1052,7 +1370,11 @@ mod tests {
         let mut total = 0;
         while total < 10_000 {
             match rig.event() {
-                CaptureEvent::Overrun { lost_ms } => total += lost_ms,
+                CaptureEvent::AudioLost {
+                    cause: LossCause::Overrun,
+                    lost_ms,
+                    ..
+                } => total += lost_ms,
                 other => panic!("{other:?}"),
             }
         }
@@ -1071,11 +1393,271 @@ mod tests {
         assert!((160_000..160_100).contains(&lost), "{lost}");
     }
 
+    fn lost_devices(events: &[CaptureEvent]) -> usize {
+        let lost = |e: &&CaptureEvent| matches!(e, CaptureEvent::DeviceLost { .. });
+        events.iter().filter(lost).count()
+    }
+
+    #[test]
+    fn a_loss_is_told_before_a_driver_that_hangs_in_close() {
+        let rig = rig();
+        let mut stream = rig.running();
+        let closing = rig.opener.closing.clone();
+        let hang = closing.shut();
+        rig.device_is_there();
+        let before = Instant::now();
+        stream.stats.set_fault(Fault::Disconnected);
+        assert!(matches!(rig.event(), CaptureEvent::DeviceLost { .. }));
+        assert!(!rig.state().driver_stuck);
+        assert!(before.elapsed() < Duration::from_millis(300));
+
+        let stuck = rig.state();
+        assert_eq!(stuck.state, CaptureState::Reconnecting);
+        assert!(stuck.driver_stuck);
+        assert_eq!(stuck.reason.as_deref(), Some(STUCK));
+        assert_eq!(rig.capture.status(), stuck);
+        // Audio that still comes is not counted beside the outage.
+        stream.play(480);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(rig.opener.attempts.lock().unwrap().len(), 1);
+
+        drop(hang);
+        let after = rig.state();
+        assert!(!after.driver_stuck);
+        assert_eq!(after.state, CaptureState::Reconnecting);
+        rig.stream().play(480);
+        let events = rig.until(|s| s.state == CaptureState::Running);
+        assert_eq!(lost_devices(&events), 0);
+        assert!(matches!(
+            rig.event(),
+            CaptureEvent::DeviceRecovered { missed_ms, .. } if missed_ms >= 600
+        ));
+    }
+
+    #[test]
+    fn a_driver_that_hangs_in_open_blocks_neither_stop_nor_another_device() {
+        let rig = rig();
+        let opening = rig.opener.opening.clone();
+        let hang = opening.shut();
+        rig.device_is_there();
+        rig.start(DVS, &[1]);
+        let events = rig.until(|s| s.driver_stuck);
+        assert_eq!(lost_devices(&events), 1);
+
+        let before = Instant::now();
+        rig.capture.stop();
+        assert!(before.elapsed() < Duration::from_millis(200));
+        let stopped = rig.state();
+        assert_eq!(stopped.state, CaptureState::Stopped);
+        assert!(stopped.driver_stuck);
+
+        // The same device waits for the first call; it is not opened a second time.
+        rig.device_is_there();
+        rig.start(DVS, &[1]);
+        rig.until(|s| s.driver_stuck && s.state == CaptureState::Reconnecting);
+        assert_eq!(rig.opener.attempts.lock().unwrap().len(), 1);
+
+        // Another one has a driver thread of its own.
+        rig.start("USB", &[1]);
+        for _ in 0..200 {
+            if rig.opener.attempts.lock().unwrap().len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rig.opener.attempts.lock().unwrap()[1].0, "USB");
+        drop(hang);
+        rig.capture.stop();
+        assert_eq!(rig.capture.status().state, CaptureState::Stopped);
+        // Streams that opened too late are closed again.
+        thread::sleep(Duration::from_millis(100));
+        for stream in rig.opener.opened.lock().unwrap().iter() {
+            assert!(rig.is_closed(stream));
+        }
+    }
+
+    #[test]
+    fn stop_leaves_a_driver_that_hangs_in_close() {
+        let rig = rig();
+        let _stream = rig.running();
+        let closing = rig.opener.closing.clone();
+        let hang = closing.shut();
+        let before = Instant::now();
+        rig.capture.stop();
+        assert!(before.elapsed() < Duration::from_secs(1));
+        let stopped = rig.state();
+        assert_eq!(stopped.state, CaptureState::Stopped);
+        assert!(stopped.driver_stuck);
+        assert!(matches!(
+            rig.frames().last(),
+            Some(FrameMessage::StreamEnded { .. })
+        ));
+        drop(hang);
+        let free = rig.state();
+        assert_eq!(free.state, CaptureState::Stopped);
+        assert!(!free.driver_stuck);
+    }
+
+    #[test]
+    fn a_device_that_never_came_is_lost_after_the_grace_time() {
+        let rig = rig();
+        let before = Instant::now();
+        rig.start(DVS, &[1]);
+        let lost = loop {
+            if let CaptureEvent::DeviceLost { device_name } = rig.event() {
+                break device_name;
+            }
+        };
+        assert_eq!(lost, DVS);
+        let waited = before.elapsed();
+        assert!(waited >= Duration::from_millis(1500), "{waited:?}");
+        assert!(waited < Duration::from_millis(2500), "{waited:?}");
+        rig.device_is_there();
+        rig.stream().play(480);
+        let events = rig.until(|s| s.state == CaptureState::Running);
+        assert_eq!(lost_devices(&events), 0);
+        assert!(matches!(
+            rig.event(),
+            CaptureEvent::DeviceRecovered { missed_ms, .. } if missed_ms >= 1500
+        ));
+    }
+
+    #[test]
+    fn a_device_that_comes_back_with_another_id_is_the_same_device() {
+        let rig = rig();
+        let id = |id: &str| *rig.opener.id.lock().unwrap() = Some(id.into());
+        let start = |device: &str| {
+            rig.capture.start(CaptureRequest {
+                device: device.into(),
+                device_name: Some("Rio".into()),
+                channels: vec![channel(1)],
+            });
+        };
+        id("port-1");
+        rig.device_is_there();
+        start("port-1");
+        let mut stream = rig.stream();
+        stream.play(480);
+        rig.until(|s| s.state == CaptureState::Running);
+        stream.stats.set_fault(Fault::Disconnected);
+        assert!(matches!(rig.event(), CaptureEvent::DeviceLost { .. }));
+
+        id("port-2");
+        rig.device_is_there();
+        let mut stream = rig.stream();
+        stream.play(480);
+        let running = rig.until(|s| s.state == CaptureState::Running);
+        let Some(CaptureEvent::State(running)) = running.last() else {
+            panic!("{running:?}");
+        };
+        assert_eq!(running.device.as_deref(), Some("port-2"));
+        assert_eq!(running.device_name.as_deref(), Some("Rio"));
+        let names = rig.opener.names.lock().unwrap().clone();
+        assert!(names.iter().all(|name| name.as_deref() == Some("Rio")));
+
+        // The configuration follows, and later somebody asks with the old id: no restart.
+        let attempts = rig.opener.attempts.lock().unwrap().len();
+        start("port-2");
+        start("port-1");
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(rig.opener.attempts.lock().unwrap().len(), attempts);
+        assert_eq!(rig.capture.status().state, CaptureState::Running);
+    }
+
+    #[test]
+    fn a_new_channel_count_is_noticed_without_a_new_device() {
+        let rig = rig();
+        let stream = rig.running();
+        let wider = StreamFormat {
+            channels: 8,
+            ..FORMAT
+        };
+        *rig.opener.probed.lock().unwrap() = Some(wider);
+        rig.opener.queue.lock().unwrap().push(wider);
+        stream.stats.check_format.store(true, Release);
+        assert_eq!(rig.state().state, CaptureState::Reconnecting);
+        rig.stream().play(480);
+        assert_eq!(rig.state().device_channels, Some(8));
+    }
+
+    #[test]
+    fn a_reopened_stream_tells_the_real_gap() {
+        let rig = rig();
+        let mut stream = rig.running();
+        stream.play(480);
+        let (last, wall) = (Instant::now(), Utc::now());
+        thread::sleep(Duration::from_millis(150));
+        rig.device_is_there();
+        stream.stats.set_fault(Fault::Invalidated);
+        let mut again = rig.stream();
+        again.play(480);
+        let gap = last.elapsed().as_millis() as i64;
+        rig.until(|s| s.state == CaptureState::Running);
+        let CaptureEvent::AudioLost { cause, lost_ms, at } = rig.event() else {
+            panic!("no event for the gap");
+        };
+        assert_eq!(cause, LossCause::Reopened);
+        assert!((i64::from(lost_ms) - gap).abs() <= 20, "{lost_ms}, {gap}");
+        assert!((at - wall).abs() < TimeDelta::milliseconds(20));
+        // One event for one gap, and none for a stop by the user.
+        rig.capture.stop();
+        assert_eq!(rig.state().state, CaptureState::Stopped);
+        assert!(rig.events.try_recv().is_err());
+    }
+
+    /// The controller starts the capture again when it sees `Stopped`.
+    #[test]
+    fn a_crash_of_the_supervisor_is_told_and_the_next_start_works() {
+        struct Fails;
+        impl Opener for Fails {
+            fn open(&mut self, _: &str, _: Option<&str>) -> Result<OpenStream, OpenError> {
+                Err(OpenError::Failed("harmless".into()))
+            }
+        }
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let (tx, events) = mpsc::channel();
+        let (sink, _frames) = frame_channel(10);
+        let capture = AudioCapture::with_opener(
+            // The supervisor itself calls this.
+            Arc::new(move || {
+                assert!(!first.swap(false, Relaxed), "test panic in the supervisor");
+                Box::new(Fails)
+            }),
+            CaptureParts {
+                sink: Arc::new(sink),
+                meters: Arc::default(),
+                events: Arc::new(move |event| {
+                    let _ = tx.send(event);
+                }),
+                thread_init: Arc::new(|| {}),
+            },
+            Timing::default(),
+        );
+        let request = CaptureRequest {
+            device: "x".into(),
+            device_name: None,
+            channels: vec![],
+        };
+        let wait_for = |wanted: &dyn Fn(&CaptureStatus) -> bool| {
+            while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+                if matches!(&event, CaptureEvent::State(status) if wanted(status)) {
+                    return;
+                }
+            }
+            panic!("the state did not come");
+        };
+        capture.start(request.clone());
+        wait_for(&|status| status.state == CaptureState::Stopped && status.reason.is_some());
+        thread::sleep(Duration::from_millis(50));
+        capture.start(request);
+        wait_for(&|status| status.reason.as_deref() == Some("harmless"));
+    }
+
     #[test]
     fn a_crash_in_the_driver_does_not_take_the_app_down() {
         struct Crash(bool);
         impl Opener for Crash {
-            fn open(&mut self, _: &str) -> Result<OpenStream, OpenError> {
+            fn open(&mut self, _: &str, _: Option<&str>) -> Result<OpenStream, OpenError> {
                 assert!(!self.0, "test panic in open");
                 Err(OpenError::Failed("harmless".into()))
             }
@@ -1097,6 +1679,7 @@ mod tests {
         );
         let request = CaptureRequest {
             device: "x".into(),
+            device_name: None,
             channels: vec![],
         };
         let next = || match events.recv_timeout(Duration::from_secs(5)) {

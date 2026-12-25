@@ -1,10 +1,16 @@
 //! Alert tones on exactly the output that the user chose. Never the system default output, which
 //! may feed the PA.
 
-use cpal::{
-    BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
-};
+// On macOS cpal writes the physical format of an output while it opens it, so the crate does not even
+// depend on cpal there.
+#[cfg(target_os = "macos")]
+#[path = "alert/coreaudio.rs"]
+mod device;
+#[cfg(not(target_os = "macos"))]
+#[path = "alert/cpal.rs"]
+mod device;
+
+use device::DeviceOutput;
 use opencomm_core::{
     api::ApiError,
     events::AlertLevel,
@@ -109,7 +115,7 @@ pub struct AlertPlayer {
 impl AlertPlayer {
     /// When the thread cannot start, every tone reports an error.
     pub fn spawn(devices: Arc<dyn AudioDevices>) -> Self {
-        Self::with_output(devices, CpalOutput)
+        Self::with_output(devices, DeviceOutput)
     }
 
     fn with_output(devices: Arc<dyn AudioDevices>, output: impl Output) -> Self {
@@ -221,7 +227,7 @@ fn play_one(
     Ok(())
 }
 
-// ---------- cpal ----------
+// ---------- rendering ----------
 
 #[derive(Default)]
 struct Shared {
@@ -252,7 +258,8 @@ impl Renderer {
         }
     }
 
-    fn fill<T: SizedSample + FromSample<f32>>(&mut self, data: &mut [T]) {
+    /// `convert` makes a sample of the device from one between -1.0 and 1.0.
+    fn fill<T>(&mut self, data: &mut [T], convert: impl Fn(f32) -> T) {
         let stop = self.shared.stop.load(Relaxed);
         for frame in data.chunks_mut(self.channels) {
             let sample = self.tone.get(self.position).copied().unwrap_or(0.0) * self.gain;
@@ -262,96 +269,13 @@ impl Renderer {
             }
             // The first two channels only: the others of an interface may go anywhere.
             for (index, out) in frame.iter_mut().enumerate() {
-                *out = T::from_sample(if index < 2 { sample } else { 0.0 });
+                *out = convert(if index < 2 { sample } else { 0.0 });
             }
         }
         if self.position >= self.tone.len() || self.gain == 0.0 {
             self.shared.finished.store(true, Relaxed);
         }
     }
-}
-
-struct CpalOutput;
-
-struct CpalPlaying {
-    shared: Arc<Shared>,
-    duration: Duration,
-    _stream: cpal::Stream,
-}
-
-impl Playing for CpalPlaying {
-    fn duration(&self) -> Duration {
-        self.duration
-    }
-    fn is_finished(&self) -> bool {
-        self.shared.finished.load(Relaxed)
-    }
-    fn has_failed(&self) -> bool {
-        self.shared.failed.load(Relaxed)
-    }
-    fn stop(&self) {
-        self.shared.stop.store(true, Relaxed);
-    }
-}
-
-impl Output for CpalOutput {
-    fn open(&self, device_id: &str, tone: &AlertTone) -> Result<Box<dyn Playing>, String> {
-        let id: cpal::DeviceId = device_id
-            .parse()
-            .map_err(|error| format!("invalid device id: {error}"))?;
-        // `device_by_id` pins the stream. `default_output_device` would follow the system default.
-        let device = cpal::default_host()
-            .device_by_id(&id)
-            .ok_or("the device is gone")?;
-        // The current configuration: cpal would write any other sample rate to the hardware.
-        let supported = device.default_output_config().map_err(|e| e.to_string())?;
-        let config = StreamConfig {
-            buffer_size: BufferSize::Default,
-            ..supported.config()
-        };
-        macro_rules! start_as {
-            ($($format:ident => $sample:ty),*) => {
-                match supported.sample_format() {
-                    $(SampleFormat::$format => start::<$sample>(&device, config, tone),)*
-                    other => return Err(format!("sample format {other} is not supported")),
-                }
-            };
-        }
-        let playing = start_as!(
-            F32 => f32, F64 => f64, I8 => i8, I16 => i16, I24 => cpal::I24, I32 => i32,
-            U8 => u8, U16 => u16, U32 => u32
-        );
-        Ok(Box::new(playing.map_err(|error| error.to_string())?))
-    }
-}
-
-fn start<T: SizedSample + FromSample<f32>>(
-    device: &cpal::Device,
-    config: StreamConfig,
-    tone: &AlertTone,
-) -> Result<CpalPlaying, cpal::Error> {
-    let samples = synthesize(tone.level, config.sample_rate, tone.volume);
-    let duration = Duration::from_secs_f64(samples.len() as f64 / f64::from(config.sample_rate));
-    let shared = Arc::new(Shared::default());
-    let mut renderer = Renderer::new(samples, config.sample_rate, config.channels, shared.clone());
-    let errors = shared.clone();
-    let stream = device.build_output_stream(
-        config,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| renderer.fill(data),
-        move |error| {
-            use cpal::ErrorKind::{RealtimeDenied, Xrun};
-            if !matches!(error.kind(), Xrun | RealtimeDenied) {
-                errors.failed.store(true, Relaxed);
-            }
-        },
-        Some(Duration::from_secs(1)),
-    )?;
-    stream.play()?;
-    Ok(CpalPlaying {
-        shared,
-        duration,
-        _stream: stream,
-    })
 }
 
 #[cfg(test)]
@@ -432,10 +356,10 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let mut renderer = Renderer::new(vec![0.5; 10], 48_000, 4, shared.clone());
         let mut data = [9.0f32; 32];
-        renderer.fill(&mut data);
+        renderer.fill(&mut data, |s| s);
         assert!(data.chunks(4).all(|frame| frame == [0.5, 0.5, 0.0, 0.0]));
         assert!(!shared.finished.load(Relaxed));
-        renderer.fill(&mut data);
+        renderer.fill(&mut data, |s| s);
         assert!(shared.finished.load(Relaxed));
         assert_eq!(data[8..], [0.0; 24]);
     }
@@ -446,7 +370,7 @@ mod tests {
         let mut renderer = Renderer::new(vec![0.5; 48_000], 48_000, 1, shared.clone());
         shared.stop.store(true, Relaxed);
         let mut data = [0.0f32; 480];
-        renderer.fill(&mut data);
+        renderer.fill(&mut data, |s| s);
         assert!(shared.finished.load(Relaxed));
         assert_eq!((data[0], data[479]), (0.5, 0.0));
         assert!(data.windows(2).all(|w| w[0] - w[1] < 0.01 && w[0] >= w[1]));
@@ -711,7 +635,7 @@ mod tests {
         }
     }
 
-    /// `OPENCOMM_TEST_ALERT_DEVICE` is a cpal device id, for example `alsa:default`.
+    /// `OPENCOMM_TEST_ALERT_DEVICE` is a device id, for example `alsa:default`.
     #[test]
     fn plays_on_a_real_device() {
         let Ok(id) = std::env::var("OPENCOMM_TEST_ALERT_DEVICE") else {

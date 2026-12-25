@@ -22,6 +22,9 @@ pub struct Primary {
     /// For `AgentServer::spawn`. `None` when the socket path is too long or cannot be used; the
     /// reason was logged.
     pub listener: Option<UnixListener>,
+    /// Why `listener` is `None`. The caller logs it again after the log file is open, and passes it
+    /// on to the controller as `ProblemKind::Socket`.
+    pub socket_error: Option<String>,
     socket: Option<PathBuf>,
     // Fields are dropped after `Drop::drop`, so the socket is deleted while the lock is still held.
     _lock: File,
@@ -60,16 +63,23 @@ pub fn acquire(paths: &AppPaths) -> io::Result<Instance> {
     let bound = paths
         .socket_file()
         .map_err(io::Error::other)
-        .and_then(|socket| Ok((bind(&socket)?, socket)));
-    let (listener, socket) = match bound {
-        Ok((listener, socket)) => (Some(listener), Some(socket)),
+        .and_then(|socket| match bind(&socket) {
+            Ok(listener) => Ok((listener, socket)),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", socket.display()),
+            )),
+        });
+    let (listener, socket, socket_error) = match bound {
+        Ok((listener, socket)) => (Some(listener), Some(socket), None),
         Err(error) => {
             tracing::error!("no control socket, so the command line cannot reach the app: {error}");
-            (None, None)
+            (None, None, Some(error.to_string()))
         }
     };
     Ok(Instance::Primary(Primary {
         listener,
+        socket_error,
         socket,
         _lock: lock,
     }))
@@ -160,7 +170,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::under(&dir.path().join("x".repeat(100)));
         paths.create().unwrap();
-        assert!(primary(&paths).listener.is_none());
+        let primary = primary(&paths);
+        assert!(primary.listener.is_none());
+        assert!(primary.socket_error.is_some());
+    }
+
+    #[test]
+    fn the_reason_for_a_missing_socket_is_returned() {
+        let (_dir, paths) = home();
+        assert_eq!(primary(&paths).socket_error, None);
+
+        // A folder in the place of the socket can neither be deleted as a file nor bound.
+        let socket = paths.socket_file().unwrap();
+        std::fs::create_dir(&socket).unwrap();
+        let primary = primary(&paths);
+        assert!(primary.listener.is_none());
+        let error = primary.socket_error.as_deref().unwrap();
+        assert!(error.contains(&socket.display().to_string()), "{error}");
+        drop(primary);
+        assert!(socket.is_dir());
     }
 
     #[test]

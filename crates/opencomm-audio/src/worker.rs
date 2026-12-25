@@ -1,6 +1,8 @@
 //! Drains the ring: meters for every device channel, 16 kHz mono blocks for the selected ones.
 
 use crate::{
+    clock,
+    loss::{LossSum, micros},
     meter::MeterBank,
     resample::{Filter, Resampler},
     ring::{Read, RingReader},
@@ -9,9 +11,10 @@ use crate::{
 use chrono::{DateTime, TimeDelta, Utc};
 use opencomm_core::{
     SAMPLE_RATE_HZ,
+    events::{CaptureEvent, EventSink},
     frames::{AudioBlock, Delivery, FrameMessage, FrameSink, StreamId},
     levels::Meters,
-    model::ChannelIndex,
+    model::{ChannelIndex, LossCause},
 };
 use std::{
     sync::{
@@ -25,11 +28,17 @@ use std::{
 /// Steps of 10 ms give smooth meters and few wake-ups.
 const STEPS_PER_SECOND: u32 = 100;
 const POLL: Duration = Duration::from_millis(5);
+/// A stream whose first audio comes later than this started later than it says.
+const LATE_START: TimeDelta = TimeDelta::milliseconds(100);
+/// The system time was set, and did not just follow the time service in small steps.
+const CLOCK_STEP: TimeDelta = TimeDelta::milliseconds(100);
+/// In this time some block passes without waiting, so the least delay shows the drift alone.
+const DRIFT_WINDOW: Duration = Duration::from_secs(10);
+/// Correction for one window: 500 ppm, more than any two clocks differ. Less than one block, so
+/// that times never run backwards.
+const DRIFT_STEP: TimeDelta = TimeDelta::milliseconds(5);
 /// Longer than the ring, so that a backlog never looks like a wrong clock.
-const MAX_BEHIND: TimeDelta = TimeDelta::seconds(3);
-const MAX_AHEAD: TimeDelta = TimeDelta::seconds(1);
-/// A pause of this length means that audio is missing, and not that the clocks drift.
-const PAUSE: TimeDelta = TimeDelta::seconds(2);
+const NOT_DRIFT: TimeDelta = TimeDelta::seconds(3);
 const SILENCE_WARNING_S: u64 = 10;
 
 /// Transcribed channels. A change needs no restart: the worker looks at it before each block.
@@ -67,6 +76,19 @@ pub struct WorkerParts {
     pub sink: Arc<dyn FrameSink>,
     pub meters: Arc<Meters>,
     pub signal: Arc<WorkerSignal>,
+    pub events: EventSink<CaptureEvent>,
+    /// The least time between two events about the same kind of loss.
+    pub loss_report: Duration,
+}
+
+/// Compares the audio with the clocks.
+#[derive(Default)]
+struct ClockWatch {
+    /// The system time at zero of the steady clock.
+    zero: Option<DateTime<Utc>>,
+    window_ends: Duration,
+    /// The least delay between the audio and the system time in this window.
+    least: Option<TimeDelta>,
 }
 
 pub struct Worker {
@@ -79,7 +101,12 @@ pub struct Worker {
     delivered: Vec<u64>,
     /// Device frames since the start of the stream, lost ones included.
     frames: u64,
-    last_audio_at: DateTime<Utc>,
+    clock: ClockWatch,
+    /// For each device channel, 16 kHz samples that the engine refused and no event told.
+    refused: Vec<u64>,
+    refused_at: Option<DateTime<Utc>>,
+    busy: LossSum,
+    paused: LossSum,
     silent_frames: u64,
     announced: bool,
 }
@@ -98,7 +125,11 @@ impl Worker {
             selected: Arc::default(),
             delivered: vec![0; usize::from(channels)],
             frames: 0,
-            last_audio_at: parts.started_at,
+            clock: ClockWatch::default(),
+            refused: vec![0; usize::from(channels)],
+            refused_at: None,
+            busy: LossSum::new(LossCause::EngineBusy, parts.loss_report),
+            paused: LossSum::new(LossCause::Paused, parts.loss_report),
             silent_frames: 0,
             announced: false,
             parts,
@@ -106,7 +137,12 @@ impl Worker {
     }
 
     /// Runs until the source is gone and the ring is empty, or until it is told to quit.
-    pub fn run(mut self, mut reader: RingReader) {
+    pub fn run(mut self, reader: RingReader) {
+        self.drain(reader);
+        self.report_losses(true);
+    }
+
+    fn drain(&mut self, mut reader: RingReader) {
         self.announced = true;
         self.parts.meters.begin(self.parts.format.channels);
         self.parts.sink.deliver(FrameMessage::StreamStarted {
@@ -118,6 +154,7 @@ impl Worker {
         let mut buf = vec![0f32; step * channels];
         let mut filled = 0;
         while !self.parts.signal.quit.load(Relaxed) {
+            self.report_losses(false);
             // Before the read, so that nothing written before the close is missed.
             let closed = self.parts.signal.closed.load(Acquire);
             match reader.read(&mut buf[filled..]) {
@@ -128,9 +165,15 @@ impl Worker {
                         filled = 0;
                     }
                 }
-                Read::Gap(lost) => {
+                Read::Gap { lost, paused } => {
                     self.process(&buf[..filled]);
                     filled = 0;
+                    if paused > 0 {
+                        let missing = micros(paused, self.parts.format.sample_rate);
+                        let at = self.parts.started_at + sample_time(self.position());
+                        tracing::info!(missing_ms = missing / 1000, "audio input was paused");
+                        self.paused.add(missing, at);
+                    }
                     self.skip(lost);
                 }
                 Read::Empty if !closed => thread::sleep(POLL),
@@ -147,7 +190,8 @@ impl Worker {
             return;
         }
         if !self.parts.lossless {
-            self.follow_clock(Utc::now());
+            let frames = interleaved.len() as u64 / u64::from(self.parts.format.channels);
+            self.follow_clock(Utc::now(), clock::steady(), frames);
         }
         self.follow_selection();
         self.bank.process(interleaved);
@@ -173,8 +217,15 @@ impl Worker {
                 samples: lane.out.as_slice().into(),
             };
             lane.out.clear();
-            if deliver(&self.parts, block) == Delivery::Accepted {
-                self.delivered[index] = lane.position;
+            let (samples, captured_at) = (block.samples.len() as u64, block.captured_at);
+            match deliver(&self.parts, block) {
+                Delivery::Accepted => self.delivered[index] = lane.position,
+                Delivery::Full if !self.parts.lossless => {
+                    self.refused[index] += samples;
+                    self.refused_at.get_or_insert(captured_at);
+                }
+                // A file that was stopped, or an engine that is gone.
+                Delivery::Full | Delivery::Closed => {}
             }
         }
         self.frames += (interleaved.len() / channels) as u64;
@@ -225,25 +276,52 @@ impl Worker {
         self.selected = wanted;
     }
 
-    /// Keeps `captured_at` close to the system clock.
-    fn follow_clock(&mut self, now: DateTime<Utc>) {
-        let rate = u128::from(self.parts.format.sample_rate);
-        let elapsed = (u128::from(self.frames) * 1_000_000 / rate) as i64;
-        let behind = now - (self.parts.started_at + TimeDelta::microseconds(elapsed));
-        if behind > MAX_BEHIND && now - self.last_audio_at > PAUSE {
-            // The computer slept, or the device paused.
-            let missing = behind.num_milliseconds().max(0) as u64
-                * u64::from(self.parts.format.sample_rate)
-                / 1000;
-            tracing::info!(
-                missing_ms = behind.num_milliseconds(),
-                "audio input was paused"
-            );
-            self.skip(missing);
-        } else if behind > MAX_BEHIND || behind < -MAX_AHEAD {
-            self.parts.started_at += behind;
+    /// Audio is lost for all channels together, so the channel that lost most tells how much.
+    fn report_losses(&mut self, last: bool) {
+        self.paused.report(&self.parts.events, last);
+        if self.refused_at.is_some() && (last || self.busy.is_due()) {
+            let most = self.refused.iter().copied().max().unwrap_or_default();
+            self.refused.fill(0);
+            if let Some(at) = self.refused_at.take() {
+                self.busy.add(micros(most, SAMPLE_RATE_HZ), at);
+            }
         }
-        self.last_audio_at = now;
+        self.busy.report(&self.parts.events, last);
+    }
+
+    /// Keeps `captured_at` close to the system time. Never touches the positions: missing audio is
+    /// found in the callback, and a clock says nothing about it. `frames` were just read.
+    fn follow_clock(&mut self, now: DateTime<Utc>, steady: Duration, frames: u64) {
+        let zero = now - TimeDelta::from_std(steady).unwrap_or_default();
+        let known = self.clock.zero.replace(zero);
+        if let Some(known) = known
+            && (zero - known).abs() > CLOCK_STEP
+        {
+            // Somebody set the clock. Later messages follow the new time.
+            self.parts.started_at += zero - known;
+            self.clock.least = None;
+            self.clock.window_ends = steady + DRIFT_WINDOW;
+        }
+        let elapsed = micros(self.frames + frames, self.parts.format.sample_rate);
+        let behind = now - (self.parts.started_at + TimeDelta::microseconds(elapsed as i64));
+        if known.is_none() {
+            self.clock.window_ends = steady + DRIFT_WINDOW;
+            if behind > LATE_START {
+                self.parts.started_at += behind;
+                return;
+            }
+        }
+        let least = self.clock.least.map_or(behind, |least| least.min(behind));
+        self.clock.least = Some(least);
+        if steady >= self.clock.window_ends {
+            self.parts.started_at += if least.abs() > NOT_DRIFT {
+                least
+            } else {
+                least.clamp(-DRIFT_STEP, DRIFT_STEP)
+            };
+            self.clock.least = None;
+            self.clock.window_ends = steady + DRIFT_WINDOW;
+        }
     }
 
     /// A real input is never exactly zero, and macOS sends zeros when access is denied.
@@ -323,6 +401,8 @@ mod tests {
             sink: Arc::new(sink),
             meters: Arc::new(Meters::new()),
             signal: Arc::default(),
+            events: Arc::new(|_| {}),
+            loss_report: Duration::from_secs(1),
         })
         .unwrap();
         (worker, selection, receiver)
@@ -406,27 +486,143 @@ mod tests {
         );
     }
 
+    /// Collects `(cause, lost_ms, at)`.
+    fn losses(worker: &mut Worker) -> std::sync::mpsc::Receiver<(LossCause, u32, DateTime<Utc>)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        worker.parts.events = Arc::new(move |event| {
+            if let CaptureEvent::AudioLost { cause, lost_ms, at } = event {
+                let _ = tx.send((cause, lost_ms, at));
+            }
+        });
+        rx
+    }
+
     #[test]
-    fn sleep_becomes_a_gap_and_drift_moves_the_clock() {
-        let (mut worker, _, receiver) = worker(&[1], 100);
-        worker.process(&step());
-        let now = Utc::now();
-        worker.parts.started_at -= TimeDelta::hours(1);
-        worker.last_audio_at -= TimeDelta::hours(1);
-        worker.process(&step());
+    fn sleep_becomes_a_gap_with_its_length_and_start() {
+        let (mut worker, _, receiver) = worker(&[1], 1000);
+        let events = losses(&mut worker);
+        let (mut sink, reader, _) = rt_ring(4, 4_800);
+        sink.watch_pauses(48_000);
+        let start = worker.parts.started_at;
+        let ms = Duration::from_millis;
+        sink.push_at(ms(10), &step(), |s| s);
+        sink.push_at(ms(20 + 3_600_000), &step(), |s| s);
+        drop(sink);
+        worker.run(reader);
         let slept = blocks(&receiver).pop().unwrap();
         let hour = 3600 * u64::from(SAMPLE_RATE_HZ);
-        assert!(slept.lost_before.abs_diff(hour) < 16_000);
-        assert!((slept.captured_at - now).abs() < TimeDelta::seconds(1));
+        assert!(slept.lost_before.abs_diff(hour) < 200);
+        let events: Vec<_> = events.try_iter().collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!((events[0].0, events[0].1), (LossCause::Paused, 3_600_000));
+        assert!((events[0].2 - start).abs() < TimeDelta::milliseconds(20));
+    }
 
-        // Clock off by 5 s while audio keeps coming: only the times change.
-        for offset in [-5, 5] {
-            worker.parts.started_at += TimeDelta::seconds(offset);
-            worker.process(&step());
-            let block = blocks(&receiver).pop().unwrap();
-            assert_eq!(block.lost_before, 0);
-            assert!((block.captured_at - now).abs() < TimeDelta::seconds(1));
+    #[test]
+    fn a_stalled_worker_counts_only_what_the_ring_lost() {
+        let (mut worker, _, receiver) = worker(&[1], 1000);
+        let events = losses(&mut worker);
+        // 2 s of ring, 4 s in which nobody reads, and the device never stops. So the system time
+        // is far ahead of the first audio, which must not count as a second gap.
+        worker.parts.started_at -= TimeDelta::seconds(4);
+        let (mut sink, reader, stats) = rt_ring(4, 96_000);
+        sink.watch_pauses(48_000);
+        for n in 1..=400 {
+            sink.push_at(Duration::from_millis(n * 10), &step(), |s| s);
         }
+        let consumer = thread::spawn(move || worker.run(reader));
+        while receiver.queued() < 200 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        sink.push_at(Duration::from_millis(4_010), &step(), |s| s);
+        drop(sink);
+        consumer.join().unwrap();
+        assert_eq!(stats.frames_dropped.load(Relaxed), 96_000);
+        let blocks = blocks(&receiver);
+        let lost: u64 = blocks.iter().map(|b| b.lost_before).sum();
+        assert!(lost.abs_diff(32_000) < 200, "{lost}");
+        let last = blocks.last().unwrap();
+        let end = last.position + last.samples.len() as u64;
+        assert!(end.abs_diff(4_010 * 16) < 100, "{end}");
+        assert!(events.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn setting_the_clock_moves_the_times_and_loses_nothing() {
+        let (mut worker, _, _) = worker(&[1], 100);
+        let start = worker.parts.started_at;
+        let mut steady = Duration::from_secs(100);
+        let mut set = TimeDelta::zero();
+        let mut run = |worker: &mut Worker, set: TimeDelta| {
+            steady += Duration::from_millis(10);
+            let now = start + TimeDelta::from_std(steady).unwrap() - TimeDelta::seconds(100) + set;
+            worker.follow_clock(now, steady, 480);
+            worker.frames += 480;
+            let end = worker.parts.started_at
+                + TimeDelta::microseconds(micros(worker.frames, 48_000) as i64);
+            (end - now).abs()
+        };
+        for step in [0, 5, -9, 3600] {
+            set += TimeDelta::seconds(step);
+            for _ in 0..200 {
+                assert!(run(&mut worker, set) < TimeDelta::milliseconds(1));
+            }
+        }
+        assert_eq!(worker.frames, 800 * 480);
+    }
+
+    #[test]
+    fn a_drifting_clock_is_followed_without_a_jump() {
+        for ppm in [100.0, -100.0] {
+            let (mut worker, _, _) = worker(&[1], 100);
+            let start = worker.parts.started_at;
+            let (mut worst, mut last) = (TimeDelta::zero(), start);
+            // 12 h in blocks of 10 ms. Every other block waits for up to 9 ms in the ring.
+            for n in 1..=12 * 360_000u64 {
+                let real = n as f64 * 0.01 * (1.0 + ppm / 1e6) + (n % 2 * (n % 10)) as f64 / 1e3;
+                let steady = Duration::from_secs_f64(real);
+                worker.follow_clock(start + TimeDelta::from_std(steady).unwrap(), steady, 480);
+                worker.frames += 480;
+                let end = worker.parts.started_at
+                    + TimeDelta::microseconds(micros(worker.frames, 48_000) as i64);
+                assert!(end > last, "times ran backwards");
+                last = end;
+                worst = worst.max((end - start - TimeDelta::from_std(steady).unwrap()).abs());
+            }
+            assert!(worst < TimeDelta::milliseconds(30), "{ppm} ppm: {worst}");
+        }
+    }
+
+    #[test]
+    fn late_first_audio_sets_the_start() {
+        let (mut worker, _, _) = worker(&[1], 100);
+        let late = worker.parts.started_at + TimeDelta::seconds(2);
+        worker.follow_clock(late, Duration::from_secs(5), 480);
+        assert_eq!(worker.parts.started_at, late - TimeDelta::milliseconds(10));
+    }
+
+    #[test]
+    fn what_a_busy_engine_refuses_is_told_once_for_all_channels() {
+        // Room for two blocks: channel 1 loses less than channel 2.
+        let (mut worker, _, receiver) = worker(&[1, 2], 3);
+        let events = losses(&mut worker);
+        let (mut sink, reader, _) = rt_ring(4, 48_000);
+        for _ in 0..50 {
+            sink.push(&step(), |s| s);
+        }
+        drop(sink);
+        worker.parts.loss_report = Duration::from_secs(60);
+        worker.busy = LossSum::new(LossCause::EngineBusy, Duration::from_secs(60));
+        let start = worker.parts.started_at;
+        worker.run(reader);
+        let kept = blocks(&receiver);
+        assert_eq!(kept.iter().filter(|b| b.channel == channel(2)).count(), 1);
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(events.iter().all(|e| e.0 == LossCause::EngineBusy));
+        // 500 ms, less the one block and the 2 ms that the filter still holds.
+        let total: u32 = events.iter().map(|e| e.1).sum();
+        assert!((485..=491).contains(&total), "{events:?}");
+        assert!(events[0].2 - start < TimeDelta::milliseconds(60));
     }
 
     #[test]

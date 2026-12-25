@@ -77,6 +77,7 @@ pcm.{NAME} {{
         );
         capture.start(CaptureRequest {
             device: selector.clone(),
+            device_name: None,
             channels: (1..=4).filter_map(ChannelIndex::new).collect(),
         });
         let mut blocks: BTreeMap<u16, Vec<AudioBlock>> = BTreeMap::new();

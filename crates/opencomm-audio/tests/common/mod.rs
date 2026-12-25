@@ -28,6 +28,7 @@ pub fn channel(number: u16) -> ChannelIndex {
 pub fn request(device: &str, channels: &[u16]) -> CaptureRequest {
     CaptureRequest {
         device: device.into(),
+        device_name: None,
         channels: channels.iter().map(|&n| channel(n)).collect(),
     }
 }

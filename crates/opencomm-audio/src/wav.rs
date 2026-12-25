@@ -58,7 +58,7 @@ fn check(spec: WavSpec) -> Result<StreamFormat, String> {
 }
 
 impl Opener for WavOpener {
-    fn open(&mut self, _device: &str) -> Result<OpenStream, OpenError> {
+    fn open(&mut self, _device: &str, _name: Option<&str>) -> Result<OpenStream, OpenError> {
         let path = self.path.display().to_string();
         let wav = WavReader::open(&self.path).map_err(|error| match error {
             hound::Error::IoError(e) if e.kind() == std::io::ErrorKind::NotFound => {

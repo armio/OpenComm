@@ -19,6 +19,7 @@ use std::{
 pub enum PlatformCall {
     Notify(Notification),
     RequestAttention(AlertLevel),
+    CancelAttention,
     SetBadge(u32),
     SetKeepAwake(KeepAwake),
     RaiseWindow(AppWindow),
@@ -73,6 +74,9 @@ impl Platform for NoopPlatform {
     fn request_attention(&self, level: AlertLevel) {
         self.record(PlatformCall::RequestAttention(level));
     }
+    fn cancel_attention(&self) {
+        self.record(PlatformCall::CancelAttention);
+    }
     fn set_badge(&self, unread: u32) {
         self.record(PlatformCall::SetBadge(unread));
     }
@@ -119,7 +123,11 @@ mod tests {
     fn calls_are_recorded_once() {
         let platform = NoopPlatform::default();
         platform.set_badge(3);
-        assert_eq!(platform.take_calls(), [PlatformCall::SetBadge(3)]);
+        platform.cancel_attention();
+        assert_eq!(
+            platform.take_calls(),
+            [PlatformCall::SetBadge(3), PlatformCall::CancelAttention]
+        );
         assert!(platform.take_calls().is_empty());
     }
 

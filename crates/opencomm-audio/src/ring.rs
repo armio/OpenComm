@@ -1,18 +1,25 @@
 //! Single producer, single consumer ring of interleaved f32 between the device callback and the
 //! worker. `RtSink::push` is wait-free: no allocation, lock, system call or logging.
 
+use crate::clock;
 use rtrb::{Consumer, Producer, RingBuffer};
-use std::sync::{
-    Arc,
-    atomic::{
-        AtomicU8, AtomicU64,
-        Ordering::{Acquire, Relaxed, Release},
-        fence,
+use std::{
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool, AtomicU8, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+            fence,
+        },
     },
+    time::Duration,
 };
 
 /// Overruns that can wait for the worker at the same time.
 const GAP_MARKERS: usize = 64;
+/// A device that sends nothing for this long was paused, for example because the computer slept.
+/// Much longer than any device buffer.
+const PAUSE: Duration = Duration::from_millis(500);
 
 /// Why a stream ended by itself. A number, because the error callback may only use atomics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +38,13 @@ pub enum Fault {
 pub struct StreamStats {
     /// Data callbacks. A stream whose count stands still is dead.
     pub callbacks: AtomicU64,
+    /// [`clock::steady`] in nanoseconds at the last data callback.
+    last_callback: AtomicU64,
+    /// Nothing more goes into the ring. Set when the stream is given up, so that audio which still
+    /// comes is not counted twice: the outage began with the last callback before this.
+    given_up: AtomicBool,
+    /// The device may have another number of channels now.
+    pub check_format: AtomicBool,
     /// Frames dropped because the ring was full.
     pub frames_dropped: AtomicU64,
     /// Overloads reported by the audio system.
@@ -55,6 +69,16 @@ impl StreamStats {
             _ => None,
         }
     }
+
+    /// Ends the stream for the ring and returns the time of the last audio.
+    pub fn give_up(&self) -> Duration {
+        self.given_up.store(true, Relaxed);
+        self.last_callback()
+    }
+
+    pub fn last_callback(&self) -> Duration {
+        Duration::from_nanos(self.last_callback.load(Relaxed))
+    }
 }
 
 /// `lost` frames are missing just before ring frame number `at`.
@@ -62,6 +86,8 @@ impl StreamStats {
 struct Gap {
     at: u64,
     lost: u64,
+    /// How many of them the device never sent.
+    paused: u64,
 }
 
 pub struct RtSink {
@@ -70,7 +96,14 @@ pub struct RtSink {
     stats: Arc<StreamStats>,
     channels: usize,
     written: u64,
+    /// The next marker.
     pending_lost: u64,
+    pending_paused: u64,
+    /// Frames that the device had but could not deliver, since the last callback.
+    missed: u64,
+    /// Sample rate, when pauses are looked for.
+    pause_rate: Option<u32>,
+    last: Option<Duration>,
 }
 
 pub struct RingReader {
@@ -100,6 +133,10 @@ pub fn rt_ring(channels: u16, capacity_frames: usize) -> (RtSink, RingReader, Ar
         channels,
         written: 0,
         pending_lost: 0,
+        pending_paused: 0,
+        missed: 0,
+        pause_rate: None,
+        last: None,
     };
     let reader = RingReader {
         data: data_reader,
@@ -116,12 +153,42 @@ impl RtSink {
         self.data.slots() / self.channels
     }
 
+    /// Marks the time in which a device sends nothing. Only for real devices: a file waits for its
+    /// reader and then goes on where it was. The callback is the right place, because the worker
+    /// cannot tell a pause of the device from a pause of its own.
+    pub fn watch_pauses(&mut self, sample_rate: u32) {
+        self.pause_rate = Some(sample_rate);
+    }
+
+    /// The device had audio, but the system did not hand it over.
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn missed(&mut self, frames: u32) {
+        self.missed += u64::from(frames);
+    }
+
     /// Takes a whole callback buffer or drops all of it, so channels can never shift. A loss is
     /// counted, and marked for the reader before the next audio that fits.
     pub fn push<T: Copy>(&mut self, interleaved: &[T], to_f32: impl Fn(T) -> f32) {
+        self.push_at(clock::steady(), interleaved, to_f32);
+    }
+
+    /// `now` is [`clock::steady`].
+    pub fn push_at<T: Copy>(
+        &mut self,
+        now: Duration,
+        interleaved: &[T],
+        to_f32: impl Fn(T) -> f32,
+    ) {
+        if self.stats.given_up.load(Relaxed) {
+            return;
+        }
         let frames = interleaved.len() / self.channels;
         let samples = frames * self.channels;
+        self.stats
+            .last_callback
+            .store(now.as_nanos() as u64, Relaxed);
         self.stats.callbacks.fetch_add(1, Relaxed);
+        self.find_gap(now, frames as u64);
         if !self.has_room(samples) {
             self.pending_lost += frames as u64;
             self.stats.frames_dropped.fetch_add(frames as u64, Relaxed);
@@ -130,6 +197,24 @@ impl RtSink {
         if let Ok(chunk) = self.data.write_chunk_uninit(samples) {
             chunk.fill_from_iter(interleaved[..samples].iter().map(|&s| to_f32(s)));
             self.written += frames as u64;
+        }
+    }
+
+    fn find_gap(&mut self, now: Duration, frames: u64) {
+        let silent = self
+            .last
+            .replace(now)
+            .map_or(Duration::ZERO, |last| now.saturating_sub(last));
+        let missed = std::mem::take(&mut self.missed);
+        if let Some(rate) = self.pause_rate.filter(|_| silent >= PAUSE) {
+            // This buffer holds the end of that time. Missed frames are part of it.
+            let expected = (silent.as_nanos() * u128::from(rate) / 1_000_000_000) as u64;
+            let paused = expected.saturating_sub(frames);
+            self.pending_lost += paused;
+            self.pending_paused += paused;
+        } else if missed > 0 {
+            self.pending_lost += missed;
+            self.stats.frames_dropped.fetch_add(missed, Relaxed);
         }
     }
 
@@ -142,11 +227,13 @@ impl RtSink {
             let gap = Gap {
                 at: self.written,
                 lost: self.pending_lost,
+                paused: self.pending_paused,
             };
             if self.gaps.push(gap).is_err() {
                 return false;
             }
             self.pending_lost = 0;
+            self.pending_paused = 0;
         }
         true
     }
@@ -156,8 +243,11 @@ impl RtSink {
 pub enum Read {
     /// This many frames were written to the start of the buffer.
     Frames(usize),
-    /// This many frames were lost here.
-    Gap(u64),
+    /// This many frames were lost here. The device never sent `paused` of them.
+    Gap {
+        lost: u64,
+        paused: u64,
+    },
     Empty,
     /// The writer is gone and everything was read.
     Closed,
@@ -174,7 +264,10 @@ impl RingReader {
         if let Ok(&gap) = self.gaps.peek() {
             if gap.at <= self.read {
                 let _ = self.gaps.pop();
-                return Read::Gap(gap.lost);
+                return Read::Gap {
+                    lost: gap.lost,
+                    paused: gap.paused,
+                };
             }
             frames = frames.min((gap.at - self.read) as usize);
         }
@@ -218,7 +311,13 @@ mod tests {
         assert_eq!(got, (0..16).map(|v| v as f32).collect::<Vec<_>>());
 
         sink.push(&block(20), |s| s);
-        assert_eq!(reader.read(&mut buf), Read::Gap(12));
+        assert_eq!(
+            reader.read(&mut buf),
+            Read::Gap {
+                lost: 12,
+                paused: 0
+            }
+        );
         assert_eq!(reader.read(&mut buf), Read::Frames(3));
         assert_eq!(buf[0], 40.0);
         assert_eq!(stats.frames_dropped.load(Relaxed), 12);
@@ -242,13 +341,54 @@ mod tests {
                     assert_eq!(buf[0] as usize, frames);
                     frames += n;
                 }
-                Read::Gap(n) => lost += n,
+                Read::Gap { lost: n, .. } => lost += n,
                 _ => break,
             }
         }
         assert_eq!((frames, lost), (GAP_MARKERS, 101 * GAP_MARKERS as u64));
         sink.push(&[7.0], |s| s);
-        assert_eq!(reader.read(&mut buf), Read::Gap(5 * 102));
+        assert_eq!(
+            reader.read(&mut buf),
+            Read::Gap {
+                lost: 5 * 102,
+                paused: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_pause_of_the_device_is_told_apart_from_a_full_ring() {
+        let (mut sink, mut reader, stats) = rt_ring(1, 1000);
+        sink.watch_pauses(1000);
+        let ms = Duration::from_millis;
+        let mut buf = [0f32; 1000];
+        sink.push_at(ms(5_000), &[0.0; 100], |s| s);
+        sink.push_at(ms(5_100), &[0.0; 100], |s| s);
+        assert_eq!(reader.read(&mut buf), Read::Frames(200));
+        // Nothing for 3 s, then the buffer with the last 100 ms of them.
+        sink.push_at(ms(8_100), &[0.0; 100], |s| s);
+        let gap = Read::Gap {
+            lost: 2_900,
+            paused: 2_900,
+        };
+        assert_eq!(reader.read(&mut buf), gap);
+        assert_eq!(reader.read(&mut buf), Read::Frames(100));
+        assert_eq!(stats.frames_dropped.load(Relaxed), 0);
+        // Audio that the system did not hand over is a loss of the computer.
+        sink.missed(100);
+        sink.push_at(ms(8_300), &[0.0; 100], |s| s);
+        let gap = Read::Gap {
+            lost: 100,
+            paused: 0,
+        };
+        assert_eq!(reader.read(&mut buf), gap);
+        assert_eq!(stats.frames_dropped.load(Relaxed), 100);
+
+        // After the end nothing counts any more.
+        assert_eq!(stats.give_up(), ms(8_300));
+        sink.push_at(ms(20_000), &[0.0; 100], |s| s);
+        assert_eq!(stats.last_callback(), ms(8_300));
+        assert_eq!(stats.callbacks.load(Relaxed), 4);
     }
 
     #[test]
@@ -276,7 +416,7 @@ mod tests {
                         frame += 1;
                     }
                 }
-                Read::Gap(lost) => frame += lost,
+                Read::Gap { lost, .. } => frame += lost,
                 Read::Empty => std::hint::spin_loop(),
                 Read::Closed => break,
             }
@@ -288,6 +428,7 @@ mod tests {
     #[test]
     fn the_callbacks_never_allocate() {
         let (mut sink, _reader, stats) = rt_ring(64, 4_800);
+        sink.watch_pauses(48_000);
         let floats = vec![0.1f32; 64 * 512];
         let ints = vec![100i16; 64 * 512];
         let (xrun, gone) = (

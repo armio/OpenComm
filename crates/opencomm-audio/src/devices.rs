@@ -1,21 +1,29 @@
-//! Device enumeration, and opening an input through cpal.
+//! Device enumeration through cpal, and opening an input: through cpal, or on macOS with our own
+//! unit ([`crate::auhal`]).
 
 use crate::{
     resample::Filter,
-    ring::{Fault, RtSink, StreamStats, rt_ring},
+    ring::{RtSink, StreamStats, rt_ring},
     stream::{OpenError, OpenStream, Opener, StreamFormat},
 };
 use chrono::Utc;
 use cpal::{
-    ErrorKind, FromSample, SampleFormat, SizedSample,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
+    ErrorKind,
+    traits::{DeviceTrait, HostTrait},
 };
+#[cfg(not(target_os = "macos"))]
+use cpal::{FromSample, SampleFormat, SizedSample, traits::StreamTrait};
 use opencomm_core::{
-    api::{DeviceList, InputDevice, OutputDevice},
+    api::{DeviceList, ErrorCode, InputDevice, OutputDevice},
     traits::{AudioDevices, AudioError},
 };
-use std::{str::FromStr, sync::atomic::Ordering::Relaxed, time::Duration};
+#[cfg(not(target_os = "macos"))]
+use std::time::Duration;
+use std::{str::FromStr, sync::Arc};
+#[cfg(any(test, not(target_os = "macos")))]
+use {crate::ring::Fault, std::sync::atomic::Ordering::Relaxed};
 
+#[cfg(not(target_os = "macos"))]
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Lists the devices of the default cpal host. Keeps no state and opens no stream.
@@ -96,6 +104,8 @@ fn describe(device: &cpal::Device) -> Result<(cpal::DeviceId, String), cpal::Err
 
 struct Current {
     format: StreamFormat,
+    /// Our own unit on macOS converts everything to `f32`.
+    #[cfg(not(target_os = "macos"))]
     sample_format: SampleFormat,
 }
 
@@ -114,13 +124,14 @@ fn probe(device: &cpal::Device) -> Result<Current, cpal::Error> {
             sample_rate: config.sample_rate(),
             channels,
         },
+        #[cfg(not(target_os = "macos"))]
         sample_format: config.sample_format(),
     })
 }
 
-/// The exact id, or else the only input with this name: the CoreAudio id of a USB device without a
-/// serial number changes with the port. Never another device.
-fn find_input(selector: &str) -> Result<cpal::Device, OpenError> {
+/// By the exact id, or else by name: the CoreAudio id of a USB device without a serial number
+/// changes with the port. Never another device.
+fn find_input(selector: &str, name: Option<&str>) -> Result<cpal::Device, OpenError> {
     let host = cpal::default_host();
     let by_id = cpal::DeviceId::from_str(selector)
         .ok()
@@ -128,14 +139,51 @@ fn find_input(selector: &str) -> Result<cpal::Device, OpenError> {
     if let Some(device) = by_id {
         return Ok(device);
     }
-    let mut named = host
-        .input_devices()
-        .map_err(open_error)?
-        .filter(|d| d.description().is_ok_and(|x| x.name() == selector));
-    match (named.next(), named.next()) {
-        (Some(device), None) => Ok(device),
-        (Some(_), Some(_)) => Err(OpenError::Ambiguous(selector.into())),
-        (None, _) => Err(OpenError::NotFound(selector.into())),
+    let mut devices = vec![];
+    let mut inputs = vec![];
+    for device in host.input_devices().map_err(open_error)? {
+        if let Ok((id, name)) = describe(&device) {
+            devices.push(device);
+            inputs.push((id.to_string(), name));
+        }
+    }
+    let index = choose(&inputs, selector, name)?;
+    if index >= devices.len() {
+        return Err(OpenError::NotFound(name.unwrap_or(selector).into()));
+    }
+    Ok(devices.swap_remove(index))
+}
+
+/// Applies the one rule for all of the app, [`DeviceList::find_input_device`], to ids and names.
+fn choose(
+    inputs: &[(String, String)],
+    selector: &str,
+    name: Option<&str>,
+) -> Result<usize, OpenError> {
+    let list = DeviceList {
+        inputs: inputs
+            .iter()
+            .map(|(id, name)| InputDevice {
+                id: id.clone(),
+                name: name.clone(),
+                channels: 0,
+                sample_rate_hz: 0,
+                is_default: false,
+            })
+            .collect(),
+        ..DeviceList::default()
+    };
+    // Shown to the user, who knows the name and not the id.
+    let shown = || name.unwrap_or(selector).to_owned();
+    match list.find_input_device(selector, name) {
+        Ok(found) => inputs
+            .iter()
+            .position(|(id, _)| *id == found.id)
+            .ok_or_else(|| OpenError::NotFound(shown())),
+        Err(error) if error.code == ErrorCode::DeviceAmbiguous => {
+            Err(OpenError::Ambiguous(shown()))
+        }
+        Err(_) => Err(OpenError::NotFound(shown())),
     }
 }
 
@@ -146,7 +194,8 @@ fn open_error(error: cpal::Error) -> OpenError {
     }
 }
 
-/// The error callback. It can run on a realtime thread, so it uses only atomics.
+/// The error callback of cpal. It can run on a realtime thread, so it uses only atomics.
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn on_stream_error(stats: &StreamStats, error: &cpal::Error) {
     match error.kind() {
         ErrorKind::Xrun => {
@@ -164,53 +213,26 @@ pub(crate) fn on_stream_error(stats: &StreamStats, error: &cpal::Error) {
 pub(crate) struct DeviceOpener;
 
 impl Opener for DeviceOpener {
-    fn open(&mut self, selector: &str) -> Result<OpenStream, OpenError> {
-        let device = find_input(selector)?;
+    fn open(&mut self, selector: &str, name: Option<&str>) -> Result<OpenStream, OpenError> {
+        let device = find_input(selector, name)?;
         let (id, name) = describe(&device).map_err(open_error)?;
         // On macOS cpal would record an output-only device through a loopback tap.
         if !device.supports_input() {
             return Err(OpenError::Failed(format!("{name} has no inputs")));
         }
-        // Read directly before opening: cpal writes the rate of the device when the request
-        // differs from the current rate, so the current rate is the only safe request.
-        let Current {
-            format,
-            sample_format,
-        } = probe(&device).map_err(open_error)?;
+        // Read directly before opening, because the only safe request is the rate at which the
+        // device runs now.
+        let current = probe(&device).map_err(open_error)?;
+        let format = current.format;
         if format.channels == 0 || !Filter::supports(format.sample_rate) {
             return Err(OpenError::Failed(format!(
                 "{name} runs with {} channels at {} Hz, which is not supported",
                 format.channels, format.sample_rate
             )));
         }
-        let (sink, reader, stats) = rt_ring(format.channels, format.ring_frames());
-        let build = Build {
-            device: &device,
-            format,
-            sink,
-        };
-        let error_stats = stats.clone();
-        let on_error = move |error: cpal::Error| on_stream_error(&error_stats, &error);
-        let stream = match sample_format {
-            // CoreAudio always converts to f32.
-            _ if cfg!(target_os = "macos") => build.input::<f32>(on_error),
-            SampleFormat::F32 => build.input::<f32>(on_error),
-            SampleFormat::F64 => build.input::<f64>(on_error),
-            SampleFormat::I8 => build.input::<i8>(on_error),
-            SampleFormat::I16 => build.input::<i16>(on_error),
-            SampleFormat::I24 => build.input::<cpal::I24>(on_error),
-            SampleFormat::I32 => build.input::<i32>(on_error),
-            SampleFormat::U8 => build.input::<u8>(on_error),
-            SampleFormat::U16 => build.input::<u16>(on_error),
-            SampleFormat::U32 => build.input::<u32>(on_error),
-            other => {
-                return Err(OpenError::Failed(format!(
-                    "{name} uses the sample format {other}, which is not supported"
-                )));
-            }
-        }
-        .map_err(open_error)?;
-        stream.play().map_err(open_error)?;
+        let (mut sink, reader, stats) = rt_ring(format.channels, format.ring_frames());
+        sink.watch_pauses(format.sample_rate);
+        let guard = start(&device, &id.to_string(), &current, sink, stats.clone())?;
         Ok(OpenStream {
             format,
             id: id.to_string(),
@@ -219,12 +241,12 @@ impl Opener for DeviceOpener {
             reader,
             stats,
             lossless: false,
-            guard: Box::new(stream),
+            guard,
         })
     }
 
-    fn probe(&mut self, selector: &str) -> Option<StreamFormat> {
-        let device = find_input(selector).ok()?;
+    fn probe(&mut self, selector: &str, name: Option<&str>) -> Option<StreamFormat> {
+        let device = find_input(selector, name).ok()?;
         probe(&device).ok().map(|current| current.format)
     }
 
@@ -233,12 +255,67 @@ impl Opener for DeviceOpener {
     }
 }
 
+/// Starts the stream. It writes nothing on the device.
+#[cfg(target_os = "macos")]
+fn start(
+    _device: &cpal::Device,
+    id: &str,
+    current: &Current,
+    sink: RtSink,
+    stats: Arc<StreamStats>,
+) -> Result<Box<dyn Send>, OpenError> {
+    // The id is "coreaudio:<uid>", and the uid may contain colons.
+    let uid = id.split_once(':').map_or(id, |(_, uid)| uid);
+    let unit = crate::auhal::InputUnit::open(uid, current.format, sink, stats)
+        .map_err(OpenError::Failed)?;
+    Ok(Box::new(unit))
+}
+
+/// Starts the stream through cpal.
+#[cfg(not(target_os = "macos"))]
+fn start(
+    device: &cpal::Device,
+    _id: &str,
+    current: &Current,
+    sink: RtSink,
+    stats: Arc<StreamStats>,
+) -> Result<Box<dyn Send>, OpenError> {
+    let format = current.format;
+    let build = Build {
+        device,
+        format,
+        sink,
+    };
+    let on_error = move |error: cpal::Error| on_stream_error(&stats, &error);
+    let stream = match current.sample_format {
+        SampleFormat::F32 => build.input::<f32>(on_error),
+        SampleFormat::F64 => build.input::<f64>(on_error),
+        SampleFormat::I8 => build.input::<i8>(on_error),
+        SampleFormat::I16 => build.input::<i16>(on_error),
+        SampleFormat::I24 => build.input::<cpal::I24>(on_error),
+        SampleFormat::I32 => build.input::<i32>(on_error),
+        SampleFormat::U8 => build.input::<u8>(on_error),
+        SampleFormat::U16 => build.input::<u16>(on_error),
+        SampleFormat::U32 => build.input::<u32>(on_error),
+        other => {
+            return Err(OpenError::Failed(format!(
+                "the sample format {other} is not supported"
+            )));
+        }
+    }
+    .map_err(open_error)?;
+    stream.play().map_err(open_error)?;
+    Ok(Box::new(stream))
+}
+
+#[cfg(not(target_os = "macos"))]
 struct Build<'a> {
     device: &'a cpal::Device,
     format: StreamFormat,
     sink: RtSink,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Build<'_> {
     fn input<T>(
         self,
@@ -272,14 +349,14 @@ impl Build<'_> {
 /// together, so wait about 300 ms before listing the devices again.
 pub struct DeviceWatch {
     #[cfg(target_os = "macos")]
-    _listener: crate::macos::DeviceListListener,
+    _listener: crate::macos::PropertyListener,
 }
 
 impl DeviceWatch {
     /// `None` when the system does not report changes, as on Linux.
     #[cfg(target_os = "macos")]
     pub fn new(on_change: impl Fn() + Send + Sync + 'static) -> Option<Self> {
-        match crate::macos::DeviceListListener::new(on_change) {
+        match crate::macos::PropertyListener::device_list(on_change) {
             Ok(listener) => Some(Self {
                 _listener: listener,
             }),
@@ -321,12 +398,37 @@ mod tests {
     #[test]
     fn a_missing_device_is_never_replaced() {
         for selector in ["", "no such device", "alsa:nothing", "coreaudio:nothing"] {
-            assert!(DeviceOpener.open(selector).is_err(), "{selector:?}");
-            assert_eq!(DeviceOpener.probe(selector), None);
+            assert!(DeviceOpener.open(selector, None).is_err(), "{selector:?}");
+            assert_eq!(DeviceOpener.probe(selector, None), None);
         }
         assert_eq!(
             OpenError::NotFound("Dante Virtual Soundcard".into()).to_string(),
             "Dante Virtual Soundcard is not available"
+        );
+    }
+
+    #[test]
+    fn a_device_with_a_new_id_is_found_by_its_name() {
+        let input = |id: &str, name: &str| (id.to_owned(), name.to_owned());
+        let mut inputs = vec![
+            input("coreaudio:mic", "Mic"),
+            input("coreaudio:usb-2", "Rio"),
+        ];
+        assert_eq!(choose(&inputs, "coreaudio:mic", Some("Rio")), Ok(0));
+        assert_eq!(choose(&inputs, "coreaudio:usb-1", Some("Rio")), Ok(1));
+        assert_eq!(choose(&inputs, "Rio", None), Ok(1));
+        assert_eq!(
+            choose(&inputs, "coreaudio:usb-1", None),
+            Err(OpenError::NotFound("coreaudio:usb-1".into()))
+        );
+        assert_eq!(
+            choose(&inputs, "coreaudio:usb-1", Some("DVS")),
+            Err(OpenError::NotFound("DVS".into()))
+        );
+        inputs.push(input("coreaudio:usb-3", "Rio"));
+        assert_eq!(
+            choose(&inputs, "coreaudio:usb-1", Some("Rio")),
+            Err(OpenError::Ambiguous("Rio".into()))
         );
     }
 }

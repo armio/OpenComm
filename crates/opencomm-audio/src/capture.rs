@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-/// `stop` waits this long for the device to close. A driver can hang, and the app must not.
+/// `stop` waits this long for the supervisor, which gives a driver that hangs 1 s to close.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Where the audio comes from.
@@ -150,7 +150,7 @@ fn supervise(
 ) {
     let (events, status) = (parts.events.clone(), shared.clone());
     let result = catch_unwind(AssertUnwindSafe(|| {
-        Supervisor::new(opener(), parts, timing, shared, commands).run(own_commands);
+        Supervisor::new(opener.clone(), parts, timing, shared, commands).run(own_commands);
     }));
     if result.is_err() {
         tracing::error!("the audio supervisor crashed");
@@ -195,8 +195,8 @@ impl CaptureControl for AudioCapture {
         }
     }
 
-    /// Waits until the frame sink has all audio and `StreamEnded`, normally some milliseconds and at
-    /// most 2 s. If a driver hangs longer than that, the state becomes `Stopped` when it returns.
+    /// Waits until the frame sink has all audio and `StreamEnded`, normally some milliseconds. A
+    /// driver that hangs is left behind after 1 s.
     fn stop(&self) {
         if !self.close(Command::Stop) {
             tracing::warn!("the audio device takes long to close");
