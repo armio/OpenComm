@@ -8,7 +8,7 @@
 
 use crate::{
     macos::{self, PropertyListener},
-    ring::{Fault, RtSink, StreamStats},
+    ring::{Fault, RtSink, StreamStats, os_status},
     stream::StreamFormat,
 };
 use objc2_audio_toolbox::{
@@ -18,9 +18,9 @@ use objc2_audio_toolbox::{
     AudioUnitRender, AudioUnitRenderActionFlags, AudioUnitScope, AudioUnitSetProperty,
     AudioUnitUninitialize, kAudioOutputUnitProperty_CurrentDevice,
     kAudioOutputUnitProperty_EnableIO, kAudioOutputUnitProperty_SetInputCallback,
-    kAudioUnitManufacturer_Apple, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Global,
-    kAudioUnitScope_Input, kAudioUnitScope_Output, kAudioUnitSubType_HALOutput,
-    kAudioUnitType_Output,
+    kAudioUnitManufacturer_Apple, kAudioUnitProperty_MaximumFramesPerSlice,
+    kAudioUnitProperty_StreamFormat, kAudioUnitScope_Global, kAudioUnitScope_Input,
+    kAudioUnitScope_Output, kAudioUnitSubType_HALOutput, kAudioUnitType_Output,
 };
 use objc2_core_audio::{
     AudioObjectID, AudioObjectPropertyScope, AudioObjectPropertySelector,
@@ -113,6 +113,7 @@ unsafe extern "C-unwind" fn on_input(
     } else {
         // No callback is counted, so the supervisor opens the device again when this goes on.
         context.sink.missed(frames);
+        context.stats.render_error.store(status, Relaxed);
     }
     status
 }
@@ -149,14 +150,19 @@ impl InputUnit {
             context,
             listeners: vec![],
         };
-        input.set_up(device, format)?;
-        input.watch(device, &stats)?;
+        input.set_up(device, format, buffer_frames)?;
+        input.watch(device, format, &stats)?;
         // SAFETY: the unit is complete and initialized.
         check("start", unsafe { AudioOutputUnitStart(unit) })?;
         Ok(input)
     }
 
-    fn set_up(&self, device: AudioObjectID, format: StreamFormat) -> Result<(), String> {
+    fn set_up(
+        &self,
+        device: AudioObjectID,
+        format: StreamFormat,
+        buffer_frames: u32,
+    ) -> Result<(), String> {
         const ON: u32 = 1;
         const OFF: u32 = 0;
         // The order matters: the unit accepts a device without outputs only after its output side
@@ -214,12 +220,30 @@ impl InputUnit {
                 inputProcRefCon: self.context.cast(),
             },
         )?;
+        // The unit refuses to render more frames than this at once, and its own limit can be smaller
+        // than the buffer of the device. It is a property of the unit; the device does not see it.
+        let limit = self.set(
+            "raise the buffer limit",
+            kAudioUnitProperty_MaximumFramesPerSlice,
+            kAudioUnitScope_Global,
+            OUTPUT,
+            &buffer_frames,
+        );
+        if let Err(error) = limit {
+            // Most devices work without it.
+            tracing::warn!("{error}");
+        }
         // SAFETY: a valid unit.
         check("initialize", unsafe { AudioUnitInitialize(self.unit) })
     }
 
     /// Listens before the start, so that no change is missed.
-    fn watch(&mut self, device: AudioObjectID, stats: &Arc<StreamStats>) -> Result<(), String> {
+    fn watch(
+        &mut self,
+        device: AudioObjectID,
+        format: StreamFormat,
+        stats: &Arc<StreamStats>,
+    ) -> Result<(), String> {
         let rate = macos::nominal_rate(device).ok_or("the device does not tell its sample rate")?;
         let global = kAudioObjectPropertyScopeGlobal;
 
@@ -259,10 +283,14 @@ impl InputUnit {
             kAudioObjectPropertyScopeInput,
             move || on_channels.check_format.store(true, Release),
         )?;
-        // Changed after the unit read it, and before the listener was there.
-        let same = self.device_format()?.mSampleRate as u32 == rate as u32;
-        same.then_some(())
-            .ok_or_else(|| "its sample rate is changing".into())
+        // Changed after somebody read it, and before the listener was there.
+        if self.device_format()?.mSampleRate as u32 != rate as u32 {
+            return Err("its sample rate is changing".into());
+        }
+        if macos::input_channels(device) != Some(u32::from(format.channels)) {
+            return Err("its number of inputs is changing".into());
+        }
+        Ok(())
     }
 
     fn listen(
@@ -380,14 +408,8 @@ fn check(step: &str, status: i32) -> Result<(), String> {
     }
 }
 
-/// CoreAudio errors are numbers or four characters.
 fn failure(step: &str, status: i32) -> String {
-    let code = status.to_be_bytes();
-    if code.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
-        format!("cannot {step}: '{}'", String::from_utf8_lossy(&code))
-    } else {
-        format!("cannot {step}: error {status}")
-    }
+    format!("cannot {step}: {}", os_status(status))
 }
 
 /// Decision D13: opening an input must not change the device for the other apps of the show.
@@ -395,7 +417,8 @@ fn failure(step: &str, status: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CpalDevices, devices::DeviceOpener, stream::Opener};
+    use crate::{CpalDevices, devices::DeviceOpener, ring::rt_ring, stream::Opener};
+    use cpal::traits::{DeviceTrait, HostTrait};
     use objc2_core_audio::{
         AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectHasProperty,
         AudioObjectPropertyAddress, AudioObjectPropertyScope, kAudioDevicePropertyStreams,
@@ -407,10 +430,13 @@ mod tests {
     use std::{
         fmt,
         io::Write,
-        sync::atomic::AtomicU64,
+        sync::{Mutex, PoisonError, atomic::AtomicU64},
         thread,
         time::{Duration, Instant},
     };
+
+    /// One test at a time, because each looks at what the device does while it is open.
+    static DEVICES: Mutex<()> = Mutex::new(());
 
     /// Past the output capture of the test harness, so that the CI log is evidence.
     macro_rules! log {
@@ -529,6 +555,7 @@ mod tests {
 
     #[test]
     fn opening_an_input_changes_nothing_on_the_device() {
+        let _alone = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
         let inputs = CpalDevices.list().expect("the device list").inputs;
         if inputs.is_empty() {
             log!("SKIPPED: this computer has no audio input, so nothing is proven");
@@ -600,5 +627,58 @@ mod tests {
         }
         log!("{proven} of {} inputs opened and unchanged", inputs.len());
         assert!(proven > 0, "no input could be opened");
+    }
+
+    /// Our own getters against cpal, which gives up on devices with other sample formats, and the
+    /// buffer limit of the unit.
+    #[test]
+    fn every_input_is_listed_with_all_channels_and_a_large_buffer_limit() {
+        let _alone = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
+        let listed = CpalDevices.list().expect("the device list").inputs;
+        for device in cpal::default_host().input_devices().expect("the inputs") {
+            let id = device.id().expect("an id").to_string();
+            let channels = device
+                .supported_input_configs()
+                .expect("the configurations")
+                .map(|range| range.channels())
+                .max();
+            let input = listed.iter().find(|input| input.id == id);
+            assert_eq!(input.map(|input| input.channels), channels, "{id}");
+        }
+        for input in &listed {
+            let format = StreamFormat {
+                sample_rate: input.sample_rate_hz,
+                channels: input.channels,
+            };
+            let uid = input.id.split_once(':').expect("a CoreAudio id").1;
+            let (sink, _reader, stats) = rt_ring(format.channels, format.ring_frames());
+            let unit = match InputUnit::open(uid, format, sink, stats) {
+                Ok(unit) => unit,
+                Err(error) => {
+                    log!("{:?} not opened: {error}", input.name);
+                    continue;
+                }
+            };
+            let mut frames = 0u32;
+            let mut size = size_of_val(&frames) as u32;
+            // SAFETY: the property is a 32 bit integer, and `size` is its size.
+            let status = unsafe {
+                AudioUnitGetProperty(
+                    unit.unit,
+                    kAudioUnitProperty_MaximumFramesPerSlice,
+                    kAudioUnitScope_Global,
+                    OUTPUT,
+                    NonNull::from(&mut frames).cast(),
+                    NonNull::from(&mut size),
+                )
+            };
+            log!(
+                "{:?}: {} channels, buffer limit of the unit {frames} frames",
+                input.name,
+                input.channels
+            );
+            assert_eq!(status, 0);
+            assert!(frames >= LEAST_BUFFER_FRAMES, "{frames}");
+        }
     }
 }

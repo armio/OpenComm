@@ -15,9 +15,10 @@ use objc2_audio_toolbox::{
 };
 use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectPropertySelector, kAudioDevicePropertyDeviceIsAlive,
+    AudioObjectPropertySelector, kAudioDevicePropertyDataSource, kAudioDevicePropertyDeviceIsAlive,
+    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBuiltIn,
     kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
 use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription};
 use objc2_core_foundation::CFString;
@@ -54,6 +55,26 @@ impl Playing for UnitPlaying {
 }
 
 impl Output for DeviceOutput {
+    /// The same rule as in the device list of `opencomm-audio`: the headphone jack is built in too.
+    fn is_internal_speaker(&self, device_id: &str) -> bool {
+        const INTERNAL_SPEAKER: u32 = u32::from_be_bytes(*b"ispk");
+        let Some(uid) = device_id.strip_prefix("coreaudio:") else {
+            return false;
+        };
+        let Some(device) = device_from_uid(uid) else {
+            return false;
+        };
+        let transport = property_u32(device, global(kAudioDevicePropertyTransportType));
+        let source = AudioObjectPropertyAddress {
+            mScope: kAudioObjectPropertyScopeOutput,
+            ..global(kAudioDevicePropertyDataSource)
+        };
+        transport == Some(kAudioDeviceTransportTypeBuiltIn)
+            && property_u32(device, source).map_or(uid == "BuiltInSpeakerDevice", |source| {
+                source == INTERNAL_SPEAKER
+            })
+    }
+
     fn open(&self, device_id: &str, tone: &AlertTone) -> Result<Box<dyn Playing>, String> {
         let uid = device_id
             .strip_prefix("coreaudio:")
@@ -172,20 +193,25 @@ fn device_from_uid(uid: &str) -> Option<AudioObjectID> {
 
 /// False also for a device that no longer exists.
 fn is_alive(device: AudioObjectID) -> bool {
-    let mut alive = 0u32;
+    property_u32(device, global(kAudioDevicePropertyDeviceIsAlive)).is_some_and(|alive| alive != 0)
+}
+
+/// Every property read through this helper is a 32 bit integer.
+fn property_u32(device: AudioObjectID, address: AudioObjectPropertyAddress) -> Option<u32> {
+    let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;
-    // SAFETY: the property is a 32 bit integer, and the output buffer matches `size`.
+    // SAFETY: valid pointers, and the output buffer matches `size`.
     let status = unsafe {
         AudioObjectGetPropertyData(
             device,
-            NonNull::from(&global(kAudioDevicePropertyDeviceIsAlive)),
+            NonNull::from(&address),
             0,
             std::ptr::null(),
             NonNull::from(&mut size),
-            NonNull::from(&mut alive).cast(),
+            NonNull::from(&mut value).cast(),
         )
     };
-    status == 0 && alive != 0
+    (status == 0).then_some(value)
 }
 
 /// Runs on a Mac only, in CI.
@@ -196,8 +222,7 @@ mod tests {
         AudioObjectGetPropertyDataSize, kAudioDevicePropertyBufferFrameSize,
         kAudioDevicePropertyDeviceUID, kAudioDevicePropertyNominalSampleRate,
         kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeOutput, kAudioStreamPropertyPhysicalFormat,
-        kAudioStreamPropertyVirtualFormat,
+        kAudioStreamPropertyPhysicalFormat, kAudioStreamPropertyVirtualFormat,
     };
     use objc2_core_foundation::CFRetained;
     use opencomm_core::events::AlertLevel;

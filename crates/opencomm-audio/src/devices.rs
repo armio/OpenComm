@@ -28,9 +28,9 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Lists the devices of the default cpal host. Keeps no state and opens no stream.
 ///
-/// The number of input channels is the maximum over `supported_input_configs()` on macOS, because
-/// the default configuration covers only the first CoreAudio stream of a device. On macOS an output
-/// is an internal speaker only with data source `ispk` or the uid `BuiltInSpeakerDevice`.
+/// The number of input channels on macOS is the sum over all CoreAudio streams of a device, which can
+/// have any sample format. On macOS an output is an internal speaker only with data source `ispk` or
+/// the uid `BuiltInSpeakerDevice`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpalDevices;
 
@@ -69,10 +69,7 @@ impl AudioDevices for CpalDevices {
 
 #[cfg(target_os = "macos")]
 fn is_internal_speaker(id: &cpal::DeviceId) -> bool {
-    // The id is "coreaudio:<uid>", and the uid may contain colons.
-    id.to_string()
-        .split_once(':')
-        .is_some_and(|(_, uid)| crate::macos::is_internal_speaker(uid))
+    crate::macos::is_internal_speaker(uid(&id.to_string()))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -109,24 +106,45 @@ struct Current {
     sample_format: SampleFormat,
 }
 
-/// All input channels, and the rate at which the device runs right now.
+/// All input channels, and the rate at which the device runs right now. Not from cpal, which
+/// refuses every device whose samples are not `f32` or `i16`; our own unit converts them all.
+#[cfg(target_os = "macos")]
+fn probe(device: &cpal::Device) -> Result<Current, cpal::Error> {
+    let id = device.id()?.to_string();
+    let device = crate::macos::device_from_uid(uid(&id))
+        .ok_or_else(|| cpal::Error::new(ErrorKind::DeviceNotAvailable))?;
+    let unknown = |what| cpal::Error::with_message(ErrorKind::BackendError, what);
+    let rate = crate::macos::nominal_rate(device)
+        .ok_or_else(|| unknown("the device does not tell its sample rate"))?;
+    let channels = crate::macos::input_channels(device)
+        .and_then(|channels| u16::try_from(channels).ok())
+        .ok_or_else(|| unknown("the device does not tell its number of inputs"))?;
+    Ok(Current {
+        format: StreamFormat {
+            sample_rate: rate as u32,
+            channels,
+        },
+    })
+}
+
+/// All input channels, and the rate at which the device runs right now. ALSA lists possibilities as
+/// `supported_input_configs` (often up to 64 channels) and not what the device has.
+#[cfg(not(target_os = "macos"))]
 fn probe(device: &cpal::Device) -> Result<Current, cpal::Error> {
     let config = device.default_input_config()?;
-    let mut channels = config.channels();
-    // ALSA lists possibilities there (often up to 64) and not what the device has.
-    if cfg!(target_os = "macos") {
-        for range in device.supported_input_configs()? {
-            channels = channels.max(range.channels());
-        }
-    }
     Ok(Current {
         format: StreamFormat {
             sample_rate: config.sample_rate(),
-            channels,
+            channels: config.channels(),
         },
-        #[cfg(not(target_os = "macos"))]
         sample_format: config.sample_format(),
     })
+}
+
+/// The id is "coreaudio:<uid>", and the uid may contain colons.
+#[cfg(target_os = "macos")]
+fn uid(id: &str) -> &str {
+    id.split_once(':').map_or(id, |(_, uid)| uid)
 }
 
 /// By the exact id, or else by name: the CoreAudio id of a USB device without a serial number
@@ -264,9 +282,7 @@ fn start(
     sink: RtSink,
     stats: Arc<StreamStats>,
 ) -> Result<Box<dyn Send>, OpenError> {
-    // The id is "coreaudio:<uid>", and the uid may contain colons.
-    let uid = id.split_once(':').map_or(id, |(_, uid)| uid);
-    let unit = crate::auhal::InputUnit::open(uid, current.format, sink, stats)
+    let unit = crate::auhal::InputUnit::open(uid(id), current.format, sink, stats)
         .map_err(OpenError::Failed)?;
     Ok(Box::new(unit))
 }
@@ -400,6 +416,13 @@ mod tests {
         for selector in ["", "no such device", "alsa:nothing", "coreaudio:nothing"] {
             assert!(DeviceOpener.open(selector, None).is_err(), "{selector:?}");
             assert_eq!(DeviceOpener.probe(selector, None), None);
+        }
+        // Not an error of the device, so that it is called "not connected".
+        if cfg!(target_os = "linux") {
+            let error = DeviceOpener
+                .open("alsa:nothing", Some("No such device"))
+                .err();
+            assert_eq!(error, Some(OpenError::NotFound("No such device".into())));
         }
         assert_eq!(
             OpenError::NotFound("Dante Virtual Soundcard".into()).to_string(),

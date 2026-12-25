@@ -1,16 +1,18 @@
 //! CoreAudio calls that cpal does not offer. Read-only: nothing here writes a device property.
 
 use objc2_core_audio::{
-    AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectID,
-    AudioObjectPropertyAddress, AudioObjectPropertyScope, AudioObjectPropertySelector,
-    AudioObjectRemovePropertyListener, kAudioDevicePropertyDataSource,
-    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyTransportType,
-    kAudioDeviceTransportTypeBuiltIn, kAudioHardwarePropertyDevices,
-    kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+    AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
+    AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyScope,
+    AudioObjectPropertySelector, AudioObjectRemovePropertyListener, kAudioDevicePropertyDataSource,
+    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreamConfiguration,
+    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBuiltIn,
+    kAudioHardwarePropertyDevices, kAudioHardwarePropertyTranslateUIDToDevice,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
+use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
 use objc2_core_foundation::CFString;
-use std::{ffi::c_void, ptr::NonNull};
+use std::{ffi::c_void, mem::offset_of, ptr::NonNull};
 
 type Callback = Box<dyn Fn() + Send + Sync>;
 
@@ -167,6 +169,67 @@ pub fn nominal_rate(device: AudioObjectID) -> Option<f64> {
             0f64,
         )
     }
+}
+
+/// The number of inputs, over all streams of a device.
+pub fn input_channels(device: AudioObjectID) -> Option<u32> {
+    let address = AudioObjectPropertyAddress {
+        mSelector: kAudioDevicePropertyStreamConfiguration,
+        mScope: kAudioObjectPropertyScopeInput,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut size = 0u32;
+    // SAFETY: valid pointers.
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(
+            device,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    // The list has a variable length. Whole `AudioBufferList`s, for the alignment and so that the
+    // header can always be read; the zeros mean no buffer.
+    let empty = AudioBufferList {
+        mNumberBuffers: 0,
+        mBuffers: [AudioBuffer {
+            mNumberChannels: 0,
+            mDataByteSize: 0,
+            mData: std::ptr::null_mut(),
+        }],
+    };
+    let length = (size as usize)
+        .div_ceil(size_of::<AudioBufferList>())
+        .max(1);
+    let mut memory = vec![empty; length];
+    let list = NonNull::new(memory.as_mut_ptr())?;
+    // SAFETY: valid pointers, and `size` limits the write to `memory`.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            list.cast(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let bytes = size_of::<AudioBufferList>() * length;
+    let room = (bytes - offset_of!(AudioBufferList, mBuffers)) / size_of::<AudioBuffer>();
+    // SAFETY: `memory` is initialized, and `room` buffers fit after the header.
+    let buffers = unsafe {
+        let count = (*list.as_ptr()).mNumberBuffers as usize;
+        let first = (&raw const (*list.as_ptr()).mBuffers).cast::<AudioBuffer>();
+        std::slice::from_raw_parts(first, count.min(room))
+    };
+    Some(buffers.iter().map(|buffer| buffer.mNumberChannels).sum())
 }
 
 /// Reads a property of fixed size into `value`.

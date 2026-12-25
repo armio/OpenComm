@@ -12,9 +12,10 @@ mod device;
 
 use device::DeviceOutput;
 use opencomm_core::{
-    api::ApiError,
+    api::{ApiError, DeviceList, ErrorCode},
+    config::AUTO_OUTPUT,
     events::AlertLevel,
-    traits::{AlertTone, AudioDevices, PlatformError, ToneCallback},
+    traits::{AlertTone, AudioDevices, AudioError, PlatformError, ToneCallback},
 };
 use std::{
     f32::consts::TAU,
@@ -22,7 +23,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     time::{Duration, Instant},
 };
@@ -91,6 +92,8 @@ const DRAIN: Duration = Duration::from_millis(80);
 /// How much longer than the tone the playback may take before the device counts as dead.
 const PATIENCE: Duration = Duration::from_millis(1500);
 const FADE_OUT_MS: u32 = 5;
+/// For the device list. Normally it needs some hundred milliseconds.
+const LIST_LIMIT: Duration = Duration::from_secs(2);
 
 struct Job {
     tone: AlertTone,
@@ -115,14 +118,23 @@ pub struct AlertPlayer {
 impl AlertPlayer {
     /// When the thread cannot start, every tone reports an error.
     pub fn spawn(devices: Arc<dyn AudioDevices>) -> Self {
-        Self::with_output(devices, DeviceOutput)
+        // On macOS the first alert may be the one about an audio driver that hangs, and then only an
+        // older list can tell where to play. ALSA opens the devices to list them, which could get in
+        // the way of the capture that starts now.
+        Self::with_output(devices, DeviceOutput, cfg!(target_os = "macos"))
     }
 
-    fn with_output(devices: Arc<dyn AudioDevices>, output: impl Output) -> Self {
+    fn with_output(devices: Arc<dyn AudioDevices>, output: impl Output, list_first: bool) -> Self {
         let (jobs, receiver) = sync_channel(16);
         let thread = std::thread::Builder::new()
             .name("alert-tone".into())
-            .spawn(move || run(&receiver, devices.as_ref(), &output));
+            .spawn(move || {
+                let mut lister = Lister::new(devices);
+                if list_first {
+                    lister.ask();
+                }
+                run(&receiver, &mut lister, &output);
+            });
         if let Err(error) = thread {
             tracing::error!("no alert tones, the thread did not start: {error}");
         }
@@ -148,6 +160,8 @@ fn playback(message: impl Into<String>) -> PlatformError {
 /// Opens a device and starts a tone. A trait so that the rules can be tested without sound.
 trait Output: Send + 'static {
     fn open(&self, device_id: &str, tone: &AlertTone) -> Result<Box<dyn Playing>, String>;
+    /// What the device is right now, without the device list. False when in doubt.
+    fn is_internal_speaker(&self, device_id: &str) -> bool;
 }
 
 trait Playing {
@@ -159,7 +173,86 @@ trait Playing {
     fn stop(&self);
 }
 
-fn run(jobs: &Receiver<Job>, devices: &dyn AudioDevices, output: &dyn Output) {
+/// Lists the devices on another thread. The list asks every driver, and one that hangs must not
+/// silence the alerts on a device that works.
+struct Lister {
+    devices: Arc<dyn AudioDevices>,
+    /// The list that runs now, and since when. While one hangs, no other is started.
+    running: Option<(Instant, Receiver<Result<DeviceList, AudioError>>)>,
+    last: Option<DeviceList>,
+}
+
+impl Lister {
+    fn new(devices: Arc<dyn AudioDevices>) -> Self {
+        Self {
+            devices,
+            running: None,
+            last: None,
+        }
+    }
+
+    /// Starts a list if none is running.
+    fn ask(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        let (sender, answer) = sync_channel(1);
+        let devices = self.devices.clone();
+        let thread = std::thread::Builder::new()
+            .name("list-devices".into())
+            .spawn(move || {
+                let _ = sender.send(devices.list());
+            });
+        if let Err(error) = thread {
+            // The answer is then an error at once.
+            tracing::error!("cannot list the audio devices, the thread did not start: {error}");
+        }
+        self.running = Some((Instant::now(), answer));
+    }
+
+    /// The devices of now, or the last known ones when a driver does not answer. The second value is
+    /// true when the list is new.
+    fn list(&mut self) -> Result<(DeviceList, bool), PlatformError> {
+        // A list from before this tone is old, but better than none.
+        if let Some((_, answer)) = &self.running {
+            match answer.try_recv() {
+                Ok(result) => {
+                    self.running = None;
+                    self.last = result.ok().or(self.last.take());
+                }
+                Err(TryRecvError::Disconnected) => self.running = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        self.ask();
+        let Some((since, answer)) = &self.running else {
+            return Err(playback("internal error"));
+        };
+        let result = answer.recv_timeout(LIST_LIMIT.saturating_sub(since.elapsed()));
+        match result {
+            Ok(result) => {
+                self.running = None;
+                let list = result.map_err(|error| PlatformError::Device(ApiError::from(error)))?;
+                self.last = Some(list.clone());
+                Ok((list, true))
+            }
+            Err(RecvTimeoutError::Timeout) => match &self.last {
+                Some(list) => Ok((list.clone(), false)),
+                None => Err(PlatformError::Device(ApiError::new(
+                    ErrorCode::Timeout,
+                    "the audio system does not answer",
+                ))),
+            },
+            // The list panicked.
+            Err(RecvTimeoutError::Disconnected) => {
+                self.running = None;
+                Err(playback("internal error"))
+            }
+        }
+    }
+}
+
+fn run(jobs: &Receiver<Job>, devices: &mut Lister, output: &dyn Output) {
     let mut next: Option<Job> = None;
     // One line per kind of problem, not one per message of a show.
     let mut last_problem = None;
@@ -185,19 +278,20 @@ fn run(jobs: &Receiver<Job>, devices: &dyn AudioDevices, output: &dyn Output) {
 fn play_one(
     tone: &AlertTone,
     jobs: &Receiver<Job>,
-    devices: &dyn AudioDevices,
+    devices: &mut Lister,
     output: &dyn Output,
     next: &mut Option<Job>,
 ) -> Result<(), PlatformError> {
     // Listed for each tone: devices come and go, and the internal speakers of some Macs turn into
     // the headphone jack when something is plugged in.
-    let list = devices
-        .list()
-        .map_err(|error| PlatformError::Device(ApiError::from(error)))?;
+    let (list, is_new) = devices.list()?;
     let device = list
         .find_output(&tone.device)
         .map_err(PlatformError::Device)?;
     let failed = |reason: &str| playback(format!("{}: {reason}", device.name));
+    if !is_new && tone.device == AUTO_OUTPUT && !output.is_internal_speaker(&device.id) {
+        return Err(failed("it may not be the internal speaker any more"));
+    }
     let playing = output
         .open(&device.id, tone)
         .map_err(|error| failed(&error))?;
@@ -281,11 +375,8 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opencomm_core::{
-        api::{DeviceList, ErrorCode, OutputDevice},
-        traits::AudioError,
-    };
-    use std::sync::{Mutex, mpsc};
+    use opencomm_core::api::OutputDevice;
+    use std::sync::{Mutex, atomic::AtomicUsize, mpsc};
 
     const LEVELS: [AlertLevel; 2] = [AlertLevel::Normal, AlertLevel::Keyword];
     const RATES: [u32; 5] = [8_000, 44_100, 48_000, 96_000, 192_000];
@@ -413,6 +504,8 @@ mod tests {
         opened: Arc<Mutex<Vec<(String, AlertLevel)>>>,
         length: Duration,
         fails: bool,
+        /// Something is plugged into the headphone jack.
+        headphones: Arc<AtomicBool>,
     }
 
     struct FakePlaying {
@@ -429,6 +522,9 @@ mod tests {
                 stopped: AtomicBool::new(false),
                 fails: self.fails,
             }))
+        }
+        fn is_internal_speaker(&self, id: &str) -> bool {
+            id == speakers().id && !self.headphones.load(Relaxed)
         }
     }
 
@@ -464,14 +560,24 @@ mod tests {
             length_ms: u64,
             fails: bool,
         ) -> Self {
+            Self::with(Arc::new(FakeDevices(devices)), length_ms, fails, false)
+        }
+
+        fn with(
+            devices: Arc<dyn AudioDevices>,
+            length_ms: u64,
+            fails: bool,
+            list_first: bool,
+        ) -> Self {
             let output = FakeOutput {
                 opened: Arc::default(),
                 length: Duration::from_millis(length_ms),
                 fails,
+                headphones: Arc::default(),
             };
             let (sender, results) = mpsc::channel();
             Self {
-                player: AlertPlayer::with_output(Arc::new(FakeDevices(devices)), output.clone()),
+                player: AlertPlayer::with_output(devices, output.clone(), list_first),
                 output,
                 results,
                 sender,
@@ -596,6 +702,84 @@ mod tests {
             assert!(hanging.result().1.is_err());
         }
         assert_eq!(hanging.opened().len(), 2);
+    }
+
+    /// Hangs while the test holds the lock, as a list does that asks a dead driver.
+    struct HangingDevices {
+        driver: Mutex<()>,
+        calls: AtomicUsize,
+    }
+
+    impl AudioDevices for HangingDevices {
+        fn list(&self) -> Result<DeviceList, AudioError> {
+            self.calls.fetch_add(1, Relaxed);
+            drop(self.driver.lock().unwrap());
+            FakeDevices(Ok(vec![pa(), speakers()])).list()
+        }
+    }
+
+    fn hanging() -> Arc<HangingDevices> {
+        Arc::new(HangingDevices {
+            driver: Mutex::new(()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    #[test]
+    fn a_driver_that_hangs_does_not_silence_the_alerts() {
+        let devices = hanging();
+        let rig = Rig::with(devices.clone(), 1, false, false);
+        rig.play(AlertLevel::Normal, "auto");
+        assert_eq!(rig.result().1, Ok(()));
+
+        let hang = devices.driver.lock().unwrap();
+        let start = Instant::now();
+        rig.play(AlertLevel::Keyword, "auto");
+        assert_eq!(rig.result().1, Ok(()));
+        assert!(start.elapsed() < LIST_LIMIT + Duration::from_secs(1));
+        // The next ones do not wait, and there is only one thread that hangs.
+        let start = Instant::now();
+        for _ in 0..3 {
+            rig.play(AlertLevel::Keyword, "auto");
+            assert_eq!(rig.result().1, Ok(()));
+        }
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(devices.calls.load(Relaxed), 2);
+        assert!(rig.opened().iter().all(|(id, _)| *id == speakers().id));
+
+        // An old list does not know about headphones, and that jack may feed the PA.
+        rig.output.headphones.store(true, Relaxed);
+        let opened = rig.opened().len();
+        rig.play(AlertLevel::Keyword, "auto");
+        assert!(rig.result().1.is_err());
+        assert_eq!(rig.opened().len(), opened);
+        rig.output.headphones.store(false, Relaxed);
+
+        // When the driver answers again, the list is new for the next tone.
+        drop(hang);
+        std::thread::sleep(Duration::from_millis(100));
+        rig.play(AlertLevel::Keyword, "auto");
+        assert_eq!(rig.result().1, Ok(()));
+        assert_eq!(devices.calls.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn without_any_list_a_tone_ends_with_an_error() {
+        let devices = hanging();
+        let _hang = devices.driver.lock().unwrap();
+        let rig = Rig::with(devices.clone(), 1, false, false);
+        assert_eq!(rig.refused("auto"), ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn the_list_from_the_start_serves_the_first_alert() {
+        let devices = hanging();
+        let rig = Rig::with(devices.clone(), 1, false, true);
+        std::thread::sleep(Duration::from_millis(200));
+        let _hang = devices.driver.lock().unwrap();
+        rig.play(AlertLevel::Normal, "auto");
+        assert_eq!(rig.result().1, Ok(()));
+        assert_eq!(devices.calls.load(Relaxed), 2);
     }
 
     #[test]

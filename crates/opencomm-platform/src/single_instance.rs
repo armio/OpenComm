@@ -72,10 +72,8 @@ pub fn acquire(paths: &AppPaths) -> io::Result<Instance> {
         });
     let (listener, socket, socket_error) = match bound {
         Ok((listener, socket)) => (Some(listener), Some(socket), None),
-        Err(error) => {
-            tracing::error!("no control socket, so the command line cannot reach the app: {error}");
-            (None, None, Some(error.to_string()))
-        }
+        // The controller logs and reports it.
+        Err(error) => (None, None, Some(error.to_string())),
     };
     Ok(Instance::Primary(Primary {
         listener,

@@ -34,6 +34,11 @@ impl Playing for CpalPlaying {
 }
 
 impl Output for DeviceOutput {
+    /// Nothing here tells.
+    fn is_internal_speaker(&self, _device_id: &str) -> bool {
+        false
+    }
+
     fn open(&self, device_id: &str, tone: &AlertTone) -> Result<Box<dyn Playing>, String> {
         let id: cpal::DeviceId = device_id
             .parse()

@@ -7,7 +7,7 @@ use std::{
     sync::{
         Arc,
         atomic::{
-            AtomicBool, AtomicU8, AtomicU64,
+            AtomicBool, AtomicI32, AtomicU8, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
             fence,
         },
@@ -49,7 +49,20 @@ pub struct StreamStats {
     pub frames_dropped: AtomicU64,
     /// Overloads reported by the audio system.
     pub xruns: AtomicU64,
+    /// Error code of a buffer that the system did not hand over. The supervisor logs it and sets it
+    /// back to 0.
+    pub render_error: AtomicI32,
     fault: AtomicU8,
+}
+
+/// CoreAudio errors are numbers or four characters.
+pub fn os_status(status: i32) -> String {
+    let code = status.to_be_bytes();
+    if code.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
+        format!("'{}'", String::from_utf8_lossy(&code))
+    } else {
+        format!("error {status}")
+    }
 }
 
 impl StreamStats {
