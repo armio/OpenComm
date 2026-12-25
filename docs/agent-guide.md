@@ -12,7 +12,8 @@ There are three ways. All of them do the same things and give the same errors.
 2. **Command line**: `opencomm <command> --json` prints JSON to stdout. On a Mac the program is
    `/Applications/OpenComm.app/Contents/MacOS/opencomm`.
 3. **The file `config.toml`** (`opencomm config path` prints where it is). The app reloads it when you
-   save it. Run `opencomm config validate <file>` before you put a new version in place.
+   save it. Run `opencomm config validate <file>` before you put a new version in place. A device in
+   the file is not compared with the connected ones: check `get_status` after the change.
 
 When a call fails with `app_not_running`, call `launch_app` (command line: `opencomm launch`). The
 configuration and the list of devices also work while the app is closed.
@@ -30,8 +31,13 @@ configuration and the list of devices also work while the app is closed.
 - **Do not guess.** List the devices, then ask the user which one to use and who is on which channel.
 - Channel numbers are 1-based, as printed on the interface and shown in Dante Controller.
 - The transcription contains errors. Say so when something important depends on one message. A message
-  with `"unclear": true` means that somebody spoke, but the text is probably wrong: report that the
-  channel spoke, not the words. It never raises a keyword alert.
+  with `"unclear": true` means that somebody spoke, but the text is probably wrong, or empty when
+  nothing was understood: report that the channel spoke, not the words. It never raises a keyword
+  alert. The mark finds only a part of the wrong messages, so a message without it can be wrong too.
+- **You may be sending the transcript away.** If you run on a cloud service, everything you read goes to
+  your provider. Make sure that the user knows this before you follow the comms.
+- `latency_ms` says how long after the speech the text came. With a high value the message is an old
+  call, not a new one.
 
 ## Set up from zero
 
@@ -42,18 +48,25 @@ configuration and the list of devices also work while the app is closed.
    ```json
    {"device": "<id>", "channels": [{"index": 1, "name": "Stage Manager"}, {"index": 2, "name": "Director", "color": "#E4572E"}]}
    ```
+   Read `warnings` in the answer. A device that is not connected is accepted with a warning while
+   capture is stopped. While capture runs, it is refused with `device_not_found`, because it would
+   stop the audio of the show; `"force": true` chooses it all the same.
 4. `update_config`:
    ```json
-   {"patch": {"transcription": {"vocabulary": ["Marisol", "cue", "standby", "monitores"]}, "alerts": {"keywords": ["audio", "sonido", {"word": "FOH", "aliases": ["front of house", "iPhone H"]}, "monitores"]}}}
+   {"patch": {"transcription": {"vocabulary": ["Marisol", "cue", "standby", "monitores"]}, "alerts": {"keywords": ["audio", "sonido", {"word": "FOH", "aliases": ["front of house"]}, "monitores"]}}}
    ```
    Lists are replaced as a whole. Send the complete keyword list, not only the new word: read the
    current one with `get_config` first. Only models with `uses_vocabulary` in `list_models` use the
-   vocabulary. There is no language setting.
+   vocabulary. There is no language setting. Keywords also match other spellings of the same call, so
+   these need no alias: "standby" finds "stand by", "prevenidos" and, at the start of a sentence,
+   "atentos"; "Q42" finds "Q-42", "cue forty two", "cue cuarenta y dos" and "pie 42".
 5. `list_models`. When the active model is `not_downloaded`, call `download_model`, then call
    `list_models` every few seconds until the state is `ready`. The app loads the model by itself.
    The model marked `recommended` fits the memory of this computer best. When it is not the active
    one, offer it to the user, then set `transcription.model` and download it.
 6. `start_capture`, then `get_status` after a second. `capture.reason` says why a device is not open.
+   At the first start macOS asks the user for the microphone, and then for notifications: the state is
+   `starting` until they answer.
    Ask someone to talk: `peak_dbfs` of that channel must rise above about -50. When it stays below
    -90, the channel number or the Dante routing is wrong. `null` means that no device is open.
 7. Tell the user what you set, and the path of the configuration file from `get_config`.
@@ -68,9 +81,15 @@ To start listening whenever the app opens, set `input.auto_start` to `true`.
 3. `"keywords_only": true` returns only messages with an alert keyword.
    `"channels": ["Stage Manager"]` or `"channels": [1]` returns only one sender.
 
-Message ids only go up, also after a restart and in a new session, so an old `since_id` stays valid.
+Message ids go up, also after a restart and in a new session, so an old `since_id` normally stays
+valid. The exception is a log that was deleted or could not be read: when your `since_id` is higher
+than every id in the log, the answer comes at once with `"ids_restarted": true` and without messages.
+Go on with its `next_since_id`, and call `get_transcript` without `since_id` to see what you missed.
+
 Messages with `"kind": "system"` come from the app. `audio_missed`, `device_lost` and
-`transcription_failed` mean that something was said that is not in the log.
+`transcription_failed` mean that something may have been said that is not in the log. `loss` gives the
+cause and `duration_ms` the length. `log_restored` means that messages were only in memory for a while
+and are in the folder again.
 
 On the command line: `opencomm transcript --follow --json` prints one JSON object per line.
 
@@ -87,7 +106,7 @@ After the show, `export_session` writes txt, csv, srt or json and returns the pa
 | Quiet speech gets lost | `update_config {"patch": {"vad": {"sensitivity": 70}}}` |
 | Noise becomes messages | `update_config {"patch": {"vad": {"sensitivity": 35}}}`; below 25 real messages get lost |
 | Sentences are cut in the middle | `update_config {"patch": {"vad": {"advanced": {"close_silence_ms": 1000}}}}` |
-| Several people on one party line | `update_config {"patch": {"vad": {"preset": "party-line"}}}` |
+| Several people on one party line | `update_config {"patch": {"vad": {"preset": "party-line"}}}`: joins fewer calls into one message and shows them a little sooner, with slightly more wrong words |
 | Music bleeds into channel 5 | `set_input {"channels": [{"index": 5, "gate_dbfs": -40}]}`, a little above the level of the music in `peak_dbfs`; `null` removes it |
 | Mute all alerts | `update_config {"patch": {"alerts": {"muted": true}}}` |
 | Larger text | `update_config {"patch": {"ui": {"font_scale": 1.5}}}` |
@@ -97,8 +116,17 @@ After the show, `export_session` writes txt, csv, srt or json and returns the pa
 of an answer say what happens to a running show:
 
 - `capture_restart`: about one second is not transcribed.
+- `capture_stop`: there is no input device any more, and nothing is heard until one is set. Capture
+  then goes on by itself, unless someone called `stop_capture`.
 - `model_reload`: nothing is lost; the old model works until the new one is ready.
 - `mcp_restart`: clients that use HTTP must connect again.
+
+`backup` in the answer is a copy of `config.toml` as it was before the change. To undo the change, copy
+it back over `config.toml`. When the same value changes several times in a row, `backup` stays the copy
+from before the first of these changes. The last ten copies stay.
+
+The settings under `mcp` (access, token, on or off) belong to the user. A tool call that changes one of
+them is refused as a whole with `read_only`. Only `mcp.port` is open to you.
 
 ## Tools
 
@@ -136,12 +164,13 @@ opencomm models list | download MODEL | cancel MODEL
 opencomm alert test [--keyword] | mute | unmute
 opencomm run --headless [--input-file WAV [--once]]    the app without a window, in this process
 opencomm mcp            MCP over stdin and stdout
-opencomm mcp headers    the HTTP header with the token, as JSON
+opencomm mcp headers    the HTTP header with the token, as JSON; an error when the app does not listen
 opencomm mcp token      only the token
 ```
 
 Exit codes: 0 done, 1 error, 2 wrong usage, 3 the app is not running, 4 invalid configuration. With
-`--json` an error is `{"error": {"code": ..., "message": ..., "hint": ...}}` on stdout.
+`--json` an error is `{"error": {"code": ..., "message": ..., "hint": ...}}` on stdout. The restrictions
+for agents (`read_only`) apply to MCP, not to the command line. Do not use it to get around them.
 
 ## Errors
 
@@ -152,30 +181,42 @@ Every error has a stable code, a sentence and often the next step.
 | `invalid_config` | Nothing changed. Correct the listed paths and send the patch again |
 | `config_file_invalid` | A person left `config.toml` broken. Show them the listed lines. Use `replace_invalid_file` only with their approval |
 | `conflict` | Someone else changed the configuration. Call `get_config` and try again |
-| `read_only` | The user has locked changes by agents (`mcp.access`). Ask them |
+| `read_only` | The user has locked changes by agents (`mcp.access`), or your change touches the settings under `mcp`. Nothing changed. Ask them |
 | `no_input_device` | Call `list_audio_devices`, ask the user, then call `set_input` |
-| `device_not_found`, `device_ambiguous` | Use the `id` of a connected device |
+| `device_not_found`, `device_ambiguous` | Use the `id` of a connected device. `force` in `set_input` only when the user wants a device that is not connected |
 | `permission_denied` | The user must allow it in System Settings, Privacy & Security. You cannot |
 | `model_not_downloaded`, `unknown_model` | See `list_models` |
-| `busy`, `timeout` | Wait a moment and try once more, then tell the user |
+| `busy` | Nothing happened. Wait a moment and try once more, then tell the user |
+| `timeout` | A call that changes something may have worked, unless the message says that nothing was changed. Call `get_status` or `get_config` first, then try once more |
 | `app_not_running` | Call `launch_app` |
 
-`get_status` also shows problems that no call caused: `last_error`, `config_issues`, `capture.reason`
-and `mcp_http`.
+An answer to a call comes within about 10 seconds, and for `wait_for_messages` within `timeout_s` and a
+little more. A change that the app could not begin in that time is given up and does not happen later.
+
+`get_status` also shows problems that no call caused: `config_issues`, `capture.reason`, `mcp_http` and
+`problems`, a list with `kind`, `since` and `error`. An entry disappears when its cause does.
+
+| `kind` | Meaning |
+|---|---|
+| `input_device` | The device is not connected. The app waits for it and never uses another one |
+| `audio_driver` | The audio driver does not answer. Reconnect the device or restart the computer |
+| `capture` | Capture could not start, or ended by itself and is started again |
+| `transcription_behind` | The computer is too slow for the model. Speech that waits longer than `transcription.max_wait_s` is dropped and gives an `audio_missed` message. Offer a faster model |
+| `model`, `model_on_processor` | The model is not loaded, or runs without the graphics processor, which is slow |
+| `log`, `clips` | Messages or audio clips are not saved. Messages stay in memory, and the app tries again every 5 seconds. Tell the user before they close the app |
+| `sound`, `download`, `socket` | The last alert sound, the last download, or the command line and the bridge do not work |
 
 ## Register the MCP server
 
 The bridge (`opencomm mcp`) is the best choice: it needs no token, does not depend on a port, and can
 open the app.
 
-**Claude Code**, for all projects:
+Any client that starts a local (stdio) server needs these two values:
 
-```bash
-claude mcp add --scope user opencomm -- /Applications/OpenComm.app/Contents/MacOS/opencomm mcp
-```
+- command: `/Applications/OpenComm.app/Contents/MacOS/opencomm`
+- arguments: `mcp`
 
-**Claude Desktop**: open Settings, Developer, Edit Config, add this to
-`claude_desktop_config.json`, then quit and open Claude Desktop again:
+Many clients keep them in a JSON file of this form:
 
 ```json
 {
@@ -188,18 +229,29 @@ claude mcp add --scope user opencomm -- /Applications/OpenComm.app/Contents/MacO
 }
 ```
 
-**Over HTTP**, while the app runs, at `http://127.0.0.1:47823/mcp` with the header
-`Authorization: Bearer <token>`. For Claude Code, `headersHelper` reads the token at each connection:
+**Over HTTP**, while the app runs: the address is `http://127.0.0.1:47823/mcp`, with the header
+`Authorization: Bearer <token>`. `opencomm mcp headers` prints this header as JSON for clients that can
+ask a command for it.
 
-```bash
-claude mcp add-json --scope user opencomm \
-  '{"type":"http","url":"http://127.0.0.1:47823/mcp","headersHelper":"/Applications/OpenComm.app/Contents/MacOS/opencomm mcp headers"}'
-```
+The risk of HTTP: the client sends the token to whatever program has the port. While OpenComm is closed,
+another program on this computer could take the port, receive the token, and use it later. `opencomm mcp
+headers` therefore fails when the app is not running or does not listen on its port, but a client with a
+stored token has no such check. The bridge does not have this problem.
 
 When another program uses the port, `get_status` shows `mcp_http.state` as `port_busy`. The app never
 moves to another port by itself; set `mcp.port`. The token is in the file `mcp-token` beside
 `config.toml`: never print it into a chat or a log. To replace it, delete the file and
-run `opencomm mcp token`: the old token stops working at once.
+run `opencomm mcp token`: the old token stops working at once. The app serves at most 64 HTTP
+connections at a time and closes one that sends no complete request header for 10 seconds.
 
-The user can limit agents to reading with `mcp.access = "read_only"`, or switch HTTP off with
-`mcp.enabled = false`. The bridge keeps working in both cases.
+The user can limit agents to reading with `mcp.access = "read_only"`, which also counts for the bridge,
+or switch HTTP off with `mcp.enabled = false`; the bridge then keeps working.
+
+### Examples for some clients
+
+Not tried with this version. The documentation of the client counts.
+
+- Claude Code, bridge: `claude mcp add --scope user opencomm -- /Applications/OpenComm.app/Contents/MacOS/opencomm mcp`
+- Claude Code, HTTP: in the JSON of the server, `headersHelper` can be the command
+  `/Applications/OpenComm.app/Contents/MacOS/opencomm mcp headers`.
+- Claude Desktop: the JSON above, in the file that Settings, Developer, Edit Config opens.
