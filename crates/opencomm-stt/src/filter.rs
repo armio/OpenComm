@@ -222,26 +222,15 @@ pub(crate) fn needs_second_opinion(text: &str) -> bool {
         || (!line.is_empty() && line.chars().all(|c| "うん".contains(c)))
 }
 
-/// Share of the letters that may differ between two decodes of the same speech.
-///
-/// Neither the voice detection nor the level nor the length of a text separates a wrong message from
-/// a correct one. This does: a model that guesses gives another answer when the audio is cut a
-/// little differently.
-///
-/// Measured with Cohere Transcribe 2 on 538 noisy and clean clips: marks 33 of 66 messages with half
-/// of the words wrong or more, and 3 of 357 correct ones (three of 165 in the set that this value was
-/// chosen on, none of 192 in the other). It does not find a wrong word that the model hears the same
-/// way twice, such as "Yeah." for "Go.".
-const MAX_DIFFERENCE: f32 = 1.0 / 3.0;
-
-/// Whether two decodes of the same speech are different texts. Compares letters and digits without
-/// spaces, so "stand by" and "Standby." are equal, and so are "Q42" and "cue forty two".
-pub(crate) fn are_different(first: &str, second: &str) -> bool {
+/// How much two decodes of the same speech differ, as a share of the letters of the first. Compares
+/// letters and digits without spaces, so "stand by" and "Standby." are equal, and so are "Q42" and
+/// "cue forty two".
+pub(crate) fn difference(first: &str, second: &str) -> f32 {
     let letters = |text: &str| words(text).concat().chars().collect::<Vec<_>>();
     let length = letters(first).len();
     let (first, second) = without_equal_numbers(first, second);
     let (second, first) = without_equal_numbers(&second, &first);
-    distance(&letters(&first), &letters(&second)) as f32 >= MAX_DIFFERENCE * length.max(1) as f32
+    distance(&letters(&first), &letters(&second)) as f32 / length.max(1) as f32
 }
 
 /// Takes the numbers with digits in the first text, each with the letters or the word before it, out
@@ -266,6 +255,10 @@ fn without_equal_numbers(first: &str, second: &str) -> (String, String) {
         rest.push(word);
     }
     (rest.join(" "), second)
+}
+
+pub(crate) fn word_count(text: &str) -> usize {
+    words(text).len()
 }
 
 /// Levenshtein distance.
@@ -566,7 +559,7 @@ mod tests {
             ("Mute al playback.", "Mutea el playback."),
             ("Yeah.", "yeah"),
         ] {
-            assert!(!are_different(first, second), "{first} {second}");
+            assert!(difference(first, second) < 0.3, "{first} {second}");
         }
         for (first, second) in [
             ("Go away, Ken. Sorry.", "Go away, James. Love it."),
@@ -575,7 +568,7 @@ mod tests {
             ("Q12.", "Q forty."),
             ("Q12.", ""),
         ] {
-            assert!(are_different(first, second), "{first} {second}");
+            assert!(difference(first, second) > 0.4, "{first} {second}");
         }
         let count = |a: &str, b: &str| {
             let list = |text: &str| text.chars().collect::<Vec<_>>();

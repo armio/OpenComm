@@ -3,6 +3,7 @@
 //! On a Mac the model runs on the graphics processor (Metal), elsewhere on the processor.
 
 use crate::{
+    check,
     filter::{self, FilterConfig, Verdict},
     registry,
 };
@@ -24,18 +25,9 @@ use std::{
 use transcribe_cpp as tc;
 
 /// The model needs half a second. More padding makes it invent words.
-const MIN_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 2;
+pub(crate) const MIN_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 2;
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 
-/// Silence before and after the audio for the second opinion.
-const MARGIN: usize = SAMPLE_RATE_HZ as usize / 2;
-/// Taken off the silence before and after the speech for [`SpeechEngine::is_stable`]. The margins of
-/// the models that need it are longer.
-const TRIM_START: usize = SAMPLE_RATE_HZ as usize / 4;
-const TRIM_END: usize = SAMPLE_RATE_HZ as usize / 5;
-/// The check of the text may add about this much to the delay of a message. A slow computer has no
-/// time for it, and neither has a busy one.
-const CHECK_BUDGET: Duration = Duration::from_secs(1);
 /// Audio up to this length runs with [`SHORT_CONTEXT`].
 const SHORT_AUDIO_MS: u32 = 8_000;
 /// Tokens that a short utterance can use, several times more than anyone can say. Cohere sometimes
@@ -182,9 +174,7 @@ impl SpeechEngine {
         audio: &[f32],
         options: &TranscribeOptions,
     ) -> Result<bool, SttError> {
-        let mut padded = vec![0.0; audio.len() + 2 * MARGIN];
-        padded[MARGIN..MARGIN + audio.len()].copy_from_slice(audio);
-        let result = self.run(&padded, options);
+        let result = self.run(&check::padded(audio), options);
         if options.cancel.is_cancelled() {
             return Err(SttError::Cancelled);
         }
@@ -192,28 +182,25 @@ impl SpeechEngine {
         Ok(result.map_or(true, |t| t.text.chars().any(char::is_alphanumeric)))
     }
 
-    /// Whether the model gives about the same text for audio with a little less silence around it.
-    ///
-    /// Cohere has no confidence value, and this is the only measure found that separates its wrong
-    /// messages from the correct ones.
-    fn is_stable(
+    /// See [`check::is_doubtful`]. Models with a confidence value do not need it.
+    fn is_doubtful(
         &mut self,
         text: &str,
         audio: &[f32],
         options: &TranscribeOptions,
+        started: Instant,
     ) -> Result<bool, SttError> {
-        let end = audio.len().saturating_sub(TRIM_END);
-        let Some(trimmed) = audio
-            .get(TRIM_START..end)
-            .filter(|a| a.len() >= MIN_SAMPLES)
-        else {
-            return Ok(true);
-        };
-        let result = self.run(trimmed, options);
+        let doubtful = check::is_doubtful(
+            text,
+            audio,
+            options,
+            || started.elapsed(),
+            |audio| self.run(audio, options).ok().map(|t| t.text),
+        );
         if options.cancel.is_cancelled() {
             return Err(SttError::Cancelled);
         }
-        Ok(result.map_or(true, |t| !filter::are_different(text, &t.text)))
+        Ok(doubtful)
     }
 
     fn run(&mut self, audio: &[f32], options: &TranscribeOptions) -> tc::Result<tc::Transcript> {
@@ -331,8 +318,7 @@ impl Transcriber for SpeechEngine {
             && !truncated
             && !foreign
             && transcript.confidence.is_none()
-            && started.elapsed() <= CHECK_BUDGET
-            && !self.is_stable(&transcript.text, &samples, options)?
+            && self.is_doubtful(&transcript.text, &samples, options, started)?
         {
             verdict = Verdict::Unclear;
         }

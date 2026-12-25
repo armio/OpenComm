@@ -11,8 +11,8 @@ use opencomm_core::{
     model::{ChannelIndex, UtteranceId},
     status::{ModelBackend, ModelState},
     traits::{
-        EngineChannel, EngineControl, EngineSettings, ModelSpec, RejectReason, SpeechMargins,
-        SttError, TranscribeOptions, Transcriber, TranscriberLoader, Transcript,
+        EngineChannel, EngineControl, EngineSettings, ModelSpec, RejectReason, SegmentMargins,
+        SpeechMargins, SttError, TranscribeOptions, Transcriber, TranscriberLoader, Transcript,
     },
 };
 use opencomm_engine::{Detectors, Engine, EngineParts, QUEUE_CAPACITY, run_to_end};
@@ -120,6 +120,7 @@ fn settings(channels: &[u16]) -> EngineSettings {
         vocabulary: vec![],
         keep_audio: false,
         max_wait: Duration::from_secs(120),
+        double_check: true,
     }
 }
 
@@ -1063,6 +1064,7 @@ fn a_file_runs_to_its_end_without_losing_anything() {
         // A file is never too late.
         &EngineSettings {
             max_wait: Duration::from_millis(1),
+            double_check: true,
             ..settings(&[1])
         },
         Detectors::custom(|| Box::new(LevelVad)),
@@ -1124,4 +1126,136 @@ fn margins_follow_the_loaded_model_and_the_user_wins() {
     around(&mut rig, "wide", 600);
     around(&mut rig, "plain", 300);
     rig.finish();
+}
+
+#[test]
+fn the_transcriber_knows_whether_other_speech_waits() {
+    let (tell, told) = mpsc::channel();
+    let (permit, permits) = mpsc::channel::<()>();
+    let ends = Mutex::new((tell, permits));
+    let script: Script = Arc::new(move |_: &[f32], options: &TranscribeOptions| {
+        let ends = ends.lock().unwrap();
+        ends.0
+            .send((options.other_speech.clone(), options.double_check))
+            .unwrap();
+        ends.1.recv_timeout(WAIT).unwrap();
+        text("x")
+    });
+    let mut rig = Rig::with_model(&[1, 2], script);
+    let next = || told.recv_timeout(WAIT).unwrap();
+
+    rig.source.say(1);
+    let (waiting, double_check) = next();
+    assert!(double_check && !waiting.is_waiting(), "nothing waits");
+    // Speech that arrives in the middle counts too.
+    rig.source.say(2);
+    rig.source.say(1);
+    rig.until_waiting(2);
+    assert!(waiting.is_waiting());
+    permit.send(()).unwrap();
+    let (waiting, _) = next();
+    assert!(waiting.is_waiting(), "one more waits");
+    permit.send(()).unwrap();
+    let (waiting, _) = next();
+    assert!(!waiting.is_waiting(), "this one was the last");
+
+    // What waited too long does not wait any more.
+    let mut late = settings(&[1, 2]);
+    late.max_wait = Duration::from_millis(900);
+    late.double_check = false;
+    rig.source.say(2);
+    rig.until_waiting(1);
+    assert!(waiting.is_waiting());
+    rig.engine.apply(late);
+    rig.until_waiting(0);
+    assert!(!waiting.is_waiting());
+    permit.send(()).unwrap();
+    rig.engine.apply(EngineSettings {
+        double_check: false,
+        ..settings(&[1, 2])
+    });
+    rig.until_finished(4);
+    rig.source.say(1);
+    assert!(!next().1, "the setting applies at once");
+    permit.send(()).unwrap();
+    rig.until_finished(5);
+    rig.finish();
+}
+
+#[test]
+fn the_transcriber_knows_how_much_real_audio_is_around_the_speech() {
+    let (tell, told) = mpsc::channel();
+    let tell = Mutex::new(tell);
+    let script: Script = Arc::new(move |audio: &[f32], options: &TranscribeOptions| {
+        // The scripted detector is exact to its frame: everything outside of the speech is silence.
+        let loud = |x: &f32| x.abs() > 0.1;
+        let before = audio.iter().position(loud).unwrap() / 16;
+        let after = audio.iter().rev().position(loud).unwrap() / 16;
+        let real = (before as u32, after as u32);
+        tell.lock().unwrap().send((options.margins, real)).unwrap();
+        text("x")
+    });
+    let mut rig = Rig::with_model(&[1], script);
+    let check = |expected: (u32, u32)| {
+        let (margins, real): (SegmentMargins, _) = told.recv_timeout(WAIT).unwrap();
+        for (margin, real, expected) in [
+            (margins.before_ms, real.0, expected.0),
+            (margins.after_ms, real.1, expected.1),
+        ] {
+            assert!(margin.abs_diff(real) <= 16, "{margin} {real}");
+            assert!((expected..=expected + 32).contains(&margin), "{margin}");
+        }
+    };
+    let own = |before, after| {
+        let mut own = settings(&[1]);
+        own.vad.advanced.pre_roll_ms = Some(before);
+        own.vad.advanced.post_roll_ms = Some(after);
+        own
+    };
+    rig.source.quiet(1, 100);
+    rig.source.say(1);
+    check((300, 200));
+    rig.engine.apply(own(100, 50));
+    rig.source.quiet(1, 100);
+    rig.source.say(1);
+    check((100, 48));
+    // Speech at the very beginning has nothing before it, whatever the settings say.
+    rig.engine.apply(own(700, 500));
+    rig.source.begin(2);
+    rig.source.say(1);
+    check((0, 500));
+    rig.finish();
+}
+
+#[test]
+fn in_a_file_no_speech_counts_as_waiting() {
+    let (tx, frames) = frame_channel(64);
+    let feeder = std::thread::spawn(move || {
+        let mut source = source(tx);
+        source.begin(1);
+        for _ in 0..10 {
+            source.say(1);
+        }
+    });
+    let waited = Arc::new(Mutex::new(vec![]));
+    let sink = waited.clone();
+    let transcriber = Mock {
+        id: "m".into(),
+        script: Arc::new(move |_: &[f32], options: &TranscribeOptions| {
+            std::thread::sleep(Duration::from_millis(20));
+            sink.lock().unwrap().push(options.other_speech.is_waiting());
+            text("x")
+        }),
+        backend: None,
+    };
+    run_to_end(
+        &frames,
+        Box::new(transcriber),
+        &settings(&[1]),
+        Detectors::custom(|| Box::new(LevelVad)),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    feeder.join().unwrap();
+    assert_eq!(*waited.lock().unwrap(), [false; 10]);
 }

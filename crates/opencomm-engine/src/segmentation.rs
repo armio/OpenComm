@@ -10,7 +10,7 @@ use opencomm_core::{
     frames::{AudioBlock, FrameMessage, FrameReceiver, StreamId},
     levels::Meters,
     model::{ChannelIndex, UtteranceId},
-    traits::{EngineSettings, SpeechMargins, SpeechMeasures},
+    traits::{EngineSettings, SegmentMargins, SpeechMargins, SpeechMeasures},
 };
 use opencomm_vad::{Detectors, FrameVad, SAMPLE_RATE, Segmenter, SegmenterConfig, VadEvent};
 use std::{
@@ -117,6 +117,13 @@ impl Outbox {
                         .filter(|d| *d < Duration::from_secs(10))
                         .unwrap_or_default();
                     let silence = samples_to_ms(segment.emitted_at - segment.speech_end);
+                    let end = segment.start.saturating_add(segment.samples.len() as u64);
+                    let margins = SegmentMargins {
+                        before_ms: samples_to_ms(
+                            segment.speech_start.saturating_sub(segment.start),
+                        ),
+                        after_ms: samples_to_ms(end.saturating_sub(segment.speech_end)),
+                    };
                     let lost = self.queue.push(Utterance {
                         id,
                         channel: index,
@@ -128,6 +135,7 @@ impl Outbox {
                             peak_dbfs: segment.peak_dbfs,
                             noise_floor_dbfs: segment.noise_floor_dbfs,
                         },
+                        margins,
                         samples: segment.samples,
                         queued_at: Instant::now(),
                         delay_before: Duration::from_millis(silence.into()) + behind,
