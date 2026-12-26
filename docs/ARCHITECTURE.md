@@ -132,9 +132,11 @@ these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of t
   is found there only when Q42A is no keyword.
 - After "cues" or "pies" every number of a list is a cue. The list is complete when a number has followed "and", "y",
   "&" or the word or dash of a range, and then a countdown behind it is taken off: "cues 5 and 6, 3, 2 and 1" is Q5 and
-  Q6, but "cues 5, 3, 2 and 1" is four cues. After one "cue" the numbers behind "and", "y" and "&" are,
-  and with them those before the "and" that commas separate: "cue 5, 6 and 7". Without commas the joined number goes
-  first: "Q five six and seven" is Q56 and Q7 if there is a Q56, otherwise Q5, Q6 and Q7. A count-in is no list:
+  Q6, but "cues 5, 3, 2 and 1" is four cues. The last number of a complete list is read as after one cue: "cues ten and
+  twenty five four three two one" is Q10 and Q20 when Q20 is a keyword. After one "cue" the numbers behind "and",
+  "y" and "&" are, and with them those before the "and" that commas separate: "cue 5, 6 and 7". Without commas the
+  joined number goes first: "Q five six and seven" is Q56 and Q7 if there is a Q56, otherwise Q5, Q6 and Q7. A
+  count-in is no list:
   "cue five, one and two and three" is Q5. A range ("cues 42 to 45", "from cue 42 to cue 45") is every keyword
   whose number lies in it, up to 100 numbers.
   The hits of a range share one place in the text.
@@ -223,8 +225,10 @@ full case, atomics, and `EventSink` functions that return at once.
    one again, whoever chooses it. It goes when an input with another name is chosen, or none. The name that counts
    is the one in the device list: an `input.device_name` that comes with the id of a connected input is not used,
    and the reply says so. Without such an input in the list the name of the request or of the edited file counts, and
-   letter case and outer spaces make no difference to the marked name. When the input is seen later in the same run
-   of the app and has the marked name after all, the mark comes back. After an edit by hand the app lists the devices
+   letter case and outer spaces make no difference to the marked name. But when an edit by hand changes only the
+   device, the name in the file is the one of the old input, and the app removes it, also when it is the marked
+   one. When the input is seen later in the same run of the app and has the marked name after all, the mark
+   comes back. After an edit by hand the app lists the devices
    once to find that out. An id that is not in the list and comes without a name also takes the mark out of the
    file. Until the input is seen, the marked name is only in memory, so it is lost when the app closes before that,
    and a call of the command line while the app is closed ends in the same way. Then the app can later open the

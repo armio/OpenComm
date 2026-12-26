@@ -14,10 +14,10 @@ The first version, 0.1.0:
 - Marks doubtful text as unclear and old calls as late. Keywords raise their alert in unclear text too, and
   a cue is found also before a countdown ("cue twenty, three, two and one"), a count-in, a time or a noun, with a
   letter ("cue 42 A"), after "is" ("the next cue is 42"), and in lists and ranges ("cue 5, 6 and 7", "cues 42 to
-  45"). The steps of a countdown behind a complete list, "cues five and six, three, two and one, go", raise nothing,
-  and neither does a number that only counts, "the cue is five or six seconds late". A cue with its time is found: "el
-  próximo cue es el 42 a dos minutos". "Kiu", "kyu" and "Hugh", which the models write for a spoken "cue", count as
-  the word.
+  45"). The steps of a countdown behind a complete list, "cues five and six, three, two and one, go" or "cues ten and
+  twenty, five, four, three, two, one, go", raise nothing, and neither does a number that only counts, "the cue is five
+  or six seconds late". A cue with its time is found: "el próximo cue es el 42 a dos minutos". "Kiu", "kyu" and "Hugh",
+  which the models write for a spoken "cue", count as the word.
 - Says in the window and in the log when nothing is heard, also when no channel is on, and gives the true
   reason when an input does not open: two inputs with one name, another app that uses it, or neither.
 - Remembers when two inputs had the same name, and then never takes one for the other, also after another one with

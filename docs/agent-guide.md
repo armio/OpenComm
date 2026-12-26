@@ -77,9 +77,13 @@ configuration and the list of devices also work while the app is closed.
    `input.device_name_shared`, unless you send the shared name as `device_name`, and knows only in memory that two
    inputs have one name. The key comes back when the app sees the input under that name in the same run. If the
    app closes before that, it has forgotten it, and later it can open the other input with this name without a
-   problem in `get_status`. The same holds for the command line and for an edit of `config.toml` by hand. When
-   `warnings` says that the device is not available, ask the user to connect it, and then call `list_audio_devices`
-   before the app is closed.
+   problem in `get_status`. The same holds for the command line. In an edit of `config.toml` by hand the shared
+   name does not help, because the app takes it for the name of the old input: use `set_input`, or connect the
+   input first. When `warnings` says that the device is not available, ask the user to connect it, and then call
+   `list_audio_devices` before the app is closed. If the app can have forgotten the shared name already, ask the user
+   to connect both, and start capture once: then it remembers it again. Then compare the device in `get_status` with
+   the one the user wants, because the app may have opened and saved the other one, and choose the right one with
+   `set_input` if it is not the same.
 4. `update_config`:
    ```json
    {"patch": {"transcription": {"vocabulary": ["Marisol", "cue", "standby", "monitores"]}, "alerts": {"keywords": ["audio", "sonido", {"word": "FOH", "aliases": ["front of house"]}, "monitores"]}}}
@@ -104,7 +108,7 @@ configuration and the list of devices also work while the app is closed.
    | "cue 42", "cue forty two", "cue four two" | Q42, never Q4. Only when there is no keyword Q42, "cue four two" is Q4 |
    | "cue five three two one", "Q1 3, 2, 1, go" | Q5 and Q1. Three or more steps down to one are a countdown, so "cue twenty three two one" is Q20; it is Q23 only when Q20 is no keyword and Q23 is |
    | "cue twenty three, two and one", "cue five, three and two and one", "pie cinco, tres, dos y uno" | Q20, Q5 and Q5. "And", "y" and "&" in a countdown change nothing, and its steps are never cues, except after the plural: "cues three, two and one" is a list. A spoken "cue twenty, three, two and one" is Q23 when the text has it in digits, "Q23, 2 and 1", or with another word for "and", "cue twenty three, two in one"; so is "cue veintitrés, dos y uno". When Q23 is no keyword, the digits and the Spanish form are Q20, and "two in one" is nothing |
-   | "cues five and six, three, two and one, go", "cues 42 to 45, three, two, one" | Q5 and Q6; every keyword from 42 to 45. After the plural a list is complete when a number has followed "and" or "to", and a countdown behind it raises nothing. "Cues five, three, two and one" has no complete list before the countdown, and raises Q5, Q3, Q2 and Q1 |
+   | "cues five and six, three, two and one, go", "cues 42 to 45, three, two, one" | Q5 and Q6; every keyword from 42 to 45. After the plural a list is complete when a number has followed "and" or "to", and a countdown behind it raises nothing. Its last number is read as after one cue: "cues ten and twenty, five, four, three, two, one, go" is Q10 and Q20, also when the model writes "twenty five four three two one". "Cues five, three, two and one" has no complete list before the countdown, and raises Q5, Q3, Q2 and Q1 |
    | "cue five, one and two and three and four" | Q5: a count-in. "Cue one, two and three" and "cue five, one and two" are lists |
    | "cue twenty five minutes", "cue three two minutes" | Q20 and Q3: a cue with a time after it |
    | "cue 42 seconds", "cue two times", "give the cue one more time", "two of them" | nothing: the number counts something |
@@ -124,6 +128,9 @@ configuration and the list of devices also work while the app is closed.
      can write for "pie cinco" with a countdown, raises Q5, Q3, Q2 and Q1. "Cues five and six, one, two and three"
      raises Q5, Q6, Q1, Q2 and Q3. "Cue five and three. Two. One." raises Q5 and Q3. "Diez y nueve" is read as 19 in a
      countdown too: "cue doce, diez y nueve y ocho" raises Q12, Q19 and Q8.
+   - A spoken "cues ten and twenty four, three, two, one" is read as Q10 and Q20, not Q24, unless the text has the
+     number in digits, and "cues forty one to forty four, three, two, one" raises only Q41 and Q40. "Cues twenty and
+     thirty three two in one go" raises Q20, Q33 and Q2, and "cues 10 and 23, 2 and 1" raises Q10, Q23, Q2 and Q1.
    - Only Q42 is raised by "cue 42 to 45" and "cue numbers 42 to 45" without "cues" or "from", by "cue 42 or 43"
      and "cue 42 then 43", and by "cue 42, 43, 44" without "cues" or "and".
    - "Cues 5 and 4, 3, 2 and 1" is read as Q5 and Q4 with a countdown, so Q3, Q2 and Q1 are not raised.

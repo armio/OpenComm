@@ -175,8 +175,10 @@ person called Hugh in "Hugh 5" raises `Q5`. The rules:
   and one", because of the plural, and "cue five, two and one" and "cue five, one and two", because two numbers are no
   countdown and no count-in. "Cues 42 to 45" and "from cue 42 to cue 45" raise all your cues in between, for up to 100
   numbers. After the plural, a list is complete when a number has followed "and" or "to", and a countdown behind it is
-  no part of it: "cues five and six, three, two and one, go" raises `Q5` and `Q6`. If the model writes "cue five six and
-  seven" without a comma and `Q56` is one of your keywords, `Q56` and `Q7` are raised.
+  no part of it: "cues five and six, three, two and one, go" raises `Q5` and `Q6`. The last number of such a list is
+  read as after one "cue": "cues ten and twenty, five, four, three, two, one, go" raises `Q10` and `Q20`, also when the
+  model writes "twenty five four three two one". If the model writes "cue five six and seven" without a comma and `Q56`
+  is one of your keywords, `Q56` and `Q7` are raised.
 
 These alerts can come although nobody called the cue:
 
@@ -187,6 +189,11 @@ These alerts can come although nobody called the cue:
   five one two three and four" raises `Q51` and `Q4`. `Q5` comes only when you have no `Q51`.
 - A countdown behind a plural whose list is not complete. "Pies cinco, tres y dos y uno", which a model can write for
   "pie cinco", raises `Q5`, `Q3`, `Q2` and `Q1`, and so does "cues five, three, two and one".
+- The round number before a countdown that goes on from the last cue of a list. A spoken "cues ten and twenty four,
+  three, two, one" is read as `Q10` and `Q20`, and `Q24` is missed, unless the text has the number in digits. "Cues
+  forty one to forty four, three, two, one" raises only `Q41` and `Q40`.
+- A countdown behind a list with "two in one" for "two and one": "cues twenty and thirty three two in one go" raises
+  `Q20`, `Q33` and `Q2`. With the last number in digits, "cues 10 and 23, 2 and 1" raises `Q10`, `Q23`, `Q2` and `Q1`.
 - A count-in behind a plural: "cues five and six, one, two and three" raises `Q5`, `Q6`, `Q1`, `Q2` and `Q3`.
 - A countdown with "and" that the model writes as sentences: "cue five and three. Two. One." raises `Q5` and `Q3`.
 - A Spanish countdown from ten with "y", because "diez y nueve" is also a way to write 19: "cue doce, diez y nueve y
@@ -247,7 +254,8 @@ the same model, connect both before you choose one.
 **Choose an input while it is connected.** In the window you cannot do otherwise, but an agent, the command line and
 an edit of `config.toml` can. If the input was not connected then, and OpenComm closes before it sees that input,
 OpenComm can forget that two inputs share the name. Later, with only the other one connected, it can open that one
-without a warning. If that can have happened, connect both and press Start once: then it remembers it again.
+without a warning. If that can have happened, connect both and press Start once: then it remembers it again. Then
+look in Settings, Input, which one is chosen, and choose yours again if it is the other one.
 
 ### When the log cannot be saved
 
