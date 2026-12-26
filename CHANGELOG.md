@@ -12,20 +12,22 @@ The first version, 0.1.0:
   overlay window, large touch targets.
 - Shows lost audio, late or missed speech, and lasting problems.
 - Marks doubtful text as unclear and old calls as late. Keywords raise their alert in unclear text too, and
-  a cue is found also before a countdown, a time or a noun, with a letter ("cue 42 A"), after "is" ("the next cue is
-  42"), and in lists and ranges ("cue 5, 6 and 7", "cues 42 to 45"). "Kiu", "kyu" and "Hugh", which the models write for
-  a spoken "cue", count as the word.
+  a cue is found also before a countdown ("cue twenty, three, two and one"), a count-in, a time or a noun, with a
+  letter ("cue 42 A"), after "is" ("the next cue is 42"), and in lists and ranges ("cue 5, 6 and 7", "cues 42 to
+  45"). A number that only counts, "the cue is five or six seconds late", raises nothing. "Kiu", "kyu" and "Hugh",
+  which the models write for a spoken "cue", count as the word.
 - Says in the window and in the log when nothing is heard, also when no channel is on, and gives the true
   reason when an input does not open: two inputs with one name, another app that uses it, or neither.
 - Remembers when two inputs had the same name, and then never takes one for the other, also after another one with
-  that name is chosen and while the configuration file cannot be written.
+  that name is chosen and while the configuration file cannot be written. It saves this by itself as soon as it
+  can, and takes the name of an input from the list of devices, not from the request of an agent.
 - The overlay window shows whether OpenComm listens. Only a problem that stops the text takes that place.
 - Opens a session of 100,000 messages in about two seconds.
 - Names the parts of the configuration that it does not use, and says when agents must be set up again
   because the port changed.
 - Copies of the configuration before each change, and a button and a command that repair a broken file.
 - Session logs as JSON lines, text, CSV and SRT. After a crash the text files are written again from
-  the session, if the app starts within two hours.
+  the session, if the app starts within two hours of the last message.
 - Control through a configuration file, a command line and an MCP server.
 - macOS app bundle and disk image for Apple Silicon, signed ad hoc and not notarized.
 

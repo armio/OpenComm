@@ -60,7 +60,7 @@ So the log shows each of these gaps:
 | The device failed, and came back | `DeviceLost`, `DeviceRecovered` |
 | Capture was stopped, also because the input was removed from the configuration | `CaptureStopped`, `CaptureStarted` |
 | Capture is wanted and no channel is on: one at the beginning, and exactly one at the end. That is `ChannelOn`, or `CaptureStopped` when capture ends first, also when the device never opened | `NoChannelOn`, `ChannelOn` |
-| The app was gone after a crash, within two hours | `AppNotRunning` |
+| The app was gone after a crash, and started again within two hours of the last record | `AppNotRunning` |
 
 It does not show speech that the voice detector did not take for speech, a single channel that is off, or
 messages that could not be saved before a crash. For those see "Session log" below.
@@ -109,6 +109,8 @@ these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of t
 - A countdown to one is taken off: "cue five three two one" is Q5. With three or more steps this also holds when
   grammar joins its first step to the cue: "cue twenty three two one" is Q20. When only the number with the
   countdown fits a keyword, that one is reported (Q23 without a Q20, Q321 for "cue three two one" without a Q3).
+  An "and", "y" or "&" before a step changes nothing, except after "cues" and "pies": "cue five, three, two and one"
+  is Q5.
 - Some models write the cue and the countdown as one number, "Q5321 go". From four digits on, and only after a cue,
   the part before the countdown counts when no other keyword is found there.
 - Before a unit the last number belongs to the unit: "cue three two minutes" is Q3, "cue twenty five minutes" Q20.
@@ -120,14 +122,16 @@ these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of t
   "kyu", "kius" and, directly before a number, "Hugh". Never "que", "yo", "you", "pues", "fue" or "kilo", which are
   ordinary words before a number.
 - "Number", "numbers", "número", "números", "no.", "is", "es" and "es el" can stand between the cue and its number.
-  After "is" and "es" a number that counts is never a cue: "the cue is 8 bars long".
+  After "is" and "es" a number that counts is never a cue: "the cue is 8 bars long", "the cue is five or six seconds
+  late", "is one of the best".
 - One letter behind the number belongs to the cue: "cue 42 A", "Q42.A" and "Q42/A" are Q42A. Unless it hangs on the
   digit it must be a capital, not before an apostrophe ("C'mon"), and "a", "y", "o", "e" and "I" are always words. Q42
   is found there only when Q42A is no keyword.
 - After "cues" or "pies" every number of a list is a cue. After one "cue" the numbers behind "and", "y" and "&" are,
   and with them those before the "and" that commas separate: "cue 5, 6 and 7". Without commas the joined number goes
-  first: "Q five six and seven" is Q56 and Q7 if there is a Q56, otherwise Q5, Q6 and Q7. A range
-  ("cues 42 to 45", "from cue 42 to cue 45") is every keyword whose number lies in it, up to 100 numbers.
+  first: "Q five six and seven" is Q56 and Q7 if there is a Q56, otherwise Q5, Q6 and Q7. A count-in is no list:
+  "cue five, one and two and three" is Q5. A range ("cues 42 to 45", "from cue 42 to cue 45") is every keyword
+  whose number lies in it, up to 100 numbers.
   The hits of a range share one place in the text.
 
 Ordinary speech needs about a millisecond with the longest list of keywords. The worst texts and lists that anybody
@@ -211,8 +215,13 @@ full case, atomics, and `EventSink` functions that return at once.
    inputs with the name at the same time, it saves `input.device_name_shared = true`. From then on only the id
    counts, also after a restart and when one of the two is left: it opens no other input and saves no other id.
    The mark is knowledge about the name. It stays when an input with the same name is chosen, also the same
-   one again, whoever chooses it. It goes when an input with another name is chosen, or none. While it is set,
-   a device that is given by its name and not by its id is not opened: the answer is `device_ambiguous`. Only
+   one again, whoever chooses it. It goes when an input with another name is chosen, or none. The name that counts
+   is the one in the device list: an `input.device_name` that comes with the id of a connected input is not used,
+   and the reply says so. Without such an input in the list the name of the request or of the edited file counts, and
+   letter case and outer spaces make no difference to the marked name. When the input is seen later in the same run
+   of the app and has the marked name after all, the mark comes back. After an edit by hand the app lists the devices
+   once to find that out. While the mark is set and the device stays, a change of `input.device_name` alone is
+   ignored, and a device that is given by its name and not by its id is not opened: the answer is `device_ambiguous`. Only
    the input that the app had open goes on, and can be opened again when it comes back. A request for
    `device_name_shared = false` is ignored, with a warning. A second input that was never seen together with
    the first cannot be known. `DeviceList::find_input_device` is the only place with this rule.
@@ -293,7 +302,7 @@ of a lost message gets `ids_restarted: true`, no messages, and the id to go on f
 - The ids of a session file that was deleted count as never given out only when they came from the time. A
   deleted file with small ids leaves a gap that is not reported.
 
-After a crash or a power cut, the next start within two hours goes on with the same session. The session
+After a crash or a power cut, a start within two hours of the last record goes on with the same session. The session
 file has no end record then, and a system message with the marker `AppNotRunning` says for how long the app
 was gone. The app notes about every 10 s that it still runs, so the length is right to a few seconds.
 
@@ -339,8 +348,11 @@ UI --> UpdateConfig ---------------------+        |
   itself, the id of a device that came back, makes no copy, and neither does a repeated change of the
   same value, such as mute on and off. Only `input.device_name_shared` is written with a copy.
   If the file is invalid or cannot be written, this mark counts in memory at once, also for the next start of the
-  capture, and is saved with the next valid load or successful write. Until then it is kept in
-  `config.last-good.toml`, so only a restart while that cannot be written either loses it.
+  capture, and is saved with the next valid load or successful write. The app also tries again by itself each time it
+  gets a list of the inputs, at each start of the capture, and when the capture finds or loses its device. A try that
+  fails writes no line in the log and makes no copy. While `config.toml` cannot be written, the mark is kept in
+  `config.last-good.toml`. If that cannot be written either, as on a full disk, the mark is lost when the app closes
+  before a try succeeds.
 - Muting works while the file is invalid or cannot be written. It is then only in memory until the next
   valid save. `RestoreConfigFile` writes the running configuration back and keeps the broken file as a
   copy. It is for the user, not for agents: over MCP this request and `replace_invalid_file` are always

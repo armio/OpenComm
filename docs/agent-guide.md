@@ -63,7 +63,10 @@ configuration and the list of devices also work while the app is closed.
    remembers this (`input.device_name_shared` in the configuration) and goes by the id only. When that input
    is gone, it says so and never opens the other one: ask the user, then call `set_input` with the `id` of
    the one they want. This stays so when you choose an input with the same name, also the same one again,
-   and ends when you choose one with another name, or none. While it is set, `device` must be an `id`. The
+   and ends when you choose one with another name, or none. You need not send `device_name`: when the `id` is
+   connected, the app takes the name from the list of devices, does not use another one that you send, and says so in
+   `warnings`. For an `id` that is not connected, your name counts until the app sees the input. A change of
+   `input.device_name` alone is ignored while the key is set. While it is set, `device` must be an `id`. The
    name is refused with `device_ambiguous` while capture runs; while it is stopped, the name is accepted
    with a warning, and then nothing is opened, except perhaps the input that was open before. The app may
    save this key by itself when the devices are listed, also for a read-only agent, so a change with
@@ -92,10 +95,12 @@ configuration and the list of devices also work while the app is closed.
    |---|---|
    | "cue 42", "cue forty two", "cue four two" | Q42, never Q4. Only when there is no keyword Q42, "cue four two" is Q4 |
    | "cue five three two one", "Q1 3, 2, 1, go" | Q5 and Q1. Three or more steps down to one are a countdown, so "cue twenty three two one" is Q20; it is Q23 only when Q20 is no keyword and Q23 is |
+   | "cue twenty three, two and one", "cue five, three and two and one", "pie cinco, tres, dos y uno" | Q20, Q5 and Q5. "And", "y" and "&" in a countdown change nothing, and its steps are never cues, except after the plural: "cues three, two and one" is a list. In digits, "Q23, 2 and 1", and in Spanish, "cue veintitrés, dos y uno", it is Q23, or Q20 when Q23 is no keyword |
+   | "cue five, one and two and three and four" | Q5: a count-in. "Cue one, two and three" and "cue five, one and two" are lists |
    | "cue twenty five minutes", "cue three two minutes" | Q20 and Q3: a cue with a time after it |
    | "cue 42 seconds", "cue two times", "give the cue one more time", "two of them" | nothing: the number counts something |
    | "cue two bars.", "cue 12 people are clear go" | nothing for the first; Q12 for the second. Before bars, beats, measures and people (compases, tiempos, personas), and before "of", a number is a count only when the sentence ends there. No other noun makes a count: "cue 42 and 3 mics" raises Q42 and Q3 |
-   | "the next cue is 42", "el cue es el 42", "cue number 42", "cue numbers 42 and 43" | the cues. Nothing when the number counts something: "the cue is five seconds late", "the cue is 8 bars long" |
+   | "the next cue is 42", "el cue es el 42", "cue number 42", "cue numbers 42 and 43" | the cues. Nothing when the number counts something: "the cue is five seconds late", "the cue is five or six seconds late", "the cue is 8 bars long", "my cue is one of the best" |
    | "cue 42 A", "cue 42A", "Q42.A", "Q42/A", "cue forty two A" | Q42A; Q42 when Q42A is no keyword. A letter that stands alone must be a capital, "I" never counts, and neither does a letter before an apostrophe ("C'mon") |
    | "cues 5, 6 and 7", "cue 5, 6 and 7", "cue 42 and 43" | every number in the list. "Cue five six and seven", without a comma, is Q56 and Q7 when Q56 is a keyword, otherwise Q5, Q6 and Q7 |
    | "cues 42 to 45", "from cue 42 to cue 45" | every keyword from 42 to 45, for ranges of up to 100 numbers |
@@ -104,6 +109,9 @@ configuration and the list of devices also work while the app is closed.
 
    What stays uncertain:
 
+   - An alert can come when nobody called: "the queue is twenty deep" raises Q20, a person called Hugh in "Hugh 5"
+     raises Q5, and "cue five one and two and three", without a comma, raises Q2 and Q3 too. So does "pies cinco,
+     tres y dos y uno", which a model can write for "pie cinco" with a countdown.
    - Only Q42 is raised by "cue 42 to 45" and "cue numbers 42 to 45" without "cues" or "from", by "cue 42 or 43"
      and "cue 42 then 43", and by "cue 42, 43, 44" without "cues" or "and".
    - Nothing is raised by "cue uh 42", "cue el 42", "cue a cuarenta y dos", "cue number is 42", "the next cues
@@ -179,7 +187,7 @@ been said that is not in the log. `loss` gives the cause and `duration_ms` the l
 It ends with `channel_on`, whose `duration_ms` is how long that was, or with `capture_stopped`, also when the
 device never opened. Only a crash can leave it without an end. When capture starts without a channel,
 `no_channel_on` can come just before `capture_started`. Tell the user, unless they did it on purpose.
-`app_not_running` comes at the start after a crash or a power failure, when the app goes on with the same session (within two hours):
+`app_not_running` comes at the start after a crash or a power failure, when the app goes on with the same session (within two hours of its last message):
 `time` is the new start, and `duration_ms` is how long the app was not running before it, exact to about
 10 seconds. `log_restored` means that messages were only in memory for a while and are in the folder again.
 
@@ -332,7 +340,7 @@ keywords in the answers are not those of the user. Do not set them up again. Sho
 | `transcription_behind` | The computer is too slow for the model. Speech that waits longer than `transcription.max_wait_s` is dropped and gives an `audio_missed` message. Offer a faster model |
 | `model`, `model_on_processor` | The model is not loaded, or runs without the graphics processor, which is slow |
 | `log`, `clips` | Messages or audio clips are not saved. Messages stay in memory, and the app tries again every 5 seconds. Tell the user before they close the app |
-| `text_files` | The session is saved, but one of its txt, csv or srt files is not, for example because another program holds it. The app writes it anew, with every message of the session, as soon as that works, and once more when it starts again within two hours after a crash. The text files of an older session stay as they are: `export_session` with its `session_id`, which `opencomm session list` shows, writes a complete one. What somebody typed into the file by hand is lost then |
+| `text_files` | The session is saved, but one of its txt, csv or srt files is not, for example because another program holds it. The app writes it anew, with every message of the session, as soon as that works, and once more when it starts again after a crash, within two hours of the last message of the session. The text files of an older session stay as they are: `export_session` with its `session_id`, which `opencomm session list` shows, writes a complete one. What somebody typed into the file by hand is lost then |
 | `sound`, `download`, `socket` | The last alert sound, the last download, or the command line and the bridge do not work |
 
 ## Register the MCP server

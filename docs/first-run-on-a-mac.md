@@ -4,8 +4,8 @@ Nobody has run OpenComm on a real Mac with an audio interface, Dante or a touchs
 the first person who does. **Do it on a system that is not in a show, and with the PA off.** The checks
 that protect a show come first. If one of the checks 1 to 10 fails, stop there and report it. A text that is
 only cut off, or a step that you cannot do, is something to write down and not a reason to stop. You need
-not do the whole list: every single result helps. Checks 1 to 20 are meant for one sitting: 2 to 9 and 11
-need the audio devices, 12 to 20 one input with speech on it. Check 21 takes a whole show day.
+not do the whole list: every single result helps. The list falls into two sittings: checks 1 to 11 need the audio
+devices, and checks 12 to 20 only one input with speech on it. Check 21 takes a whole show day.
 
 ## Prepare
 
@@ -200,10 +200,11 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
 
 ### 13. Calls that are hard
 
-- **Do:** set `Q5`, `Q6`, `Q7`, `Q12`, `Q20`, `Q23`, `Q42` and `Q42A` as keywords. Say these with a real voice:
+- **Do:** set `Q1`, `Q2`, `Q3`, `Q5`, `Q6`, `Q7`, `Q12`, `Q20`, `Q23`, `Q42` and `Q42A` as keywords. Say these with a
+  real voice:
   1. "Cue five, three, two, one, go" and "Cue forty-two, three, two, one, go".
   2. "Cue cinco, tres, dos, uno, dale" and "Cue cuarenta y dos, tres, dos, uno, dale".
-  3. "Cue twenty, three, two, one, go", five times.
+  3. "Cue twenty, three, two, one, go", five times, and "Cue twenty, three, two and one, go", five times.
   4. "Cue forty-two A, go" and "Cue cuarenta y dos A, dale".
   5. "Cue twelve, people are clear, go" and "Cue doce, personas fuera, dale", without a long pause.
   6. "Standby cues five, six and seven" and "Standby cue five, six and seven", quickly.
@@ -213,10 +214,11 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
      show. Then "Cue cuarenta y dos, ya", five times.
   10. An announcement of 12 s, read as you would in a show, without a long pause.
   11. "Standby para el cue 42" next to loud music, until a message has the tag "Unclear".
-- **Expect:** each call from 1 to 9 raises the strong alert, for the right keyword: `Q20` and not `Q23` in 3, `Q42A`
-  in 4 when the text shows a capital A, all three in both forms of 6, and `Q23` and never `Q20` in 7. In 9 it is `Q42`;
-  when the model writes "ya" as a capital "A", it is `Q42A`. Not every call will come, above all in Spanish: when the
-  text has no word for a cue, or joins it with the number, there is no alert. That is a
+- **Expect:** each call from 1 to 9 raises the strong alert, for the right keyword and for no other: `Q20` in 3,
+  never `Q3`, `Q2` or `Q1`, and `Q23` only when the text has it in digits, "Q23, two and one"; `Q42A` in 4 when the
+  text shows a capital A, all three in both forms of 6, and `Q23` and never `Q20` in 7. In 9 it is `Q42`; when the
+  model writes "ya" as a capital "A", it is `Q42A`. Not every call will come, above all in Spanish: when the text has
+  no word for a cue, or joins it with the number, there is no alert. That is a
   [known limit](../README.md#keywords-with-numbers). The announcement comes soon after its last word, as
   one message or as several. A part whose first word is more than 12 s old when its text appears has the tag
   "Late"; no other part has it. The unclear message has the mark of the keyword, the tag "Unclear" and the

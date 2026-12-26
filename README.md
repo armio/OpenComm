@@ -156,18 +156,33 @@ person called Hugh in "Hugh 5" raises `Q5`. The rules:
   or `Q4` when you have no `Q42`.
 - **A countdown** of three or more steps to one does not belong to the cue: "cue five, three, two, one" is `Q5`,
   and "cue twenty three two one" is `Q20`. Only when `Q20` is no keyword of yours is it `Q23`. "Q5321", as a model
-  can write it, is `Q5` too.
+  can write it, is `Q5` too. An "and", "y" or "&" before a step changes nothing: "cue twenty three, two and one" is
+  `Q20`, and never `Q2` or `Q1`. In digits, "Q23, 2 and 1", and in Spanish, "cue veintitrés, dos y uno", it is
+  `Q23`, or `Q20` when you have no `Q23`.
+- **A count-in** after the cue raises nothing of its own: "cue five, one and two and three and four" is `Q5`.
 - **A time** does not either: "cue three two minutes" is `Q3`, and "cue twenty five minutes" is `Q20`.
 - **A count is no call:** "cue 42 seconds", "cue 42 times", "cue one more time" and "cue two of them" raise nothing.
   Bars, beats, measures and people (compases, tiempos, personas) make a count only at the end of the sentence: "cue
   two bars." raises nothing, but "cue 12 people are clear" is `Q12`. After "is" or "es" they always do: "the cue is 8
-  bars long" raises nothing. No other noun makes a count: "cue 3 mics" raises `Q3`, and "cue 42 and 3 mics" raises
-  `Q42` and `Q3`, if you have these keywords.
+  bars long" and "the cue is five or six seconds late" raise nothing, and neither does "my cue is one of the best". No
+  other noun makes a count: "cue 3 mics" raises `Q3`, and "cue 42 and 3 mics" raises `Q42` and `Q3`, if you have
+  these keywords.
 - **A letter:** `Q42A` finds "Q 42 A", "Q42/A" and "cue forty two A". A letter that stands alone must be a capital in
   the text. `Q42` is found there too, unless `Q42A` is also a keyword.
-- **Several cues:** "cues 5, 6 and 7", "cue 5, 6 and 7" and "cue 42 and 43" raise each of them. "Cues 42 to 45" and
-  "from cue 42 to cue 45" raise all your cues in between, for up to 100 numbers. If the model writes "cue five six and
-  seven" without a comma and `Q56` is one of your keywords, `Q56` and `Q7` are raised.
+- **Several cues:** "cues 5, 6 and 7", "cue 5, 6 and 7" and "cue 42 and 43" raise each of them. So do "cues three,
+  two and one", because of the plural, and "cue five, two and one" and "cue five, one and two", because two numbers
+  are no countdown and no count-in. "Cues 42 to 45" and "from cue 42 to cue 45" raise all your cues in between, for up
+  to 100 numbers. If the model writes "cue five six and seven" without a comma and `Q56` is one of your keywords,
+  `Q56` and `Q7` are raised.
+
+These alerts can come although nobody called the cue:
+
+- After "is" or "es", a number with any other word behind it: "the queue is twenty deep" raises `Q20`, and "the cue is
+  5 secs late" raises `Q5`.
+- A person called Hugh directly before a number: "Hugh 5" raises `Q5`.
+- A count-in without a comma behind the cue: "cue five one and two and three" raises `Q2` and `Q3` too.
+- A countdown with "and" when the model writes the plural: "pies cinco, tres y dos y uno", for a spoken "pie cinco",
+  is a list, and raises `Q3`, `Q2` and `Q1` too.
 
 These calls are still missed:
 
