@@ -769,22 +769,21 @@ mod tests {
             let [keywords, text, expected] = line.split('|').collect::<Vec<_>>()[..] else {
                 panic!("not three parts: {line}");
             };
-            let (hundred, keywords) = match keywords.strip_prefix("Q1..120;") {
-                Some(others) => (120, others),
-                None => (0, keywords),
-            };
-            // "=" stands before a keyword that is searched exactly.
-            let named = keywords
-                .split(';')
-                .map(|word| match word.strip_prefix('=') {
-                    Some(word) => Keyword {
-                        exact: true,
-                        ..Keyword::new(word)
-                    },
-                    None => Keyword::new(word),
+            let mut all = Vec::new();
+            for word in keywords.split(';') {
+                if let Some((from, to)) = word.strip_prefix('Q').and_then(|q| q.split_once("..")) {
+                    let range = from.parse::<u32>().unwrap()..=to.parse().unwrap();
+                    all.extend(range.map(|number| Keyword::new(format!("Q{number}"))));
+                    continue;
+                }
+                // "=" stands before a keyword that is searched exactly.
+                let name = word.strip_prefix('=');
+                all.push(Keyword {
+                    exact: name.is_some(),
+                    ..Keyword::new(name.unwrap_or(word))
                 });
-            let hundred = (1..=hundred).map(|number| Keyword::new(format!("Q{number}")));
-            let hits = KeywordMatcher::new(&hundred.chain(named).collect::<Vec<_>>()).find(text);
+            }
+            let hits = KeywordMatcher::new(&all).find(text);
             let hits: Vec<_> = hits.iter().map(|hit| hit.keyword.as_str()).collect();
             let expected: Vec<_> = expected.split(';').filter(|name| *name != "-").collect();
             if hits != expected {
@@ -792,7 +791,7 @@ mod tests {
             }
             count += 1;
         }
-        assert!(count > 2700, "{count}");
+        assert!(count > 3000, "{count}");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 

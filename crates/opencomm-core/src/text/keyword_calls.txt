@@ -1,7 +1,8 @@
 # Sentences and the keywords that must be found in them, for the test `keywords_are_found_in_calls`.
 # One in each line: the keywords with ";" between them, the sentence, and the hits in the order of the
 # text, or "-" for none. A keyword that is not in the sentence can still be configured, and that counts:
-# "cue four two" is Q42 when there is a Q42, and Q4 when there is none. "Q1..120" stands for Q1 to Q120.
+# "cue four two" is Q42 when there is a Q42, and Q4 when there is none. "Q1..120" stands for Q1 to Q120,
+# and other ranges for theirs.
 
 # --- Numbers and cues in every form ---
 Q42|cue 42|Q42
@@ -555,7 +556,7 @@ Q23|cue twenty three two one go|Q23
 Q20;Q23|cue twenty three two one go|Q20
 Q20;Q23|Cue twenty, three, two, one, go.|Q20
 Q23;Q20|cue twenty three, two, one, go|Q20
-Q20;Q24|standby cue twenty four three two one|Q20
+Q20;Q24|standby cue twenty four three two one|Q24
 Q20;Q25|cue twenty five four three two one|Q20
 Q30|cue thirty three two one go|Q30
 Q30;Q35|LX cue thirty five four three two one go|Q30
@@ -1606,7 +1607,7 @@ Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue ninety three two o
 Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Q twenty three two one go.|Q20;go
 Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three three two one go|Q23;go
 Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty three, three, two, one, go|Q23;go
-Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty four three two one go|Q20;go
+Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty four three two one go|Q24;go
 Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue twenty five four three two one go|Q20;go
 Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one hundred three two one go|Q100;go
 Q1..120;Q42A;Q7B;Marisol;standby;go;mic 3;canal 7;2 truss|Cue one hundred twenty three two one go|Q120;go
@@ -2750,8 +2751,8 @@ Q1..120;Q42A|cues 5 and 6, 1, 2 and 3|Q5;Q6;Q1;Q2;Q3
 Q1..120;Q42A|cues 5 to 7, 9 and 12|Q5;Q6;Q7;Q9;Q12
 Q1..120;Q42A|cues 42 and 43, 23 and 1|Q42;Q43;Q23;Q1
 Q1..120;Q42A|cues 22 and 23, 2 and 1|Q22;Q23;Q2;Q1
-Q1..120;Q42A|cues twenty two and twenty three, two and one|Q22;Q20
-Q1..120;Q42A|cues twenty to twenty three, two and one|Q20;Q20
+Q1..120;Q42A|cues twenty two and twenty three, two and one|Q22;Q23;Q2;Q1
+Q1..120;Q42A|cues twenty to twenty three, two and one|Q20;Q21;Q22;Q23;Q2;Q1
 Q1..120;Q42A|cues 5 and 6, 3, 2 and one minute|Q5;Q6;Q3;Q2
 Q1..120;Q42A|cues treinta y tres, dos y uno|Q33;Q2;Q1
 Q1..120;Q42A|cues 42 to 45, 44 and 43|Q42;Q42A;Q43;Q44;Q45;Q44;Q43
@@ -2816,14 +2817,14 @@ Q1..120;Q42A|cues five and forty two - 3, 2 and 1|Q5;Q42
 # The result is what the list gives with the 20 in the place of the 25 and nothing behind it ---
 Q1..120;Q42A|cues ten and twenty five four three two one go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty five, four, three, two, one, go|Q10;Q20
-Q1..120;Q42A|cues ten and twenty four, three, two, one|Q10;Q20
+Q1..120;Q42A|cues ten and twenty four, three, two, one|Q10;Q24
 Q1..120;Q42A|cues ten and twenty three, two and one go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty three two and one go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty three and two and one go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty three and two, one, go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty five and four, three, two, one|Q10;Q20
 Q1..120;Q42A|cues ten and one hundred five four three two one go|Q10;Q100
-Q1..120;Q42A|cues ten and thirty four, three, two and one|Q10;Q30
+Q1..120;Q42A|cues ten and thirty four, three, two and one|Q10;Q34
 Q1..120;Q42A|cues ten and ninety nine, eight, seven, six, five, four, three, two, one|Q10;Q90
 Q1..120;Q42A|cues fifteen and twenty three, two and one, go|Q15;Q20
 Q1..120;Q42A|LX cues thirty and forty five four three two one go|Q30;Q40
@@ -2849,12 +2850,12 @@ Q1..120;Q42A|pies diez y veintitrés, dos y uno|Q10;Q23;Q2;Q1
 Q1..120;Q42A|pies diez y veinticinco, cuatro, tres, dos y uno|Q10;Q25
 Q1..120;Q42A|pies diez y cuarenta y cinco, cuatro, tres, dos y uno|Q10;Q45
 # Every round ten and a hundred, as the last of two, three and four cues and of a range.
-Q1..120;Q42A|cues five and twenty four three two one go|Q5;Q20
+Q1..120;Q42A|cues five and twenty four three two one go|Q5;Q24
 Q1..120;Q42A|cues five, six and thirty three, two and one, go|Q5;Q6;Q30
-Q1..120;Q42A|cues five, six, seven and forty four, three, two and one|Q5;Q6;Q7;Q40
+Q1..120;Q42A|cues five, six, seven and forty four, three, two and one|Q5;Q6;Q7;Q44
 Q1..120;Q42A|Standby cues twelve and fifty three two and one go|Q12;Q50
 Q1..120;Q42A|cues twelve and sixty five four three two and one|Q12;Q60
-Q1..120;Q42A|Stand by cues one and seventy four, three two one|Q1;Q70
+Q1..120;Q42A|Stand by cues one and seventy four, three two one|Q1;Q74
 Q1..120;Q42A|cues 5 and eighty three, two & one, go|Q5;Q80
 Q1..120;Q42A|cues ten and ninety five four, three, two, one, go|Q10;Q90
 Q1..120;Q42A|cues ten, twelve and one hundred three two and one go|Q10;Q12;Q100
@@ -2862,7 +2863,7 @@ Q1..120;Q42A|cues ten and a hundred five, four, three, two and one|Q10;Q100
 Q1..120;Q42A|cues ninety to one hundred five four three two and one go|Q90;Q91;Q92;Q93;Q94;Q95;Q96;Q97;Q98;Q99;Q100
 Q1..120;Q42A|cues ten and one hundred twenty five four three two and one|Q10;Q120
 Q1..120;Q42A|cues eighteen through twenty five four three two one|Q18;Q19;Q20
-Q1..120;Q42A|cues 18 to twenty four, three, two and one, go|Q18;Q19;Q20
+Q1..120;Q42A|cues 18 to twenty four, three, two and one, go|Q18;Q19;Q20;Q21;Q22;Q23;Q24
 Q1..120;Q42A|cues five, seven to nine and twenty three, two, and one|Q5;Q7;Q8;Q9;Q20
 Q1..120;Q42A|cues five and six and twenty three and two and one|Q5;Q6;Q20
 Q1..120;Q42A|cues ten & twenty three, two & one|Q10;Q20
@@ -2876,14 +2877,14 @@ Q1..120;Q42A|cues ten and one hundred ten, nine, eight, seven, six, five, four, 
 Q1..120;Q42A|cues ten and twenty five four, three two, one go|Q10;Q20
 Q1..120;Q42A|cues ten and thirty five, four and three, two, one|Q10;Q30
 Q1..120;Q42A|cues ten and thirty five and four and three and two and one, go|Q10;Q30
-Q1..120;Q42A|cues ten and forty four three and two and one|Q10;Q40
+Q1..120;Q42A|cues ten and forty four three and two and one|Q10;Q44
 Q1..120;Q42A|cues ten and forty five four three & two one|Q10;Q40
 Q1..120;Q42A|cues ten and twenty three... two... and one...|Q10;Q20
 Q1..120;Q42A|cues ten and twenty-three, two and one, go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty-five four three two one go|Q10;Q20
 Q1..120;Q42A|cues ten and forty-five, four, three, two and one|Q10;Q40
 Q1..120;Q42A|Qs ten and twenty three two and one|Q10;Q20
-Q1..120;Q42A|Q's ten and twenty four, three, two and one|Q10;Q20
+Q1..120;Q42A|Q's ten and twenty four, three, two and one|Q10;Q24
 Q1..120;Q42A|queues ten and thirty three, two and one, go|Q10;Q30
 Q1..120;Q42A|cues number ten and twenty three, two and one|Q10;Q20
 Q1..120;Q42A|cues ten and twenty three, two and one. Cue five|Q10;Q20;Q5
@@ -2949,7 +2950,7 @@ Q1..120;Q42A|pie diez y veinte cinco, cuatro, tres, dos y uno|Q10;Q20
 Q10;Q25|cues ten and twenty five four three two one go|Q10;Q25
 Q10;Q22;Q24|cues ten to twenty four, three, two, one|Q10;Q22;Q24
 Q10;Q20A;Q24|cues ten to twenty four, three, two, one|Q10;Q20A;Q24
-Q10;Q20;Q24|cues ten to twenty four, three, two, one|Q10;Q20
+Q10;Q20;Q24|cues ten to twenty four, three, two, one|Q10;Q20;Q24
 Q10;Q25;Q100;Q126|cues ten and one hundred twenty six, twenty five, twenty four, twenty three, twenty two, twenty one, twenty, nineteen, eighteen, seventeen, sixteen, fifteen, fourteen, thirteen, twelve, eleven, ten, nine, eight, seven, six, five, four, three, two, one|Q10;Q126
 Q1..120;Q42A|cues ten and twenty, 5, 4, 3, 2, 1, go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty 5 4 3 2 1 go|Q10;Q20
@@ -2967,3 +2968,204 @@ Q1..120;Q42A|cues ten and twenty three, two and one one go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty three and two and one one go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty three two and one. One, go|Q10;Q20
 Q1..120;Q42A|cues ten and twenty three two and one cue twenty four|Q10;Q20;Q24
+
+# --- Z1: a countdown starts at three or at five. So an English number that ends in "four" or "six" stays whole before
+# the steps that go on from it, "cue twenty four, three, two, one" is Q24, and with another digit it is the round number ---
+Q1..100|cue twenty four, three, two, one, go|Q24
+Q1..100|cue twenty four three two one go|Q24
+Q1..100|Q twenty four, three, two, one, go.|Q24
+Q1..100|cue twenty-four, three, two, one, go|Q24
+Q1..100|cue twenty four, three, two and one, go|Q24
+Q1..100|cue twenty four three two and one go|Q24
+Q1..100|standby cue twenty four three two one|Q24
+Q1..100|LX cue thirty four, three, two, one, go|Q34
+Q1..100|cue ninety four, three, two, one|Q94
+Q1..100|cue twenty six, five, four, three, two, one, go|Q26
+Q1..100|cue twenty six five four three two one go|Q26
+Q1..100|cue twenty six, five, four, three, two and one|Q26
+Q1..100|cue thirty six five four three two one cue thirty seven go|Q36;Q37
+Q100..149|cue one hundred four, three, two, one|Q104
+Q100..149|cue one twenty four, three, two, one, go|Q124
+Q100..199|cue one fifty six five four three two one go|Q156
+Q1..23;Q25..100|cue twenty four, three, two, one, go|Q20
+Q20|cue twenty four, three, two, one, go|Q20
+Q1..100|cue one hundred four, three, two, one|Q100
+# These keep their result: the other digits, digits, a mark behind the round ten, no whole countdown, Spanish.
+Q1..100|cue twenty five, four, three, two, one, go|Q20
+Q1..100|cue twenty three, two, one, go|Q20
+Q1..100|cue twenty three, two and one go|Q20
+Q1..100|cue twenty seven, six, five, four, three, two, one|Q20
+Q1..100|cue twenty nine, eight, seven, six, five, four, three, two, one|Q20
+Q1..100|cue twenty, four, three, two, one, go|Q20
+Q1..100|cue twenty, six, five, four, three, two, one|Q20
+Q1..100|cue forty five, four, three, two and one|Q40
+Q1..100|cue twenty two, one, go|Q22
+Q1..100|cue 24, 3, 2, 1, go|Q24
+Q1..100|cue twenty four, three, two|Q24
+Q1..100|pie veinticuatro, tres, dos, uno, dale|Q24
+Q1..100|cue forty six five four three|Q46
+Q1..100|pie treinta cuatro, tres, dos, uno|Q30
+Q1..100|pie treinta cuatro tres dos uno|Q30
+Q1..100|pie treinta y cuatro, tres, dos, uno|Q34
+Q1..100|cues ten and twenty four, three, two, one|Q10;Q24
+Q1..100|cues ten and twenty six, five, four, three, two, one|Q10;Q26
+
+# --- Z2: the round number is the last cue of a list only when the list goes up to it ---
+Q1..120;Q42A|cues twenty four and twenty five, four, three, two, one|Q24;Q25
+Q1..120;Q42A|cues twenty four and twenty five four three two one go|Q24;Q25
+Q1..120;Q42A|cues twenty one to twenty five, four, three, two, one|Q21;Q22;Q23;Q24;Q25
+Q1..120;Q42A|cues twenty and twenty five, four, three, two, one|Q20;Q25
+Q1..120;Q42A|cues thirty and twenty five, four, three, two, one|Q30;Q25
+Q1..120;Q42A|cues nineteen and twenty three, two and one|Q19;Q20
+Q1..120;Q42A|cues twenty two and twenty three, two, one|Q22;Q20
+Q1..120;Q42A|LX cues twenty three and twenty four, three, two, one, go|Q23;Q24
+Q1..120;Q42A|Cues twenty five and twenty six, five, four, three, two, one, go|Q25;Q26
+Q1..120;Q42A|Cues forty one to forty four, three, two, one, go|Q41;Q42;Q42A;Q43;Q44
+Q100..149|Cues one twenty four and one twenty five, four, three, two, one|Q124;Q125
+Q100..149|Cues one twenty and one twenty five, four, three, two, one|Q120;Q125
+Q100..149|Cues one twenty one to one twenty five, four, three, two, one|Q121;Q122;Q123;Q124;Q125
+Q100..149|Cues one twenty two and one twenty three, two and one|Q122;Q123
+
+# --- Z3: "one twenty five" in a list is read as one number ---
+Q100..149|Cues one ten and one twenty five four three two one go.|Q110;Q120
+Q100..149|Cues one ten and one twenty, five, four, three, two, one, go|Q110;Q120
+Q100..149|Cues one ten and one twenty three two and one go.|Q110;Q120
+Q100..149|Cues one twenty and one thirty five four three two one go.|Q120;Q130
+Q100..149|Cues one ten and one twenty four, three, two, one, go.|Q110;Q124
+Q100..149|Cues one twenty three and one twenty four, three, two, one, go.|Q123;Q124
+Q100..149|Cues one ten to one twenty five four three two one go|Q110;Q111;Q112;Q113;Q114;Q115;Q116;Q117;Q118;Q119;Q120
+Q110;Q120|Cues one ten and one twenty five four three two one go.|Q110;Q120
+Q200..249|cues two ten and two twenty five four three two one go|Q210;Q220
+Q1..100|Cues one ten and one twenty five four three two one go.|Q1;Q10;Q1;Q20
+
+# Z1 to Z3 for more cues, countdowns and lists, with what stays beside them.
+Q1..120;Q42A|cue twenty four, three, two, one, go|Q24
+Q1..120;Q42A|cue twenty six, five, four, three, two and one dale|Q26
+Q1..120;Q42A|Q thirty four three two one go|Q34
+Q1..120;Q42A|Q thirty-six five four three two & one|Q36
+Q1..120;Q42A|LX cue forty four three, two one dale|Q44
+Q1..120;Q42A|LX cue forty six, five, four, three, two y one. Go|Q46
+Q1..120;Q42A|queue fifty four, three, two and one|Q54
+Q1..120;Q42A|queue fifty-six five four, three two and one, dale|Q56
+Q1..120;Q42A|standby cue sixty four three two & one. Go|Q64
+Q1..120;Q42A|standby cue sixty six five and four and three and two and one|Q66
+Q1..120;Q42A|cue number seventy four, three, two y one, dale|Q74
+Q1..120;Q42A|cue number seventy-six, five, four, three, two, one go|Q76
+Q1..120;Q42A|Hugh eighty four three, two, and one|Q84
+Q1..120;Q42A|Hugh eighty six five four three two one, go|Q86
+Q1..120;Q42A|kiu ninety four three and two and one go|Q94
+Q1..120;Q42A|kiu ninety-six five, four three two, one go|Q96
+Q1..120;Q42A|the next cue is forty four, three, two, one|Q44
+Q1..120;Q42A|cue twenty four and three, two, one|Q24
+Q100..199|cue one hundred eighty four three two one go|Q184
+Q100..199|cue one ninety six, five, four, three, two, one|Q196
+Q104;Q100|cue a hundred four three two one|Q104
+Q24;Q3|cue twenty four, three, two, one|Q24
+Q30;Q35|cue thirty six five four three two one go|Q30
+Q120|cue one twenty four three two one go|Q120
+Q1..120;Q42A|cue twenty five, four, three, two, one|Q20
+Q1..120;Q42A|cue seventy three two and one|Q70
+Q1..120;Q42A|cue fifty eight, seven, six, five, four, three, two and one|Q50
+Q1..120;Q42A|cue 44, three, two, one|Q44
+Q1..120;Q42A|cue 36 five four three two one|Q36
+Q1..120;Q42A|cue sixty, four, three, two, one|Q60
+Q1..120;Q42A|cue sixty. Six, five, four, three, two, one|Q60
+Q1..120;Q42A|cue fifty four, three, two|Q54
+Q1..120;Q42A|cue fifty six, five, four, three, two|Q56
+Q1..120;Q42A|cue fifty four, two, one|Q54
+Q1..120;Q42A|cue fifty six, four, three, two, one|Q56
+Q1..120;Q42A|cue fifty four, one, two, three|Q54
+Q1..120;Q42A|cue fifty four three minutes|Q54
+Q1..120;Q42A|cue fifty four, three, two, one more time|Q54
+Q1..120;Q42A|cue forty two A, three, two, one|Q42A
+Q1..120;Q42A|cue forty four. Three, two, one|Q44
+Q1..120;Q42A|cue sixty cuatro, tres, dos, uno|Q60
+Q1..120;Q42A|pie sesenta four, three, two, one|Q60
+Q1..120;Q42A|pie ochenta seis, cinco, cuatro, tres, dos y uno|Q80
+Q1..120;Q42A|pie ochenta y seis, cinco, cuatro, tres, dos, uno|Q86
+Q1..120;Q42A|pie veintiséis cinco cuatro tres dos uno|Q26
+Q1..120;Q42A|cue one hundred and four, three, two, one|Q104
+Q1..120;Q42A|cue fourteen, three, two, one|Q14
+Q1..120;Q42A|cue sixteen five four three two one|Q16
+Q1..120;Q42A|cue twenty 4 3 2 1|Q20
+Q1..120;Q42A|cue twenty-four... three... two... one|Q24
+Q1..120;Q42A|cues ten and forty six five four three two one go|Q10;Q46
+Q1..120;Q42A|cues five, six and thirty four, three, two and one, go|Q5;Q6;Q34
+Q1..120;Q42A|Qs five to fourteen, three, two, one|Q5;Q6;Q7;Q8;Q9;Q10;Q11;Q12;Q13;Q14
+Q1..120;Q42A|cues forty and forty four three two one go|Q40;Q44
+Q1..120;Q42A|cues forty five and forty six, five, four, three, two and one|Q45;Q46
+Q1..120;Q42A|Q's thirty three & thirty four three, two one go|Q33;Q34
+Q1..120;Q42A|cues sixty one, sixty two and sixty five four three two one go|Q61;Q62;Q65
+Q1..120;Q42A|cues sixty one, sixty two and seventy five four three two one go|Q61;Q62;Q70
+Q1..120;Q42A|cues ten, twenty, thirty and forty three, two and one, go|Q10;Q20;Q30;Q40
+Q1..120;Q42A|cues ten, twenty, forty one and forty three, two and one, go|Q10;Q20;Q41;Q43;Q2;Q1
+Q1..120;Q42A|cues eighteen to twenty six, five, four, three, two, one|Q18;Q19;Q20;Q21;Q22;Q23;Q24;Q25;Q26
+Q1..120;Q42A|cues twenty through thirty five four three two one go|Q20;Q21;Q22;Q23;Q24;Q25;Q26;Q27;Q28;Q29;Q30
+Q1..120;Q42A|cues thirty one through thirty five four three two one go|Q31;Q32;Q33;Q34;Q35
+Q1..120;Q42A|cues 42A and forty three, two and one|Q42A;Q43;Q2;Q1
+Q1..120;Q42A|cues 42A and fifty three, two and one|Q42A;Q50
+Q1..120;Q42A|pies treinta y treinta cinco, cuatro, tres, dos, uno|Q30;Q35
+Q1..120;Q42A|pies diez y treinta cinco, cuatro, tres, dos y uno, dale|Q10;Q30
+Q1..120;Q42A|pies treinta y tres y treinta cuatro tres dos uno dale|Q33;Q34
+Q1..120;Q42A|kius diez, once y cincuenta seis, cinco, cuatro, tres, dos, uno|Q10;Q11;Q50
+Q1..120;Q42A|pies cuarenta y uno al cuarenta y cuatro, tres, dos y uno|Q41;Q42;Q42A;Q43;Q44
+Q1..120;Q42A|cues diez y twenty four, tres, dos, uno, dale|Q10;Q24
+Q100..149|cues one ten and one-twenty five four three two one go|Q110;Q120
+Q1..120;Q42A|cues five and one hundred four three two one go|Q5;Q104
+Q1..120;Q42A|cues one hundred ten and one hundred twenty five four three two one go|Q110;Q120
+Q1..120;Q42A|cues one hundred twelve and one hundred fifteen, three, two, one|Q112;Q115
+Q100..149|cues one ten, one fifteen and one thirty five four three two one go|Q110;Q115;Q130
+Q100..149|cues one thirty two and one thirty five four three two one go|Q132;Q135
+Q100..149|cues one oh five and one twenty three two and one go|Q105;Q120
+Q100..149|cues one oh four and one hundred five, four, three, two, one|Q104;Q105
+Q100..149|cues one ten and one hundred twenty six, five, four, three, two, one|Q110;Q126
+Q100..149|cues one hundred ten and one forty five, four, three, two, one|Q110;Q140
+Q100..149|cues one twenty to one twenty three, two and one|Q120;Q121;Q122;Q123
+Q100..149|cues one ten and one twenty-five four three two one go|Q110;Q120
+Q1..149|cues one ten and one twenty five four three two one go|Q110;Q120
+Q1..149|cues ten and one twenty five four three two one go|Q10;Q120
+Q1..149|cues one twenty four and one twenty five four three two one go|Q124;Q125
+Q120;Q125|cues one twenty four and one twenty five four three two one go|Q125
+Q1..30;Q100..149|cues ten twenty and one twenty five four three two one go|Q10;Q20;Q120
+Q100..149;Q200..249|cues one forty and two thirty five, four, three, two and one|Q140;Q230
+Q210;Q220|LX cues two ten to two twenty three two and one go|Q210;Q220
+Q200..249|cues two ten and two twenty six five four three two one go|Q210;Q226
+Q110;Q125|cues one ten and one twenty five four three two one go|Q110;Q125
+Q10;Q20;Q22|cues ten to twenty four, three, two, one|Q10;Q20
+Q20;Q23|cues twenty three and twenty four, three, two, one|Q23
+Q10;Q20|cues ten and twenty four, three, two and one, go|Q10;Q20
+# With fewer cues, with "oh", and before the longest countdown that is looked at, from twenty four.
+Q1;Q2;Q30;Q120;Q130;Q230|cue one twenty four, three, two, one|Q120
+Q1;Q2;Q30;Q120;Q130;Q230|cue two thirty six five four three two one go|Q230
+Q1;Q24;Q120|cue one twenty four, three, two, one|Q120
+Q1;Q24;Q124|cue one twenty four, three, two, one|Q124
+Q1;Q24|cue one twenty four, three, two, one|Q1
+Q100..149|cues one oh four and one oh five, four, three, two, one|Q104;Q105
+Q100..149|cues one oh four and one twenty five, four, three, two, one|Q104;Q120
+Q1..149|cues ten and one hundred twenty four, twenty three, twenty two, twenty one, twenty, nineteen, eighteen, seventeen, sixteen, fifteen, fourteen, thirteen, twelve, eleven, ten, nine, eight, seven, six, five, four, three, two, one|Q10;Q100
+Q1..149|cues ten and one hundred twenty five, twenty four, twenty three, twenty two, twenty one, twenty, nineteen, eighteen, seventeen, sixteen, fifteen, fourteen, thirteen, twelve, eleven, ten, nine, eight, seven, six, five, four, three, two, one|Q10;Q125
+Q1000..1100|cue one thousand four, three, two, one|Q1004
+Q1;Q120|cue one twenty two, one|Q1
+Q1;Q10;Q20|cues ten and twenty two, one|Q10;Q20;Q1
+Q1..60|cues ten and five. Cues-twenty and thirty five, four, three, two, one|Q10;Q5;Q20;Q30
+Q1..60|cues ten and five. Cues-forty and thirty five, four, three, two, one|Q10;Q5;Q40;Q35
+Q1..199|cues one, two. Cues-four nine and twenty five, four, three, two, one|Q1;Q2;Q49;Q25
+# Several spoken hundreds without a comma, and a cue of 100 behind a digit.
+Q100..149|cues one ten one twenty and one thirty five four three two one|Q110;Q120;Q130
+Q100..149|cues one ten one twenty and one twenty five four three two one|Q110;Q120;Q125
+Q100..149|cues one ten one twenty four and one twenty five, four, three, two, one|Q110;Q124;Q125
+Q1..199|cues nine one hundred to eighty five, four, three, two, one|Q9;Q100;Q85
+# A number directly behind the "one": no countdown.
+Q1..120;Q42A|cues ten and thirty three two one 42A|Q10;Q33;Q21;Q42A
+# Spelled numbers without a comma: 73 and 11.
+Q1..199|cues seven three eleven and seventy five, four, three, two, one|Q73;Q11;Q70
+# "One oh four" is 104 too. "One oh" is 10 before the other digits, a mark, or a "zero".
+Q1..149|cue one oh four, three, two, one, go|Q104
+Q1..149|cue one-oh-four three two one go|Q104
+Q1..149|cue one o four, three, two and one|Q104
+Q1..149|cue one oh six, five, four, three, two, one, go|Q106
+Q1..60|cue one oh four, three, two, one, go|Q10
+Q1..149|cue one oh, four, three, two, one|Q10
+Q1..149|cue one oh five four three two one|Q10
+Q1..149|cue one zero four three two one|Q10
+Q1..149|cue ten oh four three two one|Q10

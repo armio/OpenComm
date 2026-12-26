@@ -132,11 +132,14 @@ impl KeywordMatcher {
     /// - A countdown of three or more steps down to one does not belong to the cue, also when the
     ///   grammar takes its first step for a part of the number: "cue five three two one" is `Q5`, "cue
     ///   twenty three two one go" is `Q20`, "Q1 3, 2, 1" is `Q1`. The longer number, `Q23`, is found
-    ///   when `Q20` is no keyword. In the same way "cue twenty five minutes" is `Q20`. An "and", "y" or
+    ///   when `Q20` is no keyword. But a countdown starts at three or at five, so an English "four" or
+    ///   "six" stays: "cue twenty four three two one" is `Q24`, and `Q20` when there is no `Q24`. In the
+    ///   same way as with 23, "cue twenty five minutes" is `Q20`. An "and", "y" or
     ///   "&" before a step changes nothing. After "cues" a countdown is one only behind a complete list,
     ///   one with an "and" or a range: "cues 5 and 6, 3, 2 and 1", but not "cues 5, 3, 2 and 1". The
-    ///   last number of such a list is read as after one cue: "cues ten and twenty five four three two
-    ///   one" is `Q10` and `Q20`.
+    ///   last number of such a list is read as after one cue when the list goes up with that: "cues ten
+    ///   and twenty five four three two one" is `Q10` and `Q20`, "cues twenty four and twenty five, four,
+    ///   three, two, one" is `Q24` and `Q25`.
     /// - A model can write a cue and its countdown in one: "Q5321 go". From four digits on, `Q5` is
     ///   found there when no other keyword is.
     /// - Before a number, `Q`, `cue`, `queue` and `pie` are the same, also when the Q hangs on the
@@ -876,12 +879,15 @@ impl Row<'_> {
         let (mut in_list, mut is_complete) = (false, false);
         // The last number, 0 when it has a letter, and the position behind it.
         let mut before = (0, 0);
-        // Where the last number starts, when the list is complete with it.
-        let mut last_at = None;
+        // Where each number of the list starts, and whether it hangs on the one before it, as the "twenty"
+        // of "one twenty". The list can be complete with the last one.
+        let mut starts: Vec<(usize, bool)> = Vec::new();
+        let mut ends_list = false;
         for at in 0..self.tokens.len() {
             let word = self.word(at);
             if self.is_plural(at) || word == "pies" {
                 (after_cue, in_list, is_complete) = (false, true, false);
+                starts.clear();
             } else if sounds_like_q(word) || word == "pie" {
                 (after_cue, in_list) = (true, false);
             }
@@ -899,15 +905,15 @@ impl Row<'_> {
                 // "cues ten and twenty five, four, three" is the first step, and there the list ends.
                 if number.1 == before.1 {
                     let mut gaps = Vec::new();
-                    if let Some(last_at) = last_at
+                    if ends_list
                         && (3..=MAX_GROUPS as u64).contains(&first)
                         && self.goes_down(first, end, &mut gaps)
                     {
                         let mut read = text.clone();
                         self.remove_ands(gaps, &mut read);
-                        // Not when the round number is no keyword.
-                        let round = self.round_before(last_at, at, read.as_deref());
-                        if round.is_some_and(|round| is_cue(&round)) {
+                        let round = self.round_before(&starts, at, read.as_deref(), is_cue);
+                        if round.is_some() {
+                            self.write_gap(at, at, b';', &mut read);
                             (text, in_list) = (read, false);
                         }
                     }
@@ -924,7 +930,17 @@ impl Row<'_> {
                 }
                 let has_and = link.is_some() && (has_word || self.gap(at).contains('&'));
                 is_complete |= is_range || has_and;
-                last_at = (is_complete && link.is_some()).then_some(at);
+                let gap = self.gap(at);
+                let is_joined = match link {
+                    // "One-twenty" and "one oh five".
+                    None => gap == "-" || self.is_zero(at.saturating_sub(1)),
+                    Some(_) => gap.is_empty() && !has_word,
+                };
+                // Only the hundreds have a number that hangs on them: not "ten one".
+                let has_hundreds = (1..10).contains(&before.0);
+                let hangs_on = is_joined && has_hundreds && !starts.is_empty();
+                ends_list = is_complete && (link.is_some() || hangs_on);
+                starts.push((at, hangs_on));
                 before = number;
                 continue;
             }
@@ -942,21 +958,62 @@ impl Row<'_> {
         String::from_utf8(text?).ok()
     }
 
-    /// The round number that is read after one cue when the number at `start` is the last one and the
-    /// countdown behind it begins inside it, at `step`: 20 for "twenty three, two, one", and `None` for
-    /// "treinta y tres" and "23". `read` is the text without the "and"s of the countdown.
-    fn round_before(&self, start: usize, step: usize, read: Option<&[u8]>) -> Option<Number> {
+    /// The round number that is called when the last number of a list is read as after one cue and the
+    /// countdown behind it begins inside it, at `step`: 20 for "twenty three, two, one", 120 for "one
+    /// twenty five four three two one", and `None` for "twenty four, three, two, one", "treinta y tres"
+    /// and "23". `None` also when the list does not go up to it: "cues 24 and twenty five, four, three".
+    /// `starts`: see [`without_and`](Self::without_and). `read` is the text without the "and"s of the
+    /// countdown.
+    fn round_before(
+        &self,
+        starts: &[(usize, bool)],
+        step: usize,
+        read: Option<&[u8]>,
+        is_cue: &dyn Fn(&Number) -> bool,
+    ) -> Option<Number> {
         let read = read.map_or(Some(self.text), |read| std::str::from_utf8(read).ok())?;
-        let tokens = super::tokens(read);
+        let tokens = split_cues(read, super::tokens(read));
         // The words keep their places in the text.
         let place = |at: usize| {
             let start = self.tokens.get(at)?.start;
             tokens.iter().position(|token| token.start == start)
         };
-        let mut reading = number(&tokens, place(start)?)?;
-        let is_split = reading.countdown_at.is_some() && reading.countdown_at == place(step);
-        let round = reading.numbers.pop().filter(|_| is_split);
-        round.map(|(round, _)| round)
+        let last = starts.len().checked_sub(1)?;
+        let last_at = place(starts.get(last)?.0)?;
+        // Where the number begins that the one at `nth` hangs on: the "one" of "one twenty".
+        let whole = |nth: usize| {
+            starts
+                .get(..=nth)?
+                .iter()
+                .rposition(|(_, hangs_on)| !hangs_on)
+        };
+        // The keyword that is found for the last number when it is read from `nth` on, and its end.
+        let called = |nth: usize| {
+            let reading = number(&tokens, place(starts.get(nth)?.0)?)?;
+            let mut found = reading
+                .numbers
+                .iter()
+                .rev()
+                .chain(reading.doubtful.iter().rev());
+            let found = found.find(|(number, end)| *end > last_at && is_cue(number));
+            Some((nth, found?.clone()))
+        };
+        let (from, (round, end)) = called(whole(last)?).or_else(|| called(last))?;
+        if place(step) != Some(end) {
+            return None;
+        }
+        let Some(before) = from.checked_sub(1) else {
+            return Some(round);
+        };
+        // "One twenty four" is 124 when that is a cue, and beside 120 when 24 is none. "Seven three eleven"
+        // is 73 and 11.
+        let before_at = starts.get(before)?.0;
+        let (long, long_end) = number(self.tokens, starts.get(whole(before)?)?.0)?.whole;
+        let short = Number::from(self.value(before_at)?);
+        let is_long =
+            long_end > before_at && (is_cue(&long) || (round.whole >= 100 && !is_cue(&short)));
+        let before = if is_long { long } else { short };
+        (round.whole > before.whole).then_some(round)
     }
 
     /// Takes the "and" out of each of the `gaps` between the steps of a countdown.
@@ -1564,8 +1621,15 @@ fn number(tokens: &[Token], at: usize) -> Option<Reading> {
             if split.is_sure {
                 numbers.push(round);
             } else {
-                doubtful.push(round);
                 numbers.clone_from(&everything);
+                // "Cue one twenty four, three, two, one" is cue 120 before it is cue 1.
+                let has_more = numbers.len() > 1 && is_before_countdown(tokens, round.1);
+                let place = numbers.len().saturating_sub(1);
+                if has_more {
+                    numbers.insert(place, round);
+                } else {
+                    doubtful.push(round);
+                }
             }
         }
         doubtful.extend(
@@ -1634,7 +1698,12 @@ fn countdown_split(tokens: &[Token], groups: &[Group]) -> Option<CountdownSplit>
     let in_steps = groups.iter().rev().zip(behind + 1..);
     let steps = in_steps.take_while(|(group, step)| group.value == *step);
     // The first number is what is called.
-    let steps = steps.count().min(groups.len() - 1);
+    let mut steps = steps.count().min(groups.len() - 1);
+    let first_step = groups.get(groups.len() - steps);
+    // The "four" of "one oh four" is no step.
+    if first_step.is_some_and(|step| is_before_countdown(tokens, step.start)) {
+        steps -= 1;
+    }
     let before = groups.len() - steps;
     let next = behind + steps as u64 + 1;
     let called = groups.get(before - 1)?;
@@ -1648,8 +1717,9 @@ fn countdown_split(tokens: &[Token], groups: &[Group]) -> Option<CountdownSplit>
             groups: before - 1,
             round: called.without(part, rest),
             end: part.1,
-            // Two steps are too few to take a number apart.
-            is_sure: next >= 3,
+            // Two steps are too few to take a number apart. And a countdown starts at three or at five, so
+            // "twenty four, three, two, one" is 24.
+            is_sure: next >= 3 && !is_before_countdown(tokens, part.1),
         });
     }
     // In one word, "veintitrés dos uno" and "23 2 1", the longer number is more likely.
@@ -1669,6 +1739,15 @@ fn countdown_split(tokens: &[Token], groups: &[Group]) -> Option<CountdownSplit>
         end: called.end,
         is_sure: true,
     })
+}
+
+/// Whether the word at `at` is the "four" or the "six" of an English "twenty four", "one hundred six" and
+/// "one oh four". "Treinta cuatro", without its "y", is two numbers.
+fn is_before_countdown(tokens: &[Token], at: usize) -> bool {
+    let word = |at: usize| tokens.get(at).map_or("", |token| token.word.as_str());
+    let round = word(at.saturating_sub(1));
+    matches!(word(at), "four" | "six")
+        && (round.ends_with("ty") || matches!(round, "hundred" | "thousand" | "oh" | "o"))
 }
 
 /// The first number of a countdown to one that starts at `at`, with or without commas: 3 for "three,
