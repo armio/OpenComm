@@ -136,7 +136,9 @@ configuration and the list of devices also work while the app is closed.
    - "Cues 5 and 4, 3, 2 and 1" is read as Q5 and Q4 with a countdown, so Q3, Q2 and Q1 are not raised.
    - Nothing is raised by "cue uh 42", "cue el 42", "cue a cuarenta y dos", "cue number is 42", "the next cue is the
      42", "el próximo cue es la 42", "the next cues are 42 and 43", "cues between 42 and 45", "Pie, 42" with a comma
-     behind the cue word, and "Hughes 42", which a model can write for "cues 42".
+     behind the cue word, and "Hughes 42" and "LXQs 42", which a model can write for "cues 42" and "LX cues 42".
+   - "Cues one hundred and one ten" is read as 101, so Q100 and Q110 are not raised. "Cues 100 and 110" and "cues
+     one hundred, one ten" are found.
    - Nothing is raised after "is" or "es" when a time with a larger number follows: "the next cue is 5 to 10 minutes
      away", "the next cue is 5 or 10 minutes from now", "el próximo cue es el número 5 a diez minutos". Only "el"
      directly before the number helps: "el próximo cue es el 5 a diez minutos" is Q5.

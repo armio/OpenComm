@@ -206,7 +206,10 @@ These calls are still missed:
 
 - A cue whose word the model writes as something else, such as "Que cinco" or "Yo cinco". This happens often in
   Spanish, see [Speech models](#speech-models). These are ordinary words before a number, so they do not count.
-- "Hughes 42", which a model can write for "cues 42", and "Pie, 42", with a comma directly behind the cue word.
+- "Hughes 42" and "LXQs 42", which a model can write for "cues 42" and "LX cues 42", and "Pie, 42", with a comma
+  directly behind the cue word. "LXQ 42" and "LX Qs 42 and 43" are found.
+- A list that begins with a round hundred in words: "cues one hundred and one ten" is read as 101, so `Q100` and
+  `Q110` are missed. "Cues 100 and 110" and "cues one hundred, one ten", with a comma, are found.
 - Words and numbers that the model joins in a way that no rule covers: "Kiutras" for "cue tres", or "Q2321" for "cue
   veinte, tres, dos, uno", which raises `Q2` when you have it, and never `Q20`.
 - A cue after "is" or "es" with a time that has a larger number, unless "el" stands directly before it: "the next
