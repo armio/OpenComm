@@ -792,7 +792,7 @@ mod tests {
             }
             count += 1;
         }
-        assert!(count > 2600, "{count}");
+        assert!(count > 2700, "{count}");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -830,6 +830,43 @@ mod tests {
                             text += &format!("{mark}{and} {step}");
                         }
                         assert_eq!(keywords.find(&(text + " go")), expected, "{plain}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The hits of the list alone, with and without a word for "and" before any of the steps.
+    #[test]
+    fn a_countdown_behind_a_complete_list_changes_nothing() {
+        let numbers: Vec<_> = (1..=120).map(|number| format!("Q{number}")).collect();
+        let keywords = matcher(&numbers.iter().map(String::as_str).collect::<Vec<_>>());
+        for (list, count) in [
+            ("cues 5 and 6", 2),
+            ("cues five and six", 2),
+            ("Standby cues 5, 6 & 7", 3),
+            ("cues twenty and forty two", 2),
+            ("pies cinco y seis", 2),
+            ("Qs 42 to 45", 4),
+        ] {
+            let expected = keywords.find(list);
+            assert_eq!(expected.len(), count, "{list}");
+            for steps in [
+                ["three", "two", "one"],
+                ["tres", "dos", "uno"],
+                ["3", "2", "1"],
+            ] {
+                for (first, mark) in [("", ""), (",", ","), (".", ","), ("...", "...")] {
+                    for and in [" and", " y", " &"] {
+                        for places in 0..8 {
+                            let mut text = list.to_owned();
+                            for (i, step) in steps.iter().enumerate() {
+                                let mark = if i == 0 { first } else { mark };
+                                let and = if places & (1 << i) > 0 { and } else { "" };
+                                text += &format!("{mark}{and} {step}");
+                            }
+                            assert_eq!(keywords.find(&text), expected, "{text}");
+                        }
                     }
                 }
             }

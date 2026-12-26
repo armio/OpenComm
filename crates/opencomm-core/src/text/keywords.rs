@@ -133,7 +133,8 @@ impl KeywordMatcher {
     ///   grammar takes its first step for a part of the number: "cue five three two one" is `Q5`, "cue
     ///   twenty three two one go" is `Q20`, "Q1 3, 2, 1" is `Q1`. The longer number, `Q23`, is found
     ///   when `Q20` is no keyword. In the same way "cue twenty five minutes" is `Q20`. An "and", "y" or
-    ///   "&" before a step changes nothing, except after "cues".
+    ///   "&" before a step changes nothing. After "cues" a countdown is one only behind a complete list,
+    ///   one with an "and" or a range: "cues 5 and 6, 3, 2 and 1", but not "cues 5, 3, 2 and 1".
     /// - A model can write a cue and its countdown in one: "Q5321 go". From four digits on, `Q5` is
     ///   found there when no other keyword is.
     /// - Before a number, `Q`, `cue`, `queue` and `pie` are the same, also when the Q hangs on the
@@ -142,7 +143,8 @@ impl KeywordMatcher {
     ///   is between it and the number.
     /// - "Number", "no.", "is", "es" and "es el" can stand between the cue and its number: "cue numbers
     ///   42 and 43", "the next cue is forty-two". After "is" and "es" a number that counts is never a
-    ///   cue: "the cue is 8 bars long", "is five or six seconds late", "is one of the best".
+    ///   cue: "the cue is 8 bars long", "is five or six seconds late", "is one of the best". But "es
+    ///   el 42 a dos minutos" and "is 42 or 2 minutes from now" name a cue.
     ///   With other words between them, "cue uh 42", there is no cue.
     /// - A single letter behind the number of a cue belongs to it: `Q42A`, `Q42 A`, "cue 42-A",
     ///   "Q42.A", "Q42/A" and "cue forty two A" are the same. Unless it hangs on a digit it must be a
@@ -655,8 +657,12 @@ enum Link {
 fn without_and_in_countdowns(text: &str, tokens: &[Token]) -> Option<String> {
     let is_and = |token: &Token| matches!(&*token.word, "and" | "y");
     let is_one = |at| up_to_thousands(tokens, at).is_some_and(|(value, _)| value == 1);
+    let row = Row { text, tokens };
+    let has_list = || (0..tokens.len()).any(|at| row.is_plural(at) || row.word(at) == "pies");
     // Nearly every text ends here, before the costly part.
-    if !(text.contains('&') || tokens.iter().any(is_and)) || !(0..tokens.len()).any(is_one) {
+    if !(text.contains('&') || tokens.iter().any(is_and) || has_list())
+        || !(0..tokens.len()).any(is_one)
+    {
         return None;
     }
     let tokens = &split_cues(text, tokens.to_vec());
@@ -701,8 +707,15 @@ impl Row<'_> {
         {
             return true;
         }
-        up_to_thousands(self.tokens, number_at).is_some_and(|(_, or)| {
-            matches!(self.word(or), "or" | "to" | "o" | "a")
+        // "Es el cuarenta y dos a dos minutos" names a cue.
+        let is_named = number_at
+            .checked_sub(1)
+            .is_some_and(|before| self.word(before) == "el");
+        up_to_thousands(self.tokens, number_at).is_some_and(|(number, or)| {
+            !is_named
+                && matches!(self.word(or), "or" | "to" | "o" | "a")
+                // "The next cue is 42 or 2 minutes from now".
+                && self.value(or + 1).is_some_and(|second| second > number)
                 // "The next cue is 42 A two minutes".
                 && !self.has_letter(or)
                 && self.connected(or)
@@ -840,37 +853,60 @@ impl Row<'_> {
 
     /// The text with spaces for each "and", "y" and "&" before a step of a countdown, or `None` when
     /// there is none: "cue twenty three, two and one" is read as "cue twenty three, two, one". After
-    /// "cues" the steps are a list, and the text stays as it is.
+    /// "cues" the steps are a list, and the text stays as it is, until a number has followed "and" or
+    /// "to". Then the list is complete, and a countdown behind it is cut off: "cues 5 and 6, 3, 2 and 1"
+    /// is read as "cues 5 and 6; 3, 2 and 1".
     fn without_and(&self) -> Option<String> {
         let mut text = None;
         let mut after_cue = false;
+        let (mut in_list, mut is_complete) = (false, false);
         // The last number, 0 when it has a letter, and the position behind it.
         let mut before = (0, 0);
         for at in 0..self.tokens.len() {
             let word = self.word(at);
             if self.is_plural(at) || word == "pies" {
-                after_cue = false;
+                (after_cue, in_list, is_complete) = (false, true, false);
             } else if sounds_like_q(word) || word == "pie" {
-                after_cue = true;
+                (after_cue, in_list) = (true, false);
             }
-            let number = up_to_thousands(self.tokens, at).filter(|_| after_cue);
+            let number = up_to_thousands(self.tokens, at).filter(|_| after_cue || in_list);
             let Some((first, end)) = number else {
                 continue;
             };
+            let number = if self.has_letter(end) && !is_q(self.word(end)) {
+                (0, end + 1)
+            } else {
+                (first, end)
+            };
+            if in_list {
+                // The "two" of "forty two" is no number of its own.
+                if number.1 == before.1 {
+                    continue;
+                }
+                let link = self.link(before.1, true, true);
+                let link = link.and_then(|(link, next)| (next == at).then_some(link));
+                let has_word = at > before.1;
+                // "Cues 5-4-3-2-1" has no range.
+                let is_range = link == Some(Link::To) && (has_word || first >= before.0);
+                let goes_down = || first > 2 && self.goes_down(first, end, &mut Vec::new());
+                if is_complete && link.is_some() && !is_range && goes_down() {
+                    self.write_gap(before.1, at, b';', &mut text);
+                }
+                let has_and = link.is_some() && (has_word || self.gap(at).contains('&'));
+                is_complete |= is_range || has_and;
+                before = number;
+                continue;
+            }
             let follows = self.behind_and(before.1) == Some(at);
             // The first step can hang on the number before it: "23, two and one".
             let is_joined = follows && before.0 > 20 && before.0 % 10 == 3;
             let least = if is_joined { 2 } else { 3 };
             let mut gaps = Vec::from_iter(follows.then_some((before.1, at)));
-            before = if self.has_letter(end) && !is_q(self.word(end)) {
-                (0, end + 1)
-            } else {
-                (first, end)
-            };
+            before = number;
             if (least..=MAX_GROUPS as u64).contains(&first) && self.goes_down(first, end, &mut gaps)
             {
-                for (end, next) in gaps {
-                    self.remove_and(end, next, &mut text);
+                for (nth, (end, next)) in gaps.into_iter().enumerate() {
+                    self.remove_and(end, next, nth == 0, &mut text);
                 }
             }
         }
@@ -888,25 +924,35 @@ impl Row<'_> {
             };
             gaps.push((end, next));
             end = next_end;
-            value == step
+            // "Cue twenty three and two, one minute left".
+            value == step && (step > 1 || !self.counts(next))
         })
     }
 
     /// Writes spaces over the "and" between a number that ends at `end` and the next one, at `next`, or a
-    /// comma and spaces when there is a pause too.
-    fn remove_and(&self, end: usize, next: usize, text: &mut Option<Vec<u8>>) {
+    /// comma and spaces when there is a pause too, or when `is_first`: "cue 3 and 2, 1" has no cue 32.
+    fn remove_and(&self, end: usize, next: usize, is_first: bool, text: &mut Option<Vec<u8>>) {
+        let written = self.text.get(self.between(end, next)).unwrap_or_default();
+        if end < next || written.contains('&') {
+            let has_pause = is_first || written.contains([',', '.', '\u{2026}']);
+            self.write_gap(end, next, if has_pause { b',' } else { b' ' }, text);
+        }
+    }
+
+    /// Writes `mark` and spaces between a number that ends at `end` and the next one, at `next`.
+    fn write_gap(&self, end: usize, next: usize, mark: u8, text: &mut Option<Vec<u8>>) {
+        let text = text.get_or_insert_with(|| self.text.as_bytes().to_vec());
+        if let Some([first, rest @ ..]) = text.get_mut(self.between(end, next)) {
+            *first = mark;
+            rest.fill(b' ');
+        }
+    }
+
+    /// The bytes between a number that ends at `end` and the next one, at `next`.
+    fn between(&self, end: usize, next: usize) -> std::ops::Range<usize> {
         let left = end.checked_sub(1).and_then(|left| self.tokens.get(left));
         let gap = left.zip(self.tokens.get(next));
-        let gap = gap.map_or(0..0, |(left, right)| left.end..right.start);
-        let written = self.text.get(gap.clone()).unwrap_or_default();
-        if end < next || written.contains('&') {
-            let text = text.get_or_insert_with(|| self.text.as_bytes().to_vec());
-            if let Some([first, rest @ ..]) = text.get_mut(gap) {
-                let has_pause = written.contains([',', '.', '\u{2026}']);
-                *first = if has_pause { b',' } else { b' ' };
-                rest.fill(b' ');
-            }
-        }
+        gap.map_or(0..0, |(left, right)| left.end..right.start)
     }
 
     /// Whether the numbers from `at` are a count-in and no cues: "one and two and three and four".
