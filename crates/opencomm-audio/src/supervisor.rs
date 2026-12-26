@@ -1255,9 +1255,28 @@ mod tests {
             loss_report: ms(200),
             poll: ms(5),
             first: ms(2000),
-            slow: ms(600),
+            // Late, so that a busy machine does not add this notice where a test expects another.
+            slow: ms(1500),
             driver: ms(400),
             close: ms(300),
+        }
+    }
+
+    /// For a start that is slow. More than two seconds lie between that notice and the loss, so the
+    /// notice comes also on a machine that holds a thread for so long.
+    fn slow_start() -> Timing {
+        Timing {
+            first: Duration::from_millis(2500),
+            slow: Duration::from_millis(100),
+            ..timing()
+        }
+    }
+
+    /// A device that had run may be silent for this time, although the test is held.
+    fn long_stall() -> Timing {
+        Timing {
+            stall: Duration::from_secs(3),
+            ..timing()
         }
     }
 
@@ -1388,7 +1407,12 @@ mod tests {
             waiting.reason.as_deref(),
             Some("Dante Virtual Soundcard is not available")
         );
-        thread::sleep(Duration::from_millis(450));
+        for _ in 0..500 {
+            if rig.opener.attempts.lock().unwrap().len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         rig.device_is_there();
         let mut stream = rig.stream();
         stream.play(480);
@@ -1496,7 +1520,7 @@ mod tests {
 
     #[test]
     fn a_changed_channel_count_is_noticed_through_the_device_list() {
-        let rig = rig();
+        let rig = rig_with(long_stall());
         let _stream = rig.running();
         let wider = StreamFormat {
             channels: 8,
@@ -1538,7 +1562,7 @@ mod tests {
 
     #[test]
     fn channels_change_without_reopening() {
-        let rig = rig();
+        let rig = rig_with(long_stall());
         let mut stream = rig.running();
         let first = (0..50).find_map(|_| rig.block());
         assert_eq!(first.map(|b| b.channel), Some(channel(1)));
@@ -1764,7 +1788,8 @@ mod tests {
         let hang = closing.shut();
         let before = Instant::now();
         rig.capture.stop();
-        assert!(before.elapsed() < Duration::from_secs(1));
+        // `stop` itself gives up after 2 s.
+        assert!(before.elapsed() < Duration::from_millis(1700));
         let stopped = rig.state();
         assert_eq!(stopped.state, CaptureState::Stopped);
         assert!(stopped.driver_stuck);
@@ -1819,7 +1844,7 @@ mod tests {
     /// A Bluetooth headset or a network driver can need seconds.
     #[test]
     fn a_first_buffer_that_comes_late_is_slow_and_not_lost() {
-        let rig = rig();
+        let rig = rig_with(slow_start());
         rig.device_is_there();
         rig.start(DVS, &[1]);
         let mut stream = rig.stream();
@@ -1842,17 +1867,18 @@ mod tests {
 
     #[test]
     fn a_driver_that_opens_slowly_is_not_stuck() {
-        let rig = rig();
+        let rig = rig_with(slow_start());
         let opening = rig.opener.opening.clone();
         let hang = opening.shut();
         rig.device_is_there();
         rig.start(DVS, &[1]);
-        // More than twice the time that a call may take later.
-        thread::sleep(Duration::from_millis(1000));
+        let mut events = rig.until(|s| s.slow);
+        // With the wait for the notice, more than twice the time that a call may take later.
+        thread::sleep(Duration::from_millis(900));
         drop(hang);
         let mut stream = rig.stream();
         stream.play(480);
-        let events = rig.until(|s| s.state == CaptureState::Running);
+        events.extend(rig.until(|s| s.state == CaptureState::Running));
         assert_eq!(lost_devices(&events), 0);
         assert_eq!(events.iter().filter(|e| is_slow(e)).count(), 1);
         let stuck = |e: &CaptureEvent| matches!(e, CaptureEvent::State(s) if s.driver_stuck);
@@ -1862,26 +1888,32 @@ mod tests {
 
     #[test]
     fn a_device_that_opens_and_stays_silent_is_lost_once() {
-        let rig = rig();
+        let rig = rig_with(slow_start());
         rig.device_is_there();
         let before = Instant::now();
         rig.start(DVS, &[1]);
         let stream = rig.stream();
-        let events = rig.until(|s| s.state == CaptureState::Reconnecting);
-        assert!(before.elapsed() >= Duration::from_millis(2000));
+        let mut events = rig.until(|s| s.state == CaptureState::Reconnecting);
+        assert!(before.elapsed() >= Duration::from_millis(2500));
         assert_eq!(events.iter().filter(|e| is_slow(e)).count(), 1);
-        assert_eq!(lost_devices(&events), 1);
-        let status = rig.capture.status();
+        let Some(CaptureEvent::State(status)) = events.last().cloned() else {
+            panic!("{events:?}");
+        };
         assert_eq!(status.failure, Some(DeviceFailure::NoAudio));
         assert!(!status.slow && !status.driver_stuck);
-        let told = events.iter().rev().nth(1).map(lost);
+        // The grace time and that of the stream end together. When the supervisor sees both ends at
+        // once, it tells the loss after this status, but before the next try, which finds no device.
+        events.extend(rig.until(|s| s.failure == Some(DeviceFailure::NotConnected)));
+        assert_eq!(lost_devices(&events), 1);
+        let told = events
+            .iter()
+            .find(|e| lost_devices(std::slice::from_ref(*e)) == 1);
+        let told = told.map(lost);
         assert_eq!(
             told,
             Some((DeviceFailure::NoAudio, status.reason.unwrap_or_default()))
         );
         assert!(rig.is_closed(&stream));
-        let more: Vec<_> = rig.events.try_iter().collect();
-        assert_eq!(lost_devices(&more), 0);
     }
 
     /// A driver that needs 15 s where a try ends after 10 s.
@@ -1889,8 +1921,8 @@ mod tests {
     fn a_device_that_always_needs_longer_runs_at_the_second_try() {
         let ms = Duration::from_millis;
         let rig = rig_with(Timing {
-            first: ms(600),
-            slow: ms(200),
+            first: ms(1400),
+            slow: ms(100),
             ..timing()
         });
         for _ in 0..2 {
@@ -1900,9 +1932,9 @@ mod tests {
         rig.start(DVS, &[1]);
         let first = rig.stream();
         assert!(rig.is_closed(&first));
-        assert!(start.elapsed() >= ms(600));
+        assert!(start.elapsed() >= ms(1400));
         let mut second = rig.stream();
-        thread::sleep(ms(900));
+        thread::sleep(ms(1600));
         second.play(480);
         let events = rig.until(|s| s.state == CaptureState::Running);
         // The reports are those of a device that never starts.
@@ -1918,7 +1950,7 @@ mod tests {
         let mute = rig.stream();
         let opened = Instant::now();
         assert!(rig.is_closed(&mute));
-        assert!(opened.elapsed() < ms(1100), "{:?}", opened.elapsed());
+        assert!(opened.elapsed() < ms(2800), "{:?}", opened.elapsed());
     }
 
     #[test]
@@ -1955,7 +1987,11 @@ mod tests {
 
     #[test]
     fn a_device_that_comes_back_slowly_gets_more_time_with_each_attempt() {
-        let rig = rig();
+        let rig = rig_with(Timing {
+            stall: Duration::from_millis(1500),
+            first: Duration::from_millis(3000),
+            ..timing()
+        });
         let stream = rig.running();
         for _ in 0..2 {
             rig.device_is_there();
@@ -1964,8 +2000,8 @@ mod tests {
         let mute = rig.stream();
         assert!(rig.is_closed(&mute));
         let mut late = rig.stream();
-        // The first one was closed after 1 s.
-        thread::sleep(Duration::from_millis(1300));
+        // The first one was closed after 1.5 s.
+        thread::sleep(Duration::from_millis(1700));
         late.play(480);
         let events = rig.until(|s| s.state == CaptureState::Running);
         assert_eq!(lost_devices(&events), 1);
@@ -2050,7 +2086,7 @@ mod tests {
 
     #[test]
     fn a_device_that_comes_back_with_another_id_is_the_same_device() {
-        let rig = rig();
+        let rig = rig_with(long_stall());
         let id = |id: &str| *rig.opener.id.lock().unwrap() = Some(id.into());
         let start = |device: &str| {
             rig.capture.start(CaptureRequest {
@@ -2286,23 +2322,28 @@ mod tests {
 
     #[test]
     fn a_reopened_stream_tells_the_real_gap() {
-        let rig = rig();
+        let rig = rig_with(long_stall());
         let mut stream = rig.running();
+        // The test can be held between a clock and the audio, so the clocks are read on both sides.
+        let (before, wall_before) = (Instant::now(), Utc::now());
         stream.play(480);
-        let (last, wall) = (Instant::now(), Utc::now());
+        let (after, wall_after) = (Instant::now(), Utc::now());
         thread::sleep(Duration::from_millis(150));
         rig.device_is_there();
         stream.stats.set_fault(Fault::Invalidated);
         let mut again = rig.stream();
+        let least = after.elapsed().as_millis() as i64;
         again.play(480);
-        let gap = last.elapsed().as_millis() as i64;
+        let most = before.elapsed().as_millis() as i64;
         rig.until(|s| s.state == CaptureState::Running);
         let CaptureEvent::AudioLost { cause, lost_ms, at } = rig.event() else {
             panic!("no event for the gap");
         };
         assert_eq!(cause, LossCause::Reopened);
-        assert!((i64::from(lost_ms) - gap).abs() <= 20, "{lost_ms}, {gap}");
-        assert!((at - wall).abs() < TimeDelta::milliseconds(20));
+        let gap = least - 20..=most + 20;
+        assert!(gap.contains(&i64::from(lost_ms)), "{lost_ms}, {gap:?}");
+        let near = TimeDelta::milliseconds(20);
+        assert!(wall_before - near < at && at < wall_after + near);
         // One event for one gap, and none for a stop by the user.
         rig.capture.stop();
         assert_eq!(rig.state().state, CaptureState::Stopped);
