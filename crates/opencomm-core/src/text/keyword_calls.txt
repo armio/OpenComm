@@ -2455,3 +2455,221 @@ Q42|Cue 42 K-9|Q42
 Q10|cue 10K|Q10
 Q4|cue 4K video|Q4
 Q3|cue 3D glasses|Q3
+
+# --- W1: "and" in a countdown changes nothing. Each result is what the text without the "and" gives ---
+Q1..120;Q42A|Q twenty three two and one go.|Q20
+Q1..120;Q42A|Cue twenty, three, two, and one, go|Q20
+Q1..120;Q42A|cue twenty three, two and one, go|Q20
+Q1..120;Q42A|cue twenty three two and one|Q20
+Q23|cue twenty three two and one|Q23
+Q1;Q2;Q3|cue twenty three two and one|-
+Q1..120;Q42A|cue twenty three and two and one|Q20
+Q1..120;Q42A|cue twenty and three and two and one|Q20
+Q1..120;Q42A|cue twenty and three, two and one|Q20
+Q1..120;Q42A|Cue five, three and two and one, go|Q5
+Q1..120;Q42A|cue five three and two and one go|Q5
+Q1..120;Q42A|cue five three two and one go|Q5
+Q1..120;Q42A|cue five, three, and two, and one, go|Q5
+Q1..120;Q42A|cue five... three... and two... and one... go|Q5
+Q1..120;Q42A|cue five and three and two and one|Q5
+Q1..120;Q42A|Q5 and 3 and 2 and 1|Q5
+Q1..120;Q42A|Cue 5, 3 & 2 & 1|Q5
+Q1..120;Q42A|Cue 5, 3, 2 & 1|Q5
+Q1..120;Q42A|Q20 3 2 and 1 go|Q20
+Q1..120;Q42A|Q20, 3 and 2 and 1|Q20
+Q1..120;Q42A|Q23, two and one|Q23
+Q1..120;Q42A|Q23, 2 and 1|Q23
+Q20;Q1;Q2|Q23, 2 and 1|Q20
+Q1..120;Q42A|Q23 2 and 1 go|Q23
+Q1..120;Q42A|Q23 and 2 and 1 go|Q23
+Q1..120;Q42A|Q33, two and one go|Q33
+Q1..120;Q42A|cue thirty-three, two and one|Q30
+Q1..120;Q42A|cue forty three, two and one|Q40
+Q1..120;Q42A|cue forty two, three, two and one|Q42
+Q1..120;Q42A|cue forty-two three and two and one go|Q42
+Q1..120;Q42A|cue 42, 3, 2 and 1|Q42
+Q1..120;Q42A|cue twelve, three and two and one, go|Q12
+Q1..120;Q42A|standby cue twelve, five, four, three, two and one|Q12
+Q1..120;Q42A|cue twenty five four three two and one|Q20
+Q1..120;Q42A|cue twenty five, four and three and two and one|Q20
+Q1..120;Q42A|cue 10, 5 and 4 and 3 and 2 and 1|Q10
+Q1..120;Q42A|cue one hundred three, two and one|Q100
+Q1..120;Q42A|cue one hundred twenty three two and one go|Q120
+Q1..120;Q42A|cue one hundred and three, two and one|Q103
+Q1..120;Q42A|cue one twenty three two and one|Q120
+Q1..120;Q42A|cue three and two and one|Q3
+Q1..120;Q42A|cue three two and one go|Q3
+Q1..120;Q42A|cue five four three two and one|Q5
+Q1..120;Q42A|Pie veintitrés, dos y uno, dale|Q23
+Q20;Q1;Q2|cue veintitrés dos y uno|Q20
+Q1..120;Q42A|cue treinta y tres, dos y uno|Q33
+Q1..120;Q42A|cue treinta y tres dos y uno va|Q33
+Q1..120;Q42A|cue treinta tres dos y uno va|Q30
+Q1..120;Q42A|cue veinte, tres, dos y uno, dale|Q20
+Q1..120;Q42A|cue veinte tres dos y uno dale|Q20
+Q1..120;Q42A|pie cinco, tres y dos y uno, dale|Q5
+Q1..120;Q42A|cue cinco y tres y dos y uno|Q5
+Q1..120;Q42A|cue diez y seis, tres, dos y uno|Q16
+Q1..120;Q42A|cue diez y seis cinco cuatro tres dos y uno|Q16
+Q1..120;Q42A|cue ciento tres, dos y uno|Q103
+Q1..120;Q42A|cue cuarenta y dos, tres, dos y uno, ya|Q42
+Q1..120;Q42A|cue veinte three two y one go|Q20
+Q1..120;Q42A|cue twenty tres dos and uno dale|Q20
+Q1..120;Q42A|kiu veinte, tres, dos y uno|Q20
+Q1..120;Q42A|Hugh five three and two and one|Q5
+Q1..120;Q42A|LXQ23, two and one|Q23
+Q1..120;Q42A|cue 42 A, three, two and one|Q42A
+Q1..120;Q42A|cue 42A, 3 and 2 and 1, go|Q42A
+Q1..120;Q42A|cues 5 and 6 are out. Cue 7, 3 and 2 and 1|Q5;Q6;Q7
+Q1..120;Q42A|cue 5, 6 and 7, 3, 2 and 1, go|Q5;Q6;Q7
+Q1..120;Q42A|cue 42 and 43, 3 and 2 and 1|Q42;Q43
+Q1..120;Q42A|cues 42 to 45|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A|from cue 42 to cue 45, 3, 2 and 1|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A|from cue 42 to 45 three two and one|Q42;Q42A;Q43;Q44;Q45
+Q1..120;Q42A|the next cue is twenty three two and one|Q20
+Q1..120;Q42A|el cue es el veinte, tres y dos y uno|Q20
+Q1..120;Q42A|cue number five, three and two and one|Q5
+Q1..120;Q42A|cue four point five, three, two and one|-
+Q4.5;Q1;Q2|cue 4.5, three and two and one|Q4.5
+Q1..120;Q42A|cue 20 three-and-two-and-one|Q20
+Q1..120;Q42A|cue five three two and one and six|Q5
+Q1..120;Q42A|cue five, three, two and one. Cue six and seven|Q5;Q6;Q7
+mic 20;mic 23|cue 5 and mic twenty, three and two and one|mic 20
+Q1..120;Q42A|Q42A & 3 and 2 and 1, go|Q42A
+Q13|cue 1, and 3, 2 and 1|-
+Q20|Q23. And 2 and 1|-
+cue veinte y tres;Q20|cue twenty three, two and one|Q20
+Q20;Q21;Q22;Q23|from cue 20 to twenty three, two and one|Q20;Q20
+# These stay lists, after "cues" also the countdowns.
+Q1..120;Q42A|standby cue five, six and seven|Q5;Q6;Q7
+Q1..120;Q42A|cue 42 and 43|Q42;Q43
+Q1..120;Q42A|cue 5, 7 and 1|Q5;Q7;Q1
+Q1..120;Q42A|cue five, two and one|Q5;Q2;Q1
+Q1..120;Q42A|cue 13, 2 and 1|Q13;Q2;Q1
+Q1..120;Q42A|cue 32 and 1|Q32;Q1
+Q1..120;Q42A|cue ten, nine and eight|Q10;Q9;Q8
+Q1..120;Q42A|cue 22, 2 and 1|Q22;Q2;Q1
+Q1..120;Q42A|cue 4, 3 and 2|Q4;Q3;Q2
+Q1..120;Q42A|cue twenty three, two and four|Q23;Q2;Q4
+Q1..120;Q42A|cue 3A, 2 and 1|Q3
+Q1..120;Q42A|cue 5 Q and 3, 2, 1|Q5
+Q1..120;Q42A|cues five, three, two and one|Q5;Q3;Q2;Q1
+Q1..120;Q42A|cues three and two and one|Q3;Q2;Q1
+Q1..120;Q42A|cues twenty three, two and one|Q23;Q2;Q1
+Q1..120;Q42A|pies cinco, tres, dos y uno|Q5;Q3;Q2;Q1
+Q1..120;Q42A|Q's 5, 3, 2 and 1|Q5;Q3;Q2;Q1
+three and two;Q5|we need three and two and one|three and two
+three, two and one;Q5|cue 5, three, two and one go|Q5;three, two and one
+dos y uno;Q5|cue cinco, tres, dos y uno|Q5;dos y uno
+=two and one;Q5|cue 5, 3 and two and one|Q5;two and one
+Q1..120;Q42A|cue 23A, 2 and 1|Q23;Q2;Q1
+
+# --- W2: a count after "is" ---
+Q1..120;Q42A|the cue is five or six seconds late|-
+Q1..120;Q42A|the cue is 5 to 6 seconds late|-
+Q1..120;Q42A|the cue is five or six bars long|-
+Q1..120;Q42A|the next cue is five or ten minutes away|-
+Q1..120;Q42A|the cue is five or twenty five minutes late|-
+Q1..120;Q42A|el cue es cinco o seis segundos tarde|-
+Q1..120;Q42A|el cue es 5 a 6 segundos tarde|-
+Q1..120;Q42A|el cue es de cinco o seis segundos|-
+Q1..120;Q42A|the cue is one or two people short|-
+Q1..120;Q42A|my cue is one of the best|-
+Q1..120;Q42A|the next cue is one of those|-
+Q1..120;Q42A|mi cue es uno de los mejores|-
+Q1..120;Q42A|mi cue es una de las mejores|-
+Q1..120;Q42A|the next cue is 42 A two minutes|Q42A
+Q1..120;Q42A|the next cue is 42A two seconds|Q42A
+Q1..120;Q42A|the next cue is five or six|Q5
+Q1..120;Q42A|the next cue is 5 to 7|Q5
+Q1..120;Q42A|el próximo cue es cinco o seis|Q5
+Q1..120;Q42A|el cue es el 42 a la una|Q42
+Q1..120;Q42A|the next cue is 42 or 43, five seconds|Q42
+Q1..120;Q42A|the next cue is five or six lights|Q5
+Q1..120;Q42A|cue five or six seconds late|Q5
+Q1..120;Q42A|cue 5 to 6 seconds|Q5
+Q1..120;Q42A|the next cue is five|Q5
+Q1..120;Q42A|the next cue is one|Q1
+Q1..120;Q42A|the next cue is one, of course|Q1
+Q1..120;Q42A|el cue es el uno de la segunda parte|Q1
+Q1..120;Q42A|the next cue is 5 of the second act|Q5
+Q1..120;Q42A|cue one of the best|Q1
+Q1..120;Q42A|the next cue is five and six seconds later six|Q5
+Q1..120;Q42A|the queue is twenty deep|Q20
+Q1..120;Q42A|the cue is five or six of them|-
+Q1..120;Q42A|Hugh 5|Q5
+Q1..120;Q42A|el próximo cue es el 42. A cinco minutos del final|Q42
+Q1..120;Q42A|the next cue is 42 or... five minutes left|Q42
+
+# --- W3: a count-in after a cue ---
+Q1..120;Q42A|standby cue five, one and two and three and four|Q5
+Q1..120;Q42A|cue 5, one, two, three and four|Q5
+Q1..120;Q42A|cue 5, 1, 2 and 3|Q5
+Q1..120;Q42A|cue 5, 1, 2 & 3|Q5
+Q1..120;Q42A|cue five, one two three and four|Q5
+Q1..120;Q42A|pie cinco, uno, dos y tres|Q5
+Q1..120;Q42A|cue cinco, uno y dos y tres y cuatro|Q5
+Q1..120;Q42A|cue 42, one, and two, and three, and four, go|Q42
+Q1..120;Q42A|cue 42 and 5, 1, 2, 3 and 4|Q42;Q5
+Q1..120;Q42A|cue twenty, one and two and three|Q20
+Q1..120;Q42A|the next cue is five, one, two and three|Q5
+Q1..120;Q42A|cue one, two and three|Q1;Q2;Q3
+Q1..120;Q42A|cue one, two, three and four|Q1;Q2;Q3;Q4
+Q1..120;Q42A|cue five, one and two|Q5;Q1;Q2
+Q1..120;Q42A|cue five, two, three and four|Q5;Q2;Q3;Q4
+Q1..120;Q42A|cue 5, 1, 2, 3 and 7|Q5;Q1;Q2;Q3;Q7
+Q1..120;Q42A|cue 5, 1 and 3|Q5;Q1;Q3
+Q1..120;Q42A|cue 5, 6, 1, 2 and 3|Q5;Q6;Q1;Q2;Q3
+Q1..120;Q42A|cues five, one, two and three|Q5;Q1;Q2;Q3
+Q0;Q1;Q2;Q3|cue 0, 1, 2 and 3|Q0;Q1;Q2;Q3
+Q0;Q1;Q2;Q3|cue zero, one and two and three|Q0;Q1;Q2;Q3
+Q1..120;Q42A|cue 5 and one and two and three|Q5;Q1;Q2;Q3
+Q1..120;Q42A|cue five one and two and three|Q51;Q2;Q3
+
+# --- What the check of the fifth round tried and these rules change ---
+Q20;Q3;Q2;Q1|cue twenty three two and one|Q20
+Q5;Q3;Q2;Q1|cue five three two and one|Q5
+Q5;Q1;Q2|cue 5, one and two and three|Q5
+Q5;Q1;Q2|cue 5, one two and three|Q5
+Q1..120;Q42A|el cue es uno de los difíciles|-
+Q1..120;Q42A|cue 5, 3 and 2 and 1|Q5
+Q1..120;Q42A|cue 5, 3, and 2, and 1|Q5
+Q1..120;Q42A|cue 5, three and two and one and go|Q5
+Q1..120;Q42A|Standby cue five, three, and two, and one, go|Q5
+Q1..120;Q42A|cue 20, three and two and one|Q20
+Q1..120;Q42A|cue cinco, tres y dos y uno|Q5
+Q1..120;Q42A|cue 5, 4 and 3 and 2 and 1|Q5
+Q1..120;Q42A|Cue 5 3, 2, and 1|Q5
+Q1..120;Q42A|Cue 5 3 2 and 1|Q5
+Q1..120;Q42A|Cue twenty-three, two and one|Q20
+Q1..120;Q42A|Cue twenty-three, two, and one, go|Q20
+Q1..120;Q42A|Cue twenty three, two and one|Q20
+Q1..120;Q42A|Cue twenty three two and one|Q20
+Q20;Q1;Q2;Q3|Cue twenty-three, two and one|Q20
+Q20;Q1;Q2;Q3|Cue twenty-three, two, and one, go|Q20
+Q20;Q1;Q2;Q3|Cue 23, two, and one|Q20
+Q20|Cue twenty-three, two, and one, go|Q20
+Q20|Cue twenty three, two and one, go|Q20
+Q1..120;Q42A|Cue veintitrés, dos y uno|Q23
+Q1..120;Q42A|Cue veinte tres dos y uno|Q20
+Q1..120;Q42A|Cue forty-three, two and one|Q40
+Q1..120;Q42A|Standby cue 5, one and two and three and four|Q5
+Q1..120;Q42A|Standby cue 5, 1 and 2 and 3 and 4|Q5
+Q1..120;Q42A|cue 5, one, two and three|Q5
+Q1..120;Q42A|cue 5, uno, dos y tres|Q5
+Q1..120;Q42A|the cue is 5 or 6 seconds late|-
+Q1..120;Q42A|the cue is one or two seconds late|-
+Q1..120;Q42A|el cue es uno de los mejores|-
+Q20;Q1;Q2;Q3;Q23|cue twenty three, two, and one, go|Q20
+Q20;Q1;Q2;Q3;Q23|cue 23, 2 and 1, go|Q23
+Q20;Q1;Q2;Q3;Q23|cue 23 and 2 and 1|Q23
+Q5;Q1;Q2;Q3;Q4|cue 5 and 3 and 2 and 1|Q5
+Q1|the cue is one of my favourites|-
+Q1..120;Q42A|the next cue is twenty three, two and one|Q20
+Q1..120;Q42A|cue 5, 3 and 2 and 1, go|Q5
+Q1..120;Q42A|cue twenty five, four, three, two, and one|Q20
+Q1..120;Q42A|cue one hundred twenty three, two and one|Q120
+Q1..120;Q42A|Q23, two and one, go|Q23
+Q1..120;Q42A|Q 23 2 and 1|Q23
+Q1..120;Q42A|Q5 3 2 and 1|Q5
+Q1..120;Q42A|the cue is five or six bars after the chorus|-

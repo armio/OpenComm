@@ -33,6 +33,8 @@ struct Pattern {
     keyword: String,
     /// Counts only at the start of a sentence or after a punctuation mark.
     only_as_call: bool,
+    /// Has an "and" that is no part of a cue: "three, two and one" as a keyword.
+    has_and: bool,
     /// The number of an entry that is only a cue, and whether a letter follows: 42 for "Q42A".
     cue: Option<(Number, bool)>,
 }
@@ -130,7 +132,8 @@ impl KeywordMatcher {
     /// - A countdown of three or more steps down to one does not belong to the cue, also when the
     ///   grammar takes its first step for a part of the number: "cue five three two one" is `Q5`, "cue
     ///   twenty three two one go" is `Q20`, "Q1 3, 2, 1" is `Q1`. The longer number, `Q23`, is found
-    ///   when `Q20` is no keyword. In the same way "cue twenty five minutes" is `Q20`.
+    ///   when `Q20` is no keyword. In the same way "cue twenty five minutes" is `Q20`. An "and", "y" or
+    ///   "&" before a step changes nothing, except after "cues".
     /// - A model can write a cue and its countdown in one: "Q5321 go". From four digits on, `Q5` is
     ///   found there when no other keyword is.
     /// - Before a number, `Q`, `cue`, `queue` and `pie` are the same, also when the Q hangs on the
@@ -139,7 +142,8 @@ impl KeywordMatcher {
     ///   is between it and the number.
     /// - "Number", "no.", "is", "es" and "es el" can stand between the cue and its number: "cue numbers
     ///   42 and 43", "the next cue is forty-two". After "is" and "es" a number that counts is never a
-    ///   cue: "the cue is 8 bars long". With other words between them, "cue uh 42", there is no cue.
+    ///   cue: "the cue is 8 bars long", "is five or six seconds late", "is one of the best".
+    ///   With other words between them, "cue uh 42", there is no cue.
     /// - A single letter behind the number of a cue belongs to it: `Q42A`, `Q42 A`, "cue 42-A",
     ///   "Q42.A", "Q42/A" and "cue forty two A" are the same. Unless it hangs on a digit it must be a
     ///   capital, not before an apostrophe ("C'mon"), and "a", "y", "o", "e" and "I" are always words.
@@ -147,8 +151,9 @@ impl KeywordMatcher {
     /// - After "cues" or "pies" every number of a list is a cue: "cues 5, 6 and 7", "cues 42 & 43".
     ///   After one "cue", the numbers behind "and", "y" or "&" are too, and with them those before the
     ///   "and": "cue 5, 6 and 7". Without commas, "Q five six and seven" is `Q56` and `Q7` if there
-    ///   is a `Q56`. Without the "and", "cue 5, 6, 7" is only `Q5`. A range, "cues 42 to 45", "pies 5
-    ///   al 8", "from cue 42 to cue 45", is each keyword whose number lies in it, for up to 100 numbers.
+    ///   is a `Q56`. Without the "and", "cue 5, 6, 7" is only `Q5`, and so is a count-in, "cue 5, one
+    ///   and two and three". A range, "cues 42 to 45", "pies 5 al 8", "from cue 42 to cue 45", is each
+    ///   keyword whose number lies in it, for up to 100 numbers.
     /// - A cue is not a cue when its number counts units of time or "times": "al pie dos segundos",
     ///   "cue 42 times". Other nouns, and "of" with a number, make a count only at the end of the
     ///   clause: "cue two of them" and "cue twelve people" are none, "cue twelve people are clear" is
@@ -179,40 +184,50 @@ impl KeywordMatcher {
         let mut doubtful: Vec<KeywordHit> = Vec::new();
         // The further numbers in the row of a single "cue". They take nothing from the others.
         let mut in_row: Vec<KeywordHit> = Vec::new();
-        let words = words(text, tokens);
+        // Without the "and" in a countdown. Only a keyword that has one itself needs the text as it is.
+        let without_and = without_and_in_countdowns(text, &tokens);
+        let read = without_and.as_deref();
+        let read = read.map(|text| (words(text, super::tokens(text)), true));
+        let written = (words(text, tokens), read.is_none());
         // The cues in the ranges, each with the range in the text that marks them all.
         let mut ranges: Vec<(KeywordHit, Vec<String>)> = Vec::new();
-        for (first, word) in words.iter().enumerate() {
-            if let Some(range) = &word.range {
-                ranges.extend(self.in_range(range, word, &words));
-            }
-            // The A of "Q42A" is not the name "A".
-            if word.is_glued_letter {
-                continue;
-            }
-            let letter = word.token.word.chars().next();
-            let by_first = letter.filter(|_| !word.is_cue);
-            let by_first = by_first.and_then(|letter| self.by_first.get(&letter));
-            let at_cue = (word.is_cue || word.after_cues).then_some(&self.at_cue);
-            let candidates = by_first.into_iter().chain(at_cue).flatten();
-            for pattern in candidates.filter_map(|at| self.patterns.get(*at)) {
-                if pattern.only_as_call && !word.token.starts_clause {
+        for (words, is_read) in read.iter().chain([&written]) {
+            let is_read = *is_read;
+            for (first, word) in words.iter().enumerate() {
+                if let Some(range) = word.range.as_ref().filter(|_| is_read) {
+                    ranges.extend(self.in_range(range, word, words));
+                }
+                // The A of "Q42A" is not the name "A".
+                if word.is_glued_letter {
                     continue;
                 }
-                if let Some(found) = match_words(&pattern.words, &words, first)
-                    && let Some(last) = words.get(..found.end).and_then(<[Word]>::last)
-                {
-                    let hit = KeywordHit {
-                        keyword: pattern.keyword.clone(),
-                        start: word.token.start,
-                        end: last.token.end,
-                    };
-                    if word.in_row && pattern.starts_with_cue() {
-                        in_row.push(hit);
-                    } else if found.with_countdown {
-                        doubtful.push(hit);
-                    } else {
-                        hits.push(hit);
+                let letter = word.token.word.chars().next();
+                let by_first = letter.filter(|_| !word.is_cue);
+                let by_first = by_first.and_then(|letter| self.by_first.get(&letter));
+                let at_cue = (word.is_cue || word.after_cues).then_some(&self.at_cue);
+                let candidates = by_first.into_iter().chain(at_cue).flatten();
+                for pattern in candidates.filter_map(|at| self.patterns.get(*at)) {
+                    if without_and.is_some() && pattern.has_and == is_read {
+                        continue;
+                    }
+                    if pattern.only_as_call && !word.token.starts_clause {
+                        continue;
+                    }
+                    if let Some(found) = match_words(&pattern.words, words, first)
+                        && let Some(last) = words.get(..found.end).and_then(<[Word]>::last)
+                    {
+                        let hit = KeywordHit {
+                            keyword: pattern.keyword.clone(),
+                            start: word.token.start,
+                            end: last.token.end,
+                        };
+                        if word.in_row && pattern.starts_with_cue() {
+                            in_row.push(hit);
+                        } else if found.with_countdown {
+                            doubtful.push(hit);
+                        } else {
+                            hits.push(hit);
+                        }
                     }
                 }
             }
@@ -290,8 +305,11 @@ impl KeywordMatcher {
 impl Pattern {
     fn new(spelling: &str, keyword: &Keyword, only_as_call: bool) -> Self {
         let words = words(spelling, tokens(spelling));
+        let cue = only_cue(&words);
+        let is_and = |word: &Word| matches!(&*word.token.word, "and" | "y");
         Self {
-            cue: only_cue(&words),
+            has_and: cue.is_none() && words.iter().any(is_and),
+            cue,
             words,
             keyword: keyword.word.clone(),
             only_as_call,
@@ -480,6 +498,9 @@ impl Cues {
             if (is_linked || !row.goes_on(at + 1)) && row.counts(number_at) {
                 continue;
             }
+            if is_linked && row.counts_after_is(at + 1, number_at) {
+                continue;
+            }
             // "Cue, 12, go." is a cue, but "me duele el pie, 42 personas" is not.
             let close = || row.connected(at + 1) && row.connected(number_at);
             let word = row.word(at);
@@ -630,6 +651,18 @@ enum Link {
     To,
 }
 
+/// See [`Row::without_and`].
+fn without_and_in_countdowns(text: &str, tokens: &[Token]) -> Option<String> {
+    let is_and = |token: &Token| matches!(&*token.word, "and" | "y");
+    let is_one = |at| up_to_thousands(tokens, at).is_some_and(|(value, _)| value == 1);
+    // Nearly every text ends here, before the costly part.
+    if !(text.contains('&') || tokens.iter().any(is_and)) || !(0..tokens.len()).any(is_one) {
+        return None;
+    }
+    let tokens = &split_cues(text, tokens.to_vec());
+    Row { text, tokens }.without_and()
+}
+
 /// The words around the numbers of cues.
 struct Row<'a> {
     text: &'a str,
@@ -657,6 +690,25 @@ impl Row<'_> {
     fn counts(&self, at: usize) -> bool {
         up_to_thousands(self.tokens, at)
             .is_some_and(|(value, end)| counts_something(self.tokens, end, value, false))
+    }
+
+    /// Whether the number at `number_at`, with "is" or "es" before it at `at`, counts something together
+    /// with the words behind it: "is five or six seconds", "es cinco a seis segundos", "is one of the best".
+    fn counts_after_is(&self, at: usize, number_at: usize) -> bool {
+        if let ("is", "one", "of") | ("es", "uno", "de") =
+            (self.word(at), self.word(at + 1), self.word(at + 2))
+            && self.connected(at + 2)
+        {
+            return true;
+        }
+        up_to_thousands(self.tokens, number_at).is_some_and(|(_, or)| {
+            matches!(self.word(or), "or" | "to" | "o" | "a")
+                // "The next cue is 42 A two minutes".
+                && !self.has_letter(or)
+                && self.connected(or)
+                && self.connected(or + 1)
+                && self.counts(or + 1)
+        })
     }
 
     fn connected(&self, at: usize) -> bool {
@@ -773,9 +825,109 @@ impl Row<'_> {
             .then_some((Link::And, at))
     }
 
+    /// Where the next number of a countdown or a count can stand, with or without an "and" before it,
+    /// when the number before it ends at `at`.
+    fn behind_and(&self, at: usize) -> Option<usize> {
+        let is_and = matches!(self.word(at), "and" | "y") && self.goes_on(at);
+        let next = at + usize::from(is_and);
+        let is_ampersand = || {
+            self.gap(next)
+                .trim_start_matches([' ', ',', '.', '\u{2026}'])
+                == "&"
+        };
+        (self.goes_on(next) || is_ampersand()).then_some(next)
+    }
+
+    /// The text with spaces for each "and", "y" and "&" before a step of a countdown, or `None` when
+    /// there is none: "cue twenty three, two and one" is read as "cue twenty three, two, one". After
+    /// "cues" the steps are a list, and the text stays as it is.
+    fn without_and(&self) -> Option<String> {
+        let mut text = None;
+        let mut after_cue = false;
+        // The last number, 0 when it has a letter, and the position behind it.
+        let mut before = (0, 0);
+        for at in 0..self.tokens.len() {
+            let word = self.word(at);
+            if self.is_plural(at) || word == "pies" {
+                after_cue = false;
+            } else if sounds_like_q(word) || word == "pie" {
+                after_cue = true;
+            }
+            let number = up_to_thousands(self.tokens, at).filter(|_| after_cue);
+            let Some((first, end)) = number else {
+                continue;
+            };
+            let follows = self.behind_and(before.1) == Some(at);
+            // The first step can hang on the number before it: "23, two and one".
+            let is_joined = follows && before.0 > 20 && before.0 % 10 == 3;
+            let least = if is_joined { 2 } else { 3 };
+            let mut gaps = Vec::from_iter(follows.then_some((before.1, at)));
+            before = if self.has_letter(end) && !is_q(self.word(end)) {
+                (0, end + 1)
+            } else {
+                (first, end)
+            };
+            if (least..=MAX_GROUPS as u64).contains(&first) && self.goes_down(first, end, &mut gaps)
+            {
+                for (end, next) in gaps {
+                    self.remove_and(end, next, &mut text);
+                }
+            }
+        }
+        String::from_utf8(text?).ok()
+    }
+
+    /// Whether the numbers behind `first`, which ends at `end`, go down in steps to one. Adds the end of
+    /// each number and the position of the next one to `gaps`.
+    fn goes_down(&self, first: u64, mut end: usize, gaps: &mut Vec<(usize, usize)>) -> bool {
+        (1..first).rev().all(|step| {
+            let next = self.behind_and(end);
+            let number = next.and_then(|next| Some((next, up_to_thousands(self.tokens, next)?)));
+            let Some((next, (value, next_end))) = number else {
+                return false;
+            };
+            gaps.push((end, next));
+            end = next_end;
+            value == step
+        })
+    }
+
+    /// Writes spaces over the "and" between a number that ends at `end` and the next one, at `next`, or a
+    /// comma and spaces when there is a pause too.
+    fn remove_and(&self, end: usize, next: usize, text: &mut Option<Vec<u8>>) {
+        let left = end.checked_sub(1).and_then(|left| self.tokens.get(left));
+        let gap = left.zip(self.tokens.get(next));
+        let gap = gap.map_or(0..0, |(left, right)| left.end..right.start);
+        let written = self.text.get(gap.clone()).unwrap_or_default();
+        if end < next || written.contains('&') {
+            let text = text.get_or_insert_with(|| self.text.as_bytes().to_vec());
+            if let Some([first, rest @ ..]) = text.get_mut(gap) {
+                let has_pause = written.contains([',', '.', '\u{2026}']);
+                *first = if has_pause { b',' } else { b' ' };
+                rest.fill(b' ');
+            }
+        }
+    }
+
+    /// Whether the numbers from `at` are a count-in and no cues: "one and two and three and four".
+    fn is_count_in(&self, mut at: usize) -> bool {
+        let mut steps = 0;
+        while let Some((value, end)) = up_to_thousands(self.tokens, at) {
+            if value != steps + 1 {
+                return false;
+            }
+            steps = value;
+            match self.behind_and(end) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        steps > 2
+    }
+
     /// Where the "and" stands before the last number of a row, when `at` is behind a number, `before`,
     /// and the row goes on there with a comma or without a mark: "cue 5, 6 and 7". `None` when there
-    /// is no "and", or when a count or a countdown is among the numbers.
+    /// is no "and", when a count or a countdown is among the numbers, or when they are a count-in.
     fn end_of_row(
         &self,
         numbers: &[Option<Reading>],
@@ -785,6 +937,10 @@ impl Row<'_> {
         // How many numbers up to here go down in steps of one.
         let mut steps = 1;
         let mut is_first = true;
+        // "Cue 0, 1, 2 and 3" is a list.
+        if before > 0 && self.is_count_in(at) {
+            return None;
+        }
         loop {
             // "Cue 5 and 6" is no such row.
             let last = self.link(at, false, false).filter(|_| !is_first);

@@ -792,8 +792,48 @@ mod tests {
             }
             count += 1;
         }
-        assert!(count > 2200, "{count}");
+        assert!(count > 2600, "{count}");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The same hits at the same place, with each word for "and" before any of the steps.
+    #[test]
+    fn an_and_before_a_step_of_a_countdown_changes_nothing() {
+        let numbers = (1..=120).map(|number| format!("Q{number}"));
+        let numbers: Vec<_> = numbers.chain(["Q42A".into()]).collect();
+        let keywords = matcher(&numbers.iter().map(String::as_str).collect::<Vec<_>>());
+        let called = [
+            "cue 5",
+            "Q12",
+            "cue twenty five",
+            "pie cuarenta y dos",
+            "cue 42 A",
+        ];
+        let steps = [
+            ["three", "two", "one"],
+            ["tres", "dos", "uno"],
+            ["3", "2", "1"],
+        ];
+        for (called, steps) in called
+            .iter()
+            .flat_map(|c| steps.iter().map(move |s| (c, s)))
+        {
+            for mark in ["", ",", "..."] {
+                for and in [" and", " y", " &"] {
+                    let plain = format!("{called}{mark} {} go", steps.join(&format!("{mark} ")));
+                    let expected = keywords.find(&plain);
+                    assert_eq!(expected.len(), 1, "{plain}");
+                    for places in 1..8 {
+                        let mut text = (*called).to_owned();
+                        for (i, step) in steps.iter().enumerate() {
+                            let and = if places & (1 << i) > 0 { and } else { "" };
+                            text += &format!("{mark}{and} {step}");
+                        }
+                        assert_eq!(keywords.find(&(text + " go")), expected, "{plain}");
+                    }
+                }
+            }
+        }
     }
 
     /// How people and models say a number, and what it must not be taken for.
@@ -930,6 +970,10 @@ mod tests {
             " es el ",
             " numbers ",
             ".A",
+            " & ",
+            "… y ",
+            ", tres, dos",
+            " 3 and 2 and 1",
             "’",
         ];
         // A simple generator is enough, and gives the same texts each time.
