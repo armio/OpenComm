@@ -155,7 +155,10 @@ person called Hugh in "Hugh 5" raises `Q5`. The rules:
 - **Separate numbers:** the longest beginning that is one of your keywords counts. "Cue four two" is `Q42`,
   or `Q4` when you have no `Q42`.
 - **A countdown** of three or more steps to one does not belong to the cue: "cue five, three, two, one" is `Q5`,
-  and "cue twenty three two one" is `Q20`. Only when `Q20` is no keyword of yours is it `Q23`. "Q5321", as a model
+  and "cue twenty three, two, one" and "cue twenty five, four, three, two, one" are `Q20`. Only when `Q20` is no
+  keyword of yours are they `Q23` and `Q25`. But a countdown starts at three or at five, so "cue twenty four, three,
+  two, one" is `Q24`, and "twenty six" stays whole in the same way. A pause before the countdown helps: a full stop in
+  "cue twenty five. Four, three, two, one" keeps `Q25`, and a comma behind "twenty" keeps `Q20`. "Q5321", as a model
   can write it, is `Q5` too. An "and", "y" or "&" before a step changes nothing: "cue twenty three, two and one" is
   `Q20`, and never `Q2` or `Q1`. A spoken "cue twenty, three, two and one" is `Q23` when the text has it in digits,
   "Q23, 2 and 1", or with another word for the "and", "cue twenty three, two in one". In Spanish, "cue veintitrés,
@@ -176,9 +179,10 @@ person called Hugh in "Hugh 5" raises `Q5`. The rules:
   countdown and no count-in. "Cues 42 to 45" and "from cue 42 to cue 45" raise all your cues in between, for up to 100
   numbers. After the plural, a list is complete when a number has followed "and" or "to", and a countdown behind it is
   no part of it: "cues five and six, three, two and one, go" raises `Q5` and `Q6`. The last number of such a list is
-  read as after one "cue": "cues ten and twenty, five, four, three, two, one, go" raises `Q10` and `Q20`, also when the
-  model writes "twenty five four three two one". If the model writes "cue five six and seven" without a comma and `Q56`
-  is one of your keywords, `Q56` and `Q7` are raised.
+  read as after one "cue" when the list goes up with that: "cues ten and twenty, five, four, three, two, one, go"
+  raises `Q10` and `Q20`, also when the model writes "twenty five four three two one", but "cues twenty four and twenty
+  five, four, three, two, one" raises `Q24` and `Q25`. If the model writes "cue five six and seven" without a comma and
+  `Q56` is one of your keywords, `Q56` and `Q7` are raised.
 
 These alerts can come although nobody called the cue:
 
@@ -189,9 +193,8 @@ These alerts can come although nobody called the cue:
   five one two three and four" raises `Q51` and `Q4`. `Q5` comes only when you have no `Q51`.
 - A countdown behind a plural whose list is not complete. "Pies cinco, tres y dos y uno", which a model can write for
   "pie cinco", raises `Q5`, `Q3`, `Q2` and `Q1`, and so does "cues five, three, two and one".
-- The round number before a countdown that goes on from the last cue of a list. A spoken "cues ten and twenty four,
-  three, two, one" is read as `Q10` and `Q20`, and `Q24` is missed, unless the text has the number in digits. "Cues
-  forty one to forty four, three, two, one" raises only `Q41` and `Q40`.
+- A spoken "cue twenty, four, three, two, one" raises `Q24` when the text has no comma behind "twenty".
+- A countdown to zero without commas is not seen as one: "cue five three two one zero" raises `Q53`.
 - A countdown behind a list with "two in one" for "two and one": "cues twenty and thirty three two in one go" raises
   `Q20`, `Q33` and `Q2`. With the last number in digits, "cues 10 and 23, 2 and 1" raises `Q10`, `Q23`, `Q2` and `Q1`.
 - A count-in behind a plural: "cues five and six, one, two and three" raises `Q5`, `Q6`, `Q1`, `Q2` and `Q3`.
@@ -203,6 +206,7 @@ These calls are still missed:
 
 - A cue whose word the model writes as something else, such as "Que cinco" or "Yo cinco". This happens often in
   Spanish, see [Speech models](#speech-models). These are ordinary words before a number, so they do not count.
+- "Hughes 42", which a model can write for "cues 42", and "Pie, 42", with a comma directly behind the cue word.
 - Words and numbers that the model joins in a way that no rule covers: "Kiutras" for "cue tres", or "Q2321" for "cue
   veinte, tres, dos, uno", which raises `Q2` when you have it, and never `Q20`.
 - A cue after "is" or "es" with a time that has a larger number, unless "el" stands directly before it: "the next

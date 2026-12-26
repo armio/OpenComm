@@ -107,12 +107,16 @@ these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of t
 - When a text has two readings and one is a call of a keyword, it is a hit. When both are keywords, the more
   likely one is reported.
 - A countdown to one is taken off: "cue five three two one" is Q5. With three or more steps this also holds when
-  grammar joins its first step to the cue: "cue twenty three two one" is Q20. When only the number with the
-  countdown fits a keyword, that one is reported (Q23 without a Q20, Q321 for "cue three two one" without a Q3).
+  grammar joins its first step to the cue: "cue twenty three two one" is Q20, "cue twenty five four three two one"
+  too. A countdown starts at three or at five, so an English "four" or "six" stays with a round number before it: "cue
+  twenty four three two one" is Q24, and Q20 only when Q24 is no keyword. "One oh four" is one number in the same way.
+  When only the number with the countdown fits a keyword, that one is reported (Q23 without a Q20, Q321 for "cue three
+  two one" without a Q3).
   An "and", "y" or "&" before a step changes nothing: "cue five, three, two and one" is Q5. After "cues" and "pies"
   only a countdown behind a complete list is taken off, see below. Taking the word out never joins two numbers: "cue 3
   and 2, 1, go" is Q3, and no Q32. A last "one" that counts something is no step: "cue twenty three and two, one minute
-  left" is Q23 and Q2.
+  left" is Q23 and Q2. A number directly behind the "one" hides a countdown without commas: "cue twenty five four three
+  two and one fifty" is Q25.
 - Some models write the cue and the countdown as one number, "Q5321 go". From four digits on, and only after a cue,
   the part before the countdown counts when no other keyword is found there.
 - Before a unit the last number belongs to the unit: "cue three two minutes" is Q3, "cue twenty five minutes" Q20.
@@ -133,7 +137,10 @@ these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of t
 - After "cues" or "pies" every number of a list is a cue. The list is complete when a number has followed "and", "y",
   "&" or the word or dash of a range, and then a countdown behind it is taken off: "cues 5 and 6, 3, 2 and 1" is Q5 and
   Q6, but "cues 5, 3, 2 and 1" is four cues. The last number of a complete list is read as after one cue: "cues ten and
-  twenty five four three two one" is Q10 and Q20 when Q20 is a keyword. After one "cue" the numbers behind "and",
+  twenty five four three two one" is Q10 and Q20 when Q20 is a keyword. That holds only when the round number is larger
+  than the cue before it, or the start of the range: "cues twenty four and twenty five, four, three, two, one" is Q24
+  and Q25. "One twenty five" is one number there, so with cues above 100 "cues one ten and one twenty five four three two
+  one" is Q110 and Q120. After one "cue" the numbers behind "and",
   "y" and "&" are, and with them those before the "and" that commas separate: "cue 5, 6 and 7". Without commas the
   joined number goes first: "Q five six and seven" is Q56 and Q7 if there is a Q56, otherwise Q5, Q6 and Q7. A
   count-in is no list:
