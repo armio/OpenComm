@@ -1950,7 +1950,7 @@ mod tests {
         let mute = rig.stream();
         let opened = Instant::now();
         assert!(rig.is_closed(&mute));
-        assert!(opened.elapsed() < ms(2800), "{:?}", opened.elapsed());
+        assert!(opened.elapsed() < ms(2400), "{:?}", opened.elapsed());
     }
 
     #[test]
