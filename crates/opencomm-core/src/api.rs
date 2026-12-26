@@ -297,7 +297,7 @@ pub struct SetInput {
     /// Input device id (preferred) or exact name from list_audio_devices. Omit to keep the current device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
-    /// Name of that device. Normally omitted: the app fills it in from the connected devices. It finds the device again when its id changes, unless another input with the same name was seen.
+    /// Name of that device. Normally omitted: the app fills it in from the connected devices, and does not use another name for one of them. It finds the device again when its id changes, unless another input with the same name was seen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
     /// While capture runs, a device that is not connected is refused with "device_not_found", because the change would stop the audio of the show. true chooses it anyway.

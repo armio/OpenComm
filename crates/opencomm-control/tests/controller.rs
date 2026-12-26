@@ -1736,6 +1736,143 @@ fn an_input_that_is_chosen_while_two_have_its_name_is_found_by_its_id_only() {
     app.stop();
 }
 
+/// The app saw two inputs with one name, and only `box-2` is left.
+fn marked_box(home: &std::path::Path) -> (Arc<StageBoxes>, App) {
+    let plugged = boxes(&["box-1", "box-2"]);
+    let app = App::with_boxes(home, &plugged);
+    set_device(&app, "box-1", false).unwrap();
+    assert_eq!(saved_input(&app), ("box-1".into(), true));
+    plugged.plug(&["box-2"]);
+    (plugged, app)
+}
+
+fn waits_for_box_2(plugged: &StageBoxes, app: &App) {
+    plugged.plug(&["box-1"]);
+    app.ask(Request::StartCapture).unwrap();
+    assert_eq!(app.status().capture.state, CaptureState::Reconnecting);
+    assert_eq!(saved_input(app), ("box-2".into(), true));
+}
+
+#[test]
+fn a_name_that_comes_with_the_id_of_a_connected_input_is_not_used() {
+    for (first, input) in [
+        (
+            None,
+            json!({ "device": "box-2", "device_name": "Box right" }),
+        ),
+        (
+            None,
+            json!({ "device": "box-2", "device_name": "stage box" }),
+        ),
+        (
+            None,
+            json!({ "device": "box-2", "device_name": "Desk", "device_name_shared": false }),
+        ),
+        (
+            Some(json!({ "device_name": "Desk" })),
+            json!({ "device": "box-2" }),
+        ),
+        (
+            Some(json!({ "device": "box-1", "device_name": "Desk" })),
+            json!({ "device": "box-2" }),
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let (plugged, app) = marked_box(home.path());
+        if let Some(first) = first {
+            app.patch(json!({ "input": first })).unwrap();
+            assert_eq!(saved_input(&app), ("box-1".into(), true));
+        }
+        let sent = input.get("device_name").cloned();
+        let reply = UpdateReply::try_from(app.patch(json!({ "input": input })).unwrap()).unwrap();
+        let warned = |name: &str| reply.warnings.iter().any(|w| w.contains(name));
+        if let Some(name) = sent {
+            assert!(warned(&name.to_string()) && warned(STAGE_BOX), "{reply:?}");
+        } else {
+            assert!(!warned("device_name"), "{reply:?}");
+        }
+        assert_eq!(saved_input(&app), ("box-2".into(), true));
+        waits_for_box_2(&plugged, &app);
+        app.stop();
+    }
+    // Also without a mark, and for the input that is configured already.
+    let home = tempfile::tempdir().unwrap();
+    let app = App::with_boxes(home.path(), &boxes(&["box-1", "desk"]));
+    set_device(&app, "box-1", false).unwrap();
+    let wrong = SetInput {
+        device: Some("box-1".into()),
+        device_name: Some("desk".into()),
+        ..Default::default()
+    };
+    let reply = UpdateReply::try_from(app.ask(Request::SetInput(wrong)).unwrap()).unwrap();
+    let warned = reply.warnings.iter().any(|w| w.contains("\"desk\""));
+    assert!(!reply.applied && warned, "{reply:?}");
+    assert_eq!(saved_input(&app), ("box-1".into(), false));
+    app.stop();
+}
+
+#[test]
+fn the_name_of_a_request_counts_while_the_input_is_not_in_the_list() {
+    let choose = |app: &App, name: &str| {
+        let input = json!({ "device": "box-2", "device_name": name });
+        let reply = UpdateReply::try_from(app.patch(json!({ "input": input })).unwrap()).unwrap();
+        let warned = reply.warnings.iter().any(|w| w.contains("not available"));
+        assert!(warned, "{name}: {reply:?}");
+    };
+    for name in [STAGE_BOX, " stage BOX", "stage box"] {
+        let home = tempfile::tempdir().unwrap();
+        let (plugged, app) = marked_box(home.path());
+        // Another input that is called almost like this one does not take its place.
+        plugged.plug(&["stage box"]);
+        choose(&app, name);
+        assert_eq!(saved_input(&app), ("box-2".into(), true));
+        waits_for_box_2(&plugged, &app);
+        app.stop();
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (plugged, app) = marked_box(home.path());
+    plugged.plug(&[]);
+    choose(&app, "Desk");
+    let input = app.handle.config().input.clone();
+    assert_eq!(input.device_name.as_deref(), Some("Desk"));
+    assert!(!input.device_name_shared);
+    // It has the name after all.
+    plugged.plug(&["box-2"]);
+    let _: DeviceList = app.get(Request::ListAudioDevices);
+    assert_eq!(saved_input(&app), ("box-2".into(), true));
+    waits_for_box_2(&plugged, &app);
+    app.stop();
+}
+
+/// Its real name differs in letter case only, so it is not one of the two.
+#[test]
+fn an_input_with_a_similar_name_in_the_list_ends_the_mark() {
+    let home = tempfile::tempdir().unwrap();
+    let (plugged, app) = marked_box(home.path());
+    plugged.plug(&["box-2", "stage box"]);
+    set_device(&app, "stage box", false).unwrap();
+    let input = app.handle.config().input.clone();
+    assert_eq!(input.device_name.as_deref(), Some("stage box"));
+    assert!(!input.device_name_shared);
+    app.stop();
+}
+
+/// The app looks for the real name by itself, before it can be closed without knowing it.
+#[test]
+fn a_wrong_name_in_an_edit_by_hand_does_not_take_the_mark_away() {
+    let home = tempfile::tempdir().unwrap();
+    let (plugged, app) = marked_box(home.path());
+    let text = "[input]\ndevice = \"box-2\"\ndevice_name = \"Box right\"\n";
+    std::fs::write(app.paths.config_file(), text).unwrap();
+    app.ask(Request::ReloadConfig).unwrap();
+    until("the mark is back", || {
+        app.handle.config().input.device_name_shared
+    });
+    assert_eq!(saved_input(&app), ("box-2".into(), true));
+    waits_for_box_2(&plugged, &app);
+    app.stop();
+}
+
 /// Only the capture sees the two inputs, and it does not run then, because the saved id is gone.
 #[test]
 fn a_shared_name_is_saved_while_the_device_is_missing() {

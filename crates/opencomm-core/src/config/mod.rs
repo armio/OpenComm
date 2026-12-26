@@ -104,7 +104,7 @@ pub struct InputConfig {
     /// Input device: the exact `id` (preferred, stable) or `name` from list_audio_devices. Unset = no device chosen yet; the app never guesses and never changes to another device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
-    /// Name of that device, written by the app. When no device has the id, the only input with this name is used, unless device_name_shared is true. Remove it when you change device by hand.
+    /// Name of that device, written by the app. When no device has the id, the only input with this name is used, unless device_name_shared is true. Remove it when you change device by hand. While device_name_shared is true and device stays the same, a change of it is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
     /// Written by the app: true once two inputs with this name were connected at the same time. From then on only the id counts, and the app never opens another input with this name by itself. It stays when device is set to an input with the same name, and goes when that input has another name or device is removed. A request to set it to false is ignored.
@@ -121,6 +121,12 @@ impl InputConfig {
         let name = self.device_name.as_deref().or(self.device.as_deref());
         name.filter(|_| self.device_name_shared)
     }
+}
+
+/// Whether two names of a device are the same for a person who typed one of them: without regard to
+/// letter case and outer spaces. The names in a device list are compared exactly.
+pub fn is_same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -2,7 +2,7 @@
 
 use super::{
     ChannelConfig, Config, ConfigEffect, ConfigIssue, InputConfig, check, document, from_value,
-    json_schema, merge_patch, read_toml, render_toml, warnings,
+    is_same_name, json_schema, merge_patch, read_toml, render_toml, warnings,
 };
 use crate::{
     api::{ApiError, DeviceList, ErrorCode, SetInput, UpdateConfig},
@@ -51,10 +51,13 @@ use std::{
 ///   [`saw_inputs`](Self::saw_inputs). Then the app opens the saved id only, and saves no other id by
 ///   itself. This is knowledge about the name, so it stays when the same device is chosen again, or
 ///   another one with this name, by a request or by hand. It goes when the new device has another name
-///   and when no device is set, but not with a request for `input.device_name_shared = false`. While
-///   nobody knows the name of the new device, only the store knows the mark, and saves it with the name.
+///   and when no device is set, but not with a request for `input.device_name_shared = false`. Until
+///   the new device was seen under its name, the store still knows the mark, and saves it again when
+///   that is the marked name, see [`wants_inputs`](Self::wants_inputs).
+/// - While the mark is set and the device stays, only the device itself gives it another name.
 /// - When the mark cannot be saved, it is in [`active`](Self::active) all the same, and the next valid
-///   load or successful write puts it into the file.
+///   load or successful write puts it into the file. The store also tries by itself whenever inputs are
+///   seen, see [`save_mark`](Self::save_mark).
 pub struct ConfigStore {
     paths: AppPaths,
     active: Arc<Config>,
@@ -73,6 +76,8 @@ pub struct ConfigStore {
     muted_on_disk: Option<bool>,
     /// The name of two inputs, while nobody knows whether the device chosen after them has it too.
     shared_name: Option<String>,
+    /// `active.input.device_name_shared` is true and could not be written to `config.toml`.
+    mark_unsaved: bool,
 }
 
 const MARK_STAYS: &str = "input.device_name_shared stays true, because two inputs had this name. It goes when you choose an input with another name, or none";
@@ -239,7 +244,7 @@ impl ConfigStore {
         );
         let mut defaults = false;
         let mut left_out = Vec::new();
-        let mut shared_name = None;
+        let (mut shared_name, mut mark_unsaved) = (None, false);
         let (active, issues) = match read_disk(&paths.config_file()) {
             Disk::Valid {
                 text,
@@ -253,7 +258,8 @@ impl ConfigStore {
                 if let Disk::Valid { config: before, .. } =
                     read_disk(&paths.last_good_config_file())
                 {
-                    shared_name = follow_edit(paths, &before, None, &mut config, &mut text);
+                    (shared_name, mark_unsaved) =
+                        follow_edit(paths, &before, None, &mut config, &mut text);
                     keep_last_good(paths, &config);
                 }
                 write_if_changed(&paths.last_good_config_file(), &text);
@@ -287,6 +293,7 @@ impl ConfigStore {
             last_backup: None,
             muted_on_disk: None,
             shared_name,
+            mark_unsaved,
         }
     }
 
@@ -311,6 +318,12 @@ impl ConfigStore {
     /// Ends when the file is valid or gone.
     pub fn only_defaults(&self) -> bool {
         self.defaults && !self.missing && !self.issues.is_empty()
+    }
+
+    /// Two inputs had one name, and the device chosen after them was not seen yet, so its real name can
+    /// still be that one. The next list for [`saw_inputs`](Self::saw_inputs) tells.
+    pub fn wants_inputs(&self) -> bool {
+        self.shared_name.is_some() && !self.active.input.device_name_shared
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -347,7 +360,8 @@ impl ConfigStore {
             }
         };
         let known = self.shared_name.take();
-        self.shared_name = follow_edit(&self.paths, &self.active, known, &mut config, &mut text);
+        (self.shared_name, self.mark_unsaved) =
+            follow_edit(&self.paths, &self.active, known, &mut config, &mut text);
         self.save_muted(&mut config, &mut text);
         let backup = keep_last_good(&self.paths, &config);
         write_if_changed(&self.paths.last_good_config_file(), &text);
@@ -484,6 +498,10 @@ impl ConfigStore {
         name: &str,
         shared: bool,
     ) -> Result<Option<ConfigChange>, ConfigStoreError> {
+        self.save_mark();
+        if self.active.input.device.as_deref() == Some(id) {
+            self.saw_name(name);
+        }
         let input = &self.active.input;
         let is_same = input.device.as_deref() == Some(id);
         if shared && !input.device_name_shared && input.device.is_some() {
@@ -516,6 +534,7 @@ impl ConfigStore {
         &mut self,
         list: &DeviceList,
     ) -> Result<Option<ConfigChange>, ConfigStoreError> {
+        self.save_mark();
         let input = &self.active.input;
         let Some(device) = input
             .device
@@ -529,9 +548,61 @@ impl ConfigStore {
         let present = present.map(|input| input.name.as_str());
         let name = present.or(input.device_name.as_deref()).unwrap_or(device);
         if !list.shares_name(name) && self.shared_name.as_deref() != Some(name) {
+            if let Some(name) = present {
+                self.saw_name(name);
+            }
             return Ok(None);
         }
         Ok(self.remember_shared(present))
+    }
+
+    /// The configured device has this name, so a mark for another name does not come back.
+    fn saw_name(&mut self, name: &str) {
+        self.shared_name.take_if(|shared| shared != name);
+    }
+
+    /// Tries again to save a mark that is only in memory. Says nothing and leaves nothing behind when that
+    /// fails, because it happens again and again.
+    fn save_mark(&mut self) {
+        if !self.mark_unsaved {
+            return;
+        }
+        let (file, copy) = (self.paths.config_file(), self.paths.last_good_config_file());
+        if let Disk::Valid { text, config, .. } = read_disk(&file)
+            && let Some((marked, new)) = self.marked_text(&text, *config)
+            && atomic_write(&file, marked.as_bytes()).is_ok()
+        {
+            self.mark_unsaved = false;
+            tracing::info!("input.device_name_shared is saved now");
+            // Only now, so that a try that fails makes no copy.
+            let changed = ["input.device_name_shared".to_owned()];
+            if let Err(error) = self.back_up(text.as_bytes(), &changed, false) {
+                tracing::warn!(%error, "no copy of config.toml from before");
+            }
+            // An edit by hand that was not read yet is compared with the old one.
+            if new == *self.active {
+                write_if_changed(&copy, &marked);
+            }
+            return;
+        }
+        if let Disk::Valid { text, config, .. } = read_disk(&copy)
+            && !config.input.device_name_shared
+            && let Some((marked, _)) = self.marked_text(&text, *config)
+        {
+            let _ = atomic_write(&copy, marked.as_bytes());
+        }
+    }
+
+    /// `text`, which holds `config`, with the mark, and what it holds then. `None` when it has another
+    /// device.
+    fn marked_text(&self, text: &str, mut config: Config) -> Option<(String, Config)> {
+        let input = &self.active.input;
+        if config.input.device != input.device {
+            return None;
+        }
+        config.input.device_name_shared = true;
+        config.input.device_name.clone_from(&input.device_name);
+        Some((with_mark(text, &config), config))
     }
 
     /// `name`: what the configured device is called, when that was seen.
@@ -557,15 +628,13 @@ impl ConfigStore {
             "input.device_name_shared is not saved yet: {error}. It applies now, and the next valid save of config.toml writes it"
         ));
         self.active = change.new.clone();
+        self.mark_unsaved = true;
         // The app starts with this copy while the file is broken, and compares the file with it.
         let copy = self.paths.last_good_config_file();
-        if let Disk::Valid {
-            text, mut config, ..
-        } = read_disk(&copy)
-            && config.input.device == self.active.input.device
+        if let Disk::Valid { text, config, .. } = read_disk(&copy)
+            && let Some((marked, _)) = self.marked_text(&text, *config)
         {
-            config.input = self.active.input.clone();
-            write_if_changed(&copy, &with_mark(&text, &config));
+            write_if_changed(&copy, &marked);
         }
         Some(change)
     }
@@ -692,19 +761,17 @@ impl ConfigStore {
                 self.unused = unused;
                 self.save_muted(&mut config, &mut text);
                 let previous = Some(text.clone().into_bytes());
-                // The mark that could not be saved before.
-                let (keeps_mark, _) = mark_after(&self.active.input, None, &config.input);
-                let is_unsaved = keeps_mark && !config.input.device_name_shared;
-                if is_unsaved {
-                    config.input.device_name_shared = true;
-                    text = with_mark(&text, &config);
-                }
+                // An edit by hand that was not read yet, or a mark that could not be saved before.
+                let known = self.shared_name.clone();
+                let (shared_name, is_corrected) =
+                    correct_edit(&self.active, known, &mut config, &mut text);
                 Ok(Base {
                     previous,
                     text,
                     config: *config,
                     must_write: false,
-                    adds_mark: is_unsaved,
+                    is_corrected,
+                    shared_name,
                     keep_unused: false,
                 })
             }
@@ -723,7 +790,8 @@ impl ConfigStore {
                 text: self.active_text(),
                 config: Config::clone(&self.active),
                 must_write: true,
-                adds_mark: false,
+                is_corrected: false,
+                shared_name: self.shared_name.clone(),
                 keep_unused: false,
                 previous: match disk {
                     Disk::Invalid { bytes, .. } => bytes,
@@ -770,14 +838,26 @@ impl ConfigStore {
         {
             remove_input_key(&mut target, "device_name");
         }
-        let mut shared_name = self.shared_name.clone();
+        let mut keeps_name = false;
+        // `keep_unused`: the app itself saw the new name.
+        if names_device
+            && !base.keep_unused
+            && let Ok(new) = from_value(target.clone())
+            && has_other_marked_name(&base.config.input, &new.input)
+        {
+            let name = &base.config.input.device_name;
+            merge_patch(&mut target, &json!({ "input": { "device_name": name } }));
+            keeps_name = true;
+        }
+        let mut shared_name = base.shared_name;
         if is_choice && let Ok(new) = from_value(target.clone()) {
             let keeps_mark;
             (keeps_mark, shared_name) = mark_after(&base.config.input, shared_name, &new.input);
             remove_input_key(&mut target, "device_name_shared");
             if keeps_mark {
-                patch["input"]["device_name_shared"] = true.into();
-                merge_patch(&mut target, &patch);
+                let mark = json!({ "input": { "device_name_shared": true } });
+                merge_patch(&mut target, &mark);
+                merge_patch(&mut patch, &mark);
             }
         }
         let want = from_value(target.clone()).map_err(invalid)?;
@@ -790,10 +870,16 @@ impl ConfigStore {
         }
 
         let mut change = self.change_to(want);
-        let write = base.must_write || base.adds_mark || base.config != *change.new;
+        let write = base.must_write || base.is_corrected || base.config != *change.new;
         change.applied = !dry_run && (write || !change.changed.is_empty());
         if drops_mark && change.new.input.device_name_shared {
             change.warnings.push(MARK_STAYS.to_owned());
+        }
+        if keeps_name {
+            change.warnings.push(format!(
+                "input.device_name is not changed and stays {:?}: the app takes it from the device, and two inputs had this name",
+                change.new.input.device_name.as_deref().unwrap_or("unset")
+            ));
         }
         if write && !base.keep_unused && !unused.is_empty() {
             let parts = unused.iter().map(ConfigIssue::to_string);
@@ -829,6 +915,7 @@ impl ConfigStore {
         write_if_changed(&self.paths.last_good_config_file(), &text);
         self.active = change.new.clone();
         self.shared_name = shared_name;
+        self.mark_unsaved = false;
         self.issues.clear();
         self.defaults = false;
         self.missing = false;
@@ -1019,9 +1106,14 @@ fn has_stale_name(old: &Config, new: &Config) -> bool {
     new.device_name.is_some() && new.device != old.device && new.device_name == old.device_name
 }
 
+/// The device stays and is marked, and `new` calls it something else.
+fn has_other_marked_name(old: &InputConfig, new: &InputConfig) -> bool {
+    old.device_name_shared && new.device == old.device && new.device_name != old.device_name
+}
+
 /// Whether `new`, chosen after `old`, has the name that two inputs had, so that the mark stays. Then
-/// that name, as long as `new` has it or can still turn out to have it. `known`: such a name from
-/// before `old`.
+/// that name, because `new` has it or can still turn out to have it. `known`: such a name from before
+/// `old`.
 fn mark_after(
     old: &InputConfig,
     known: Option<String>,
@@ -1033,8 +1125,7 @@ fn mark_after(
     };
     let is_same = old.device_name_shared && old.device.as_ref() == Some(device);
     let keeps_mark = is_same || *device == name || new.device_name.as_ref() == Some(&name);
-    let is_open = keeps_mark || new.device_name.is_none();
-    (keeps_mark, is_open.then_some(name))
+    (keeps_mark, Some(name))
 }
 
 /// `text` with the mark, and the name of the input as in `config`.
@@ -1058,47 +1149,62 @@ fn remove_input_key(target: &mut Value, key: &str) {
 }
 
 /// After an edit by hand. The file is corrected too: at the next start nobody could tell that the
-/// name, or the mark that it is shared, belongs to another device. A mark that is still true and not in
-/// the file is written. Gives [`ConfigStore::shared_name`]; `known` is the one from before.
+/// name, or the mark that it is shared, belongs to another device. Gives [`ConfigStore::shared_name`] and
+/// [`ConfigStore::mark_unsaved`]; `known` is the name from before.
 fn follow_edit(
     paths: &AppPaths,
     old: &Config,
     known: Option<String>,
     new: &mut Config,
     text: &mut String,
-) -> Option<String> {
-    let had_mark = new.input.device_name_shared;
-    let drops_name = has_stale_name(old, new);
-    if drops_name {
+) -> (Option<String>, bool) {
+    let (shared_name, is_corrected) = correct_edit(old, known, new, text);
+    let mut is_unsaved = false;
+    if is_corrected && let Err(error) = atomic_write(&paths.config_file(), text.as_bytes()) {
+        tracing::error!(%error, "cannot correct the input device in config.toml");
+        is_unsaved = new.input.device_name_shared;
+    }
+    (shared_name, is_unsaved)
+}
+
+/// Corrects the name and the mark in `new` and its `text`, see [`follow_edit`]. Also says whether that
+/// changed them.
+fn correct_edit(
+    old: &Config,
+    known: Option<String>,
+    new: &mut Config,
+    text: &mut String,
+) -> (Option<String>, bool) {
+    let before = new.input.clone();
+    let shared = old.input.shared_name().or(known.as_deref());
+    if has_stale_name(old, new) {
         new.input.device_name = None;
+    } else if has_other_marked_name(&old.input, &new.input) {
+        new.input.device_name.clone_from(&old.input.device_name);
+    } else if let (Some(shared), Some(name)) = (shared, &new.input.device_name)
+        && is_same_name(shared, name)
+    {
+        // No device list is at hand, so in doubt it is the marked name.
+        new.input.device_name = Some(shared.to_owned());
     }
     let knows = old.input.device_name_shared || known.is_some();
     let (keeps_mark, shared_name) = mark_after(&old.input, known, &new.input);
     if knows {
         new.input.device_name_shared = keeps_mark;
     }
-    if !drops_name && had_mark == new.input.device_name_shared {
-        return shared_name;
+    if new.input == before {
+        return (shared_name, false);
     }
     let mut target = document::raw_value(text);
-    if drops_name {
-        remove_input_key(&mut target, "device_name");
-    }
-    if keeps_mark {
-        merge_patch(
-            &mut target,
-            &json!({ "input": { "device_name_shared": true } }),
-        );
-    } else {
-        remove_input_key(&mut target, "device_name_shared");
-    }
+    let input = json!({
+        "device_name": new.input.device_name,
+        "device_name_shared": new.input.device_name_shared.then_some(true),
+    });
+    merge_patch(&mut target, &json!({ "input": input }));
     if let Value::Object(target) = &target {
         *text = document::edit_toml(text, target, new);
     }
-    if let Err(error) = atomic_write(&paths.config_file(), text.as_bytes()) {
-        tracing::error!(%error, "cannot correct the input device in config.toml");
-    }
-    shared_name
+    (shared_name, true)
 }
 
 struct Base {
@@ -1106,8 +1212,10 @@ struct Base {
     config: Config,
     /// The file is missing or gets replaced, so it is written also without a change.
     must_write: bool,
-    /// The mark in `config` is not in the file yet, see [`ConfigStore::remember_shared`].
-    adds_mark: bool,
+    /// `text` and `config` are not as in the file, see [`correct_edit`].
+    is_corrected: bool,
+    /// See [`ConfigStore::shared_name`].
+    shared_name: Option<String>,
     /// What is above a limit stays in the file.
     keep_unused: bool,
     /// Content of the file, for the backup. `None` when it is missing or cannot be read.
@@ -2353,6 +2461,258 @@ mod tests {
         in_memory(&store);
         assert_eq!(opens(&store, &["box-2"]), None);
         assert!(home.text().contains("device_name_shared = true"));
+    }
+
+    /// The disk was full while the two inputs were seen, and nobody changes a setting afterwards.
+    #[test]
+    fn a_mark_that_could_not_be_saved_is_saved_by_itself_later() {
+        type Again = fn(&mut ConfigStore);
+        let ways: [Again; 3] = [
+            |store| assert_eq!(store.saw_inputs(&connected(&["box-2"])).unwrap(), None),
+            |store| {
+                let opened = store.remember_device("box-1", "Stage box", true);
+                assert_eq!(opened.unwrap(), None);
+            },
+            // The input is not there, and the capture waits for it.
+            |store| {
+                let waits = store.remember_device("box-1", "Stage box", false);
+                assert_eq!(waits.unwrap(), None);
+            },
+        ];
+        for again in ways {
+            let home = home(Some("# mine\n[input]\nauto_start = false\n"));
+            let mut store = ConfigStore::open(&home.paths);
+            choose(&mut store, "box-1");
+            let (good, active) = (home.text(), store.active().clone());
+            // A folder in the place of a file cannot be replaced.
+            let files = [home.paths.config_file(), home.paths.last_good_config_file()];
+            for file in &files {
+                fs::remove_file(file).unwrap();
+                fs::create_dir(file).unwrap();
+            }
+            store
+                .saw_inputs(&connected(&["box-1", "box-2"]))
+                .unwrap()
+                .unwrap();
+            let entries = || fs::read_dir(&home.paths.config_dir).unwrap().count();
+            let before = entries();
+            for _ in 0..3 {
+                again(&mut store);
+            }
+            assert_eq!(entries(), before, "no copy and no leftover");
+            assert!(store.active().input.device_name_shared);
+
+            for file in &files {
+                fs::remove_dir(file).unwrap();
+                fs::write(file, &good).unwrap();
+            }
+            again(&mut store);
+            let text = home.text();
+            assert!(
+                text.contains("device_name_shared = true") && text.contains("# mine"),
+                "{text}"
+            );
+            assert_eq!(opens(&store, &["box-2"]), None);
+            // The copy from before is there, once, and nothing else changed.
+            assert_eq!(entries(), before + 1);
+            again(&mut store);
+            assert_eq!(store.reload(), ReloadOutcome::IssuesCleared);
+            assert_eq!(store.reload(), ReloadOutcome::Unchanged);
+            assert_eq!(entries(), before + 1);
+            let mut expected = Config::clone(&active);
+            expected.input.device_name_shared = true;
+            assert_eq!(**store.active(), expected);
+        }
+    }
+
+    /// The app can read `config.toml`, but not write it. Root can write everywhere, so root skips this.
+    #[test]
+    fn a_file_that_can_only_be_read_gets_the_mark_once_it_can_be_written() {
+        let home = home(None);
+        let mut store = ConfigStore::open(&home.paths);
+        choose(&mut store, "box-1");
+        let other = tempfile::tempdir().unwrap();
+        let real = other.path().join("real.toml");
+        fs::rename(home.paths.config_file(), &real).unwrap();
+        symlink(&real, home.paths.config_file()).unwrap();
+        let allow = |mode| {
+            fs::set_permissions(other.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o555);
+        if tempfile::tempfile_in(other.path()).is_ok() {
+            allow(0o755);
+            println!("skipped: this user can write everywhere");
+            return;
+        }
+        let two = connected(&["box-1", "box-2"]);
+        store.saw_inputs(&two).unwrap().unwrap();
+        // Also when the app starts again meanwhile.
+        for restarts in [false, true] {
+            if restarts {
+                store = ConfigStore::open(&home.paths);
+            }
+            let entries = || fs::read_dir(&home.paths.config_dir).unwrap().count();
+            for n in 0..3 {
+                // A change of something else in between, which cannot be saved either.
+                let sensitivity = patch(json!({"vad": {"sensitivity": 40 + n}}));
+                store.update(&sensitivity).unwrap_err();
+                let copies = entries();
+                store.saw_inputs(&two).unwrap();
+                assert_eq!(entries(), copies, "no copy and no leftover");
+            }
+            assert!(!home.text().contains("shared"));
+            assert!(store.active().input.device_name_shared);
+        }
+        allow(0o755);
+        store.saw_inputs(&two).unwrap();
+        assert!(home.text().contains("device_name_shared = true"));
+        assert_eq!(opens(&store, &["box-2"]), None);
+    }
+
+    /// `config.toml` stays broken, and only the copy can be written again.
+    #[test]
+    fn a_mark_that_could_not_be_saved_goes_into_the_copy_of_a_broken_file() {
+        let home = home(None);
+        let mut store = ConfigStore::open(&home.paths);
+        choose(&mut store, "box-1");
+        let (copy, good) = (home.paths.last_good_config_file(), home.last_good());
+        home.write("[broken\n");
+        store.reload();
+        fs::remove_file(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        let two = connected(&["box-1", "box-2"]);
+        store.saw_inputs(&two).unwrap().unwrap();
+        fs::remove_dir(&copy).unwrap();
+        fs::write(&copy, good).unwrap();
+        store.saw_inputs(&two).unwrap();
+        assert_eq!(home.text(), "[broken\n", "never written over");
+        assert!(home.last_good().contains("device_name_shared = true"));
+        assert_eq!(opens(&store, &["box-2"]), None);
+        // An edit by hand that the app has not read yet stays as it is.
+        let other = "[input]\ndevice = \"desk\"\ndevice_name = \"Desk\"\n";
+        home.write(other);
+        store.saw_inputs(&two).unwrap();
+        assert_eq!(home.text(), other);
+        store.reload();
+        assert_eq!(home.text(), other);
+        assert!(!store.active().input.device_name_shared);
+    }
+
+    fn marked_store() -> (Home, ConfigStore) {
+        let home = home(None);
+        let mut store = ConfigStore::open(&home.paths);
+        choose(&mut store, "box-1");
+        store
+            .saw_inputs(&connected(&["box-1", "box-2"]))
+            .unwrap()
+            .unwrap();
+        (home, store)
+    }
+
+    /// Otherwise the mark would be about a name that nobody saw, and go with the next choice.
+    #[test]
+    fn a_marked_name_is_not_changed_while_the_device_stays() {
+        for input in [
+            json!({"device_name": "My box"}),
+            json!({"device_name": null}),
+            json!({"device": "box-1", "device_name": "My box"}),
+        ] {
+            for by_hand in [false, true] {
+                let (home, mut store) = marked_store();
+                if by_hand {
+                    let mut target = document::raw_value(&home.text());
+                    merge_patch(&mut target, &json!({ "input": input }));
+                    let edited = from_value(target).unwrap();
+                    home.write(&render_toml(&edited));
+                    store.reload();
+                } else {
+                    let change = store.update(&patch(json!({ "input": input }))).unwrap();
+                    assert!(!change.applied && change.changed.is_empty());
+                    let says = |w: &String| w.contains("\"Stage box\"");
+                    assert!(change.warnings.iter().any(says), "{:?}", change.warnings);
+                }
+                let name = store.active().input.device_name.as_deref();
+                assert_eq!(name, Some("Stage box"), "{input}");
+                assert!(home.text().contains("device_name = \"Stage box\""));
+                choose(&mut store, "box-2");
+                assert_eq!(opens(&store, &["box-1"]), None, "{input}");
+            }
+        }
+        // The app itself read a new name from the device.
+        let (_home, mut store) = marked_store();
+        store.remember_device("box-1", "Left box", false).unwrap();
+        let name = store.active().input.device_name.as_deref();
+        assert_eq!(name, Some("Left box"));
+        // Without the mark the name can be changed as before.
+        let home = home(None);
+        let mut store = ConfigStore::open(&home.paths);
+        choose(&mut store, "box-1");
+        let other = patch(json!({"input": {"device_name": "My box"}}));
+        assert!(store.update(&other).unwrap().applied);
+    }
+
+    #[test]
+    fn a_name_typed_by_hand_with_another_device_does_not_take_the_mark_away() {
+        for app_runs in [true, false] {
+            for (name, stays) in [(" stage BOX", true), ("Box right", false)] {
+                let (home, mut store) = marked_store();
+                home.write(&format!(
+                    "[input]\ndevice = \"box-2\"\ndevice_name = \"{name}\"\n"
+                ));
+                if app_runs {
+                    store.reload();
+                } else {
+                    store = ConfigStore::open(&home.paths);
+                }
+                assert_eq!(store.active().input.device_name_shared, stays, "{name}");
+                assert_eq!(store.wants_inputs(), !stays);
+                // The device list has the real name.
+                store.saw_inputs(&connected(&["box-2"])).unwrap();
+                assert!(!store.wants_inputs());
+                let found = store.active().input.device_name.as_deref();
+                assert_eq!(found, Some("Stage box"));
+                assert_eq!(opens(&store, &["box-1"]), None);
+            }
+        }
+        // An input that really has another name, seen in a list or by the capture.
+        for by_capture in [false, true] {
+            let (home, mut store) = marked_store();
+            home.write("[input]\ndevice = \"desk\"\ndevice_name = \"desk\"\n");
+            store.reload();
+            assert!(!store.active().input.device_name_shared && store.wants_inputs());
+            if by_capture {
+                store.remember_device("desk", "desk", false).unwrap();
+            } else {
+                store.saw_inputs(&connected(&["box-1", "desk"])).unwrap();
+            }
+            assert!(!store.active().input.device_name_shared && !store.wants_inputs());
+            choose(&mut store, "box-2");
+            assert_eq!(opens(&store, &["box-1"]).as_deref(), Some("box-1"));
+        }
+    }
+
+    /// An agent changes a setting before the app has read the edit.
+    #[test]
+    fn a_change_right_after_an_edit_by_hand_follows_the_rule_for_the_edit() {
+        let sensitivity = patch(json!({"vad": {"sensitivity": 57}}));
+        let (home, mut store) = marked_store();
+        home.write(&home.text().replace("box-1", "desk"));
+        store.update(&sensitivity).unwrap();
+        let input = &store.active().input;
+        assert_eq!(input.device.as_deref(), Some("desk"));
+        assert_eq!(
+            (&input.device_name, input.device_name_shared),
+            (&None, false)
+        );
+        assert!(!home.text().contains("Stage box") && !home.text().contains("shared"));
+        assert_eq!(store.reload(), ReloadOutcome::Unchanged);
+        // It was the other one with this name.
+        let (home, mut store) = marked_store();
+        home.write(&home.text().replace("box-1", "box-2"));
+        store.update(&sensitivity).unwrap();
+        store.saw_inputs(&connected(&["box-2"])).unwrap();
+        assert_eq!(opens(&store, &["box-1"]), None);
+        assert_eq!(opens(&store, &["box-2"]).as_deref(), Some("box-2"));
     }
 
     /// The guide says that a copy can be copied back.

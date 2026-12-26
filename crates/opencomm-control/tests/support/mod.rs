@@ -88,7 +88,8 @@ impl AudioDevices for FakeDevices {
     }
 }
 
-/// Inputs that all have the name [`STAGE_BOX`]. The tests plug them in and out.
+/// Inputs with an id like "box-1" have the name [`STAGE_BOX`], others are called like their id. The
+/// tests plug them in and out.
 #[derive(Default)]
 pub struct StageBoxes(Mutex<Vec<&'static str>>);
 
@@ -104,7 +105,7 @@ impl AudioDevices for StageBoxes {
     fn list(&self) -> Result<DeviceList, AudioError> {
         let input = |id: &&str| InputDevice {
             id: (*id).into(),
-            name: STAGE_BOX.into(),
+            name: if id.starts_with("box") { STAGE_BOX } else { id }.into(),
             channels: 8,
             sample_rate_hz: 48_000,
             is_default: false,

@@ -855,6 +855,10 @@ impl Controller {
             }
         }
         self.publish_file_state();
+        // Its real name decides whether two inputs are called like this one.
+        if self.store.wants_inputs() {
+            self.ask_for_devices();
+        }
     }
 
     fn publish_file_state(&mut self) {

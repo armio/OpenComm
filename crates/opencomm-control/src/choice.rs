@@ -3,7 +3,7 @@
 
 use opencomm_core::{
     api::{ApiError, DeviceList, ErrorCode, Request, UpdateConfig},
-    config::Config,
+    config::{Config, is_same_name},
     traits::AudioDevices,
 };
 use serde_json::Value;
@@ -73,16 +73,26 @@ fn new_output<'a>(request: &'a Request, config: &Config) -> Option<&'a str> {
     (config.alerts.sound.device != device).then_some(device)
 }
 
+/// The configured device once more, called something else.
+fn renames_input(request: &Request, config: &Config) -> bool {
+    input(request).is_some_and(|(device, name)| {
+        is_configured(device, config)
+            && name.is_some()
+            && name != config.input.device_name.as_deref()
+    })
+}
+
 /// Whether [`check`] wants to know the connected devices.
 pub fn needs_devices(request: &Request, config: &Config) -> bool {
     new_input(request, config).is_some()
         || same_input_by_id(request, config).is_some()
+        || renames_input(request, config)
         || new_output(request, config).is_some()
 }
 
-/// Returns warnings, and completes the request with the name of the device. While `running`, an
-/// input that is not there, or that nobody could check, is an error, unless `set_input` says `force`.
-/// `devices` is `None` when the audio system did not answer.
+/// Returns warnings, and puts the name into the request that the device has in the list. While
+/// `running`, an input that is not there, or that nobody could check, is an error, unless `set_input`
+/// says `force`. `devices` is `None` when the audio system did not answer.
 pub fn check(
     request: &mut Request,
     config: &Config,
@@ -90,7 +100,27 @@ pub fn check(
     running: bool,
 ) -> Result<Vec<String>, ApiError> {
     let mut warnings = Vec::new();
-    let mut found_name = None;
+    let shared = config.input.shared_name();
+    let is_shared_name =
+        |name: Option<&str>| name.zip(shared).is_some_and(|(a, b)| is_same_name(a, b));
+    let mut real_name = None;
+    if let Some((device, name)) = input(request) {
+        let listed = devices.and_then(|list| list.inputs.iter().find(|input| input.id == device));
+        match listed {
+            Some(found) if name.is_some() || !is_configured(device, config) => {
+                real_name = Some(found.name.clone());
+                if let Some(name) = name.filter(|name| *name != found.name) {
+                    warnings.push(format!(
+                        "input.device_name {name:?} is not used, because the device list calls this input {:?}",
+                        found.name
+                    ));
+                }
+            }
+            // Nobody can look, so in doubt it is the name that two inputs had.
+            None if is_shared_name(name) => real_name = shared.map(str::to_owned),
+            _ => {}
+        }
+    }
     let unknown = |device: &str| {
         format!(
             "nobody could check whether the audio device {device:?} is connected, because the audio system does not answer"
@@ -99,8 +129,7 @@ pub fn check(
     if let Some((device, name)) = new_input(request, config) {
         let force = matches!(&*request, Request::SetInput(input) if input.force);
         // Two inputs had this name, so it does not say which one is meant.
-        let shared = config.input.shared_name();
-        let is_shared = shared.is_some_and(|shared| device == shared || name == Some(shared));
+        let is_shared = shared == Some(device) || is_shared_name(name);
         match devices.map(|list| list.find_input_device(device, name, is_shared)) {
             // The same code as for a device that is not there, so that the window offers `force` too.
             None if running && !force => {
@@ -109,10 +138,6 @@ pub fn check(
                 ));
             }
             None => warnings.push(unknown(device)),
-            // A device that was chosen by its name needs no second name.
-            Some(Ok(found)) if found.id == device && name.is_none() => {
-                found_name = Some(found.name.clone());
-            }
             Some(Ok(_)) => {}
             Some(Err(error)) => {
                 if running && !force {
@@ -155,8 +180,7 @@ pub fn check(
     }
     if keeps_input {
         keep_input(request);
-    }
-    if let Some(name) = found_name {
+    } else if let Some(name) = real_name {
         match request {
             Request::SetInput(input) => input.device_name = Some(name),
             Request::UpdateConfig(update) => {
