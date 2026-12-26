@@ -189,12 +189,12 @@ impl KeywordMatcher {
         // The further numbers in the row of a single "cue". They take nothing from the others.
         let mut in_row: Vec<KeywordHit> = Vec::new();
         // Without the "and" in a countdown. Only a keyword that has one itself needs the text as it is.
-        let is_cue = |number: u64| {
+        let is_cue = |number: &Number| {
             let mut cues = self
                 .patterns
                 .iter()
                 .filter_map(|pattern| pattern.cue.as_ref());
-            cues.any(|(cue, has_letter)| *cue == number.into() && !has_letter)
+            cues.any(|(cue, has_letter)| cue == number && !has_letter)
         };
         let without_and = without_and_in_countdowns(text, &tokens, &is_cue);
         let read = without_and.as_deref();
@@ -666,7 +666,7 @@ enum Link {
 fn without_and_in_countdowns(
     text: &str,
     tokens: &[Token],
-    is_cue: &dyn Fn(u64) -> bool,
+    is_cue: &dyn Fn(&Number) -> bool,
 ) -> Option<String> {
     let is_and = |token: &Token| matches!(&*token.word, "and" | "y");
     let is_one = |at| up_to_thousands(tokens, at).is_some_and(|(value, _)| value == 1);
@@ -870,7 +870,7 @@ impl Row<'_> {
     /// "to". Then the list is complete, and a countdown behind it is cut off: "cues 5 and 6, 3, 2 and 1"
     /// is read as "cues 5 and 6; 3, 2 and 1". When it begins inside the last number, as in "cues ten and
     /// twenty three, two and one", and `is_cue` says that there is a cue 20, it is read as after one cue.
-    fn without_and(&self, is_cue: &dyn Fn(u64) -> bool) -> Option<String> {
+    fn without_and(&self, is_cue: &dyn Fn(&Number) -> bool) -> Option<String> {
         let mut text = None;
         let mut after_cue = false;
         let (mut in_list, mut is_complete) = (false, false);
@@ -898,24 +898,18 @@ impl Row<'_> {
                 // The "two" of "forty two" is no number of its own. But as after one cue, the "five" of
                 // "cues ten and twenty five, four, three" is the first step, and there the list ends.
                 if number.1 == before.1 {
-                    // Not in "treinta y cinco" or "25", and not when the round number is no keyword.
-                    let is_step = |start| {
-                        let number = Group {
-                            start,
-                            joined: None,
-                            end: before.1,
-                            value: before.0,
-                        };
-                        let mut splits = number.splits(self.tokens).into_iter();
-                        splits.any(|((round, cut), _)| cut == at && is_cue(round))
-                    };
                     let mut gaps = Vec::new();
-                    if (3..=MAX_GROUPS as u64).contains(&first)
+                    if let Some(last_at) = last_at
+                        && (3..=MAX_GROUPS as u64).contains(&first)
                         && self.goes_down(first, end, &mut gaps)
-                        && last_at.is_some_and(is_step)
                     {
-                        self.remove_ands(gaps, &mut text);
-                        in_list = false;
+                        let mut read = text.clone();
+                        self.remove_ands(gaps, &mut read);
+                        // Not when the round number is no keyword.
+                        let round = self.round_before(last_at, at, read.as_deref());
+                        if round.is_some_and(|round| is_cue(&round)) {
+                            (text, in_list) = (read, false);
+                        }
                     }
                     continue;
                 }
@@ -946,6 +940,23 @@ impl Row<'_> {
             }
         }
         String::from_utf8(text?).ok()
+    }
+
+    /// The round number that is read after one cue when the number at `start` is the last one and the
+    /// countdown behind it begins inside it, at `step`: 20 for "twenty three, two, one", and `None` for
+    /// "treinta y tres" and "23". `read` is the text without the "and"s of the countdown.
+    fn round_before(&self, start: usize, step: usize, read: Option<&[u8]>) -> Option<Number> {
+        let read = read.map_or(Some(self.text), |read| std::str::from_utf8(read).ok())?;
+        let tokens = super::tokens(read);
+        // The words keep their places in the text.
+        let place = |at: usize| {
+            let start = self.tokens.get(at)?.start;
+            tokens.iter().position(|token| token.start == start)
+        };
+        let mut reading = number(&tokens, place(start)?)?;
+        let is_split = reading.countdown_at.is_some() && reading.countdown_at == place(step);
+        let round = reading.numbers.pop().filter(|_| is_split);
+        round.map(|(round, _)| round)
     }
 
     /// Takes the "and" out of each of the `gaps` between the steps of a countdown.

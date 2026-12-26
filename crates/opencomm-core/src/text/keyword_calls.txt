@@ -2957,3 +2957,13 @@ Q1..120;Q42A|cues 5 and 6 are out, cue twenty three, two and one|Q5;Q6;Q20
 CH20;Q5;Q6;Q20|cues 5 and 6 go, CH twenty three, two and one|Q5;Q6
 Q100;Q122;Q125|cues 118 to one hundred twenty five, four, three, two, one|Q122;Q125
 Q1..120;Q42A|cues ten and twenty one, three, two and one|Q10;Q21
+# A number directly behind the "one" ends the countdown for one cue too, and no "two and one" becomes 21.
+Q1..120;Q42A|cues ten and twenty three two and one one go|Q10;Q23;Q2;Q11
+Q1..120;Q42A|cues ten and twenty three two and one twenty four|Q10;Q23;Q2;Q1;Q24
+Q1..120;Q42A|cues thirty y forty three two y one a hundred-one|Q30;Q43;Q2;Q1
+Q1..120;Q42A|cues ten and twenty three two and one, one, go|Q10;Q23;Q2;Q1;Q1
+Q1..120;Q42A|cues ten and twenty five four three two and one one go|Q10;Q25
+Q1..120;Q42A|cues ten and twenty three, two and one one go|Q10;Q20
+Q1..120;Q42A|cues ten and twenty three and two and one one go|Q10;Q20
+Q1..120;Q42A|cues ten and twenty three two and one. One, go|Q10;Q20
+Q1..120;Q42A|cues ten and twenty three two and one cue twenty four|Q10;Q20;Q24
