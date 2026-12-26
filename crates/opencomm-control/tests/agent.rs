@@ -560,23 +560,56 @@ fn silent_socket_connections_do_not_lock_out_the_command_line() {
     app.stop();
 }
 
+/// Keeps the one thread of the server busy while `work` runs, here with a token file that gives no
+/// answer to `request`, which needs a token. So the server sees nothing of `work` before it is done.
+fn while_the_server_is_busy(app: &App, port: u16, request: &str, work: impl FnOnce()) {
+    let file = app.paths.mcp_token_file();
+    let token = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let made = Command::new("mkfifo").arg(&file).status().unwrap();
+    assert!(made.success());
+    let mut waiting = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    waiting.write_all(request.as_bytes()).unwrap();
+    // This returns when the server reads the file.
+    let mut blocked = File::options().write(true).open(&file).unwrap();
+    work();
+    drop(waiting);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, &token).unwrap();
+    blocked.write_all(&token).unwrap();
+}
+
 #[test]
 fn a_client_that_is_gone_changes_nothing() {
     let home = tempfile::tempdir().unwrap();
-    let (app, _) = start(home.path());
-    for _ in 0..20 {
-        let mut stream = UnixStream::connect(app.paths.socket_file().unwrap()).unwrap();
-        stream
-            .write_all(b"{\"client\":\"cli\",\"request\":{\"cmd\":\"set_alerts_muted\",\"args\":{\"muted\":true}}}\n")
-            .unwrap();
-        drop(stream);
-    }
+    let (app, port) = start(home.path());
+    let mute =
+        "{\"client\":\"cli\",\"request\":{\"cmd\":\"set_alerts_muted\",\"args\":{\"muted\":true}}}";
+    // The server may carry out a complete request that it reads before the client leaves. So it is busy
+    // until all of them are gone.
+    let any =
+        format!("GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer any\r\n\r\n");
+    while_the_server_is_busy(&app, port, &any, || {
+        // Complete, without the end of the line, and cut off in the middle.
+        for request in [format!("{mute}\n"), mute.into(), mute[..60].into()] {
+            for _ in 0..20 {
+                let mut stream = UnixStream::connect(app.paths.socket_file().unwrap()).unwrap();
+                stream.write_all(request.as_bytes()).unwrap();
+            }
+        }
+    });
+    // The server takes this client after them.
+    let mut client = Client::connect(&app.paths).unwrap();
+    client
+        .call(&Request::GetStatus, Duration::from_secs(20))
+        .unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(!app.handle.config().alerts.muted);
     // The same request of a client that waits for the answer.
-    let mut client = Client::connect(&app.paths).unwrap();
-    let mute = Request::SetAlertsMuted(SetAlertsMuted { muted: true });
-    client.call(&mute, Duration::from_secs(5)).unwrap();
+    let mut stream = UnixStream::connect(app.paths.socket_file().unwrap()).unwrap();
+    or_closed(stream.set_read_timeout(Some(Duration::from_secs(20))));
+    stream.write_all(format!("{mute}\n").as_bytes()).unwrap();
+    assert_ne!(stream.read(&mut [0; 16]).unwrap(), 0);
     assert!(app.handle.config().alerts.muted);
     app.stop();
 }
@@ -595,25 +628,13 @@ fn an_http_client_that_is_gone_changes_nothing() {
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    // The server is busy, here with a token file that gives no answer. Until it goes on, the clients
-    // are gone.
-    let file = app.paths.mcp_token_file();
-    std::fs::remove_file(&file).unwrap();
-    let made = Command::new("mkfifo").arg(&file).status().unwrap();
-    assert!(made.success());
-    let mut waiting = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    waiting.write_all(request.as_bytes()).unwrap();
-    // This returns when the server reads the file.
-    let mut blocked = File::options().write(true).open(&file).unwrap();
-    for _ in 0..20 {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-    }
-    drop(waiting);
-    std::fs::remove_file(&file).unwrap();
-    std::fs::write(&file, token).unwrap();
-    blocked.write_all(token.as_bytes()).unwrap();
-    drop(blocked);
+    // Until the server goes on, the clients are gone.
+    while_the_server_is_busy(&app, port, &request, || {
+        for _ in 0..20 {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+        }
+    });
     http.call("get_status", json!({}));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(app.status().session.id, session);
