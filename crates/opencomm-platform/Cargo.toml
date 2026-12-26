@@ -1,0 +1,38 @@
+[package]
+name = "opencomm-platform"
+description = "OpenComm operating system integration: notifications, alert tones, keep-awake, single instance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+opencomm-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# Not on macOS: cpal writes the physical format of a device when it opens it.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+cpal.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+coreaudio-rs.workspace = true
+dispatch2.workspace = true
+libc.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSDockTile", "NSPanel", "NSResponder", "NSView", "NSWindow"] }
+objc2-av-foundation = { workspace = true, features = ["block2", "AVCaptureDevice", "AVMediaFormat"] }
+objc2-audio-toolbox = { workspace = true, features = ["AUComponent", "AudioUnitProperties"] }
+objc2-core-audio = { workspace = true, features = ["AudioHardware", "objc2-core-audio-types"] }
+objc2-core-audio-types = { workspace = true, features = ["CoreAudioBaseTypes"] }
+objc2-core-foundation = { workspace = true, features = ["CFDate", "CFString", "CFURL", "CFUserNotification"] }
+objc2-foundation = { workspace = true, features = ["block2", "NSArray", "NSBundle", "NSEnumerator", "NSError", "NSObject", "NSProcessInfo", "NSString"] }
+objc2-user-notifications = { workspace = true, features = [
+    "block2", "bitflags", "UNNotificationContent", "UNNotificationRequest",
+    "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

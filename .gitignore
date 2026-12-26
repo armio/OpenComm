@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+.DS_Store
+/dist
+/models
+*.ggml
+*.bin
+*.gguf
+*.wav
+!crates/**/assets/**
+__pycache__/
+*.pyc
