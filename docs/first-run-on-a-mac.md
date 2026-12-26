@@ -209,14 +209,15 @@ of your devices and channels. Do not send recordings, transcripts, or the file `
   5. "Cue twelve, people are clear, go" and "Cue doce, personas fuera, dale", without a long pause.
   6. "Standby cues five, six and seven" and "Standby cue five, six and seven", quickly.
   7. "Cue twenty-three, go" and "Cue twenty-three, three, two, one, go", three times each.
-  8. "The next cue is forty-two".
+  8. "The next cue is forty-two", and "Standby cues five and six. Three, two and one, go".
   9. "Cue cuarenta y dos, dale" and "Pie cuarenta y dos, dale", ten times each, best by the people who will call the
      show. Then "Cue cuarenta y dos, ya", five times.
   10. An announcement of 12 s, read as you would in a show, without a long pause.
   11. "Standby para el cue 42" next to loud music, until a message has the tag "Unclear".
 - **Expect:** each call from 1 to 9 raises the strong alert, for the right keyword and for no other: `Q20` in 3,
-  never `Q3`, `Q2` or `Q1`, and `Q23` only when the text has it in digits, "Q23, two and one"; `Q42A` in 4 when the
-  text shows a capital A, all three in both forms of 6, and `Q23` and never `Q20` in 7. In 9 it is `Q42`; when the
+  never `Q3`, `Q2` or `Q1`, and `Q23` only when the text has it in digits, "Q23, two and one", or with another word
+  for "and", "two in one"; `Q42A` in 4 when the text shows a capital A, all three in both forms of 6, `Q23` and never
+  `Q20` in 7, and only `Q5` and `Q6` for the second call of 8. In 9 it is `Q42`; when the
   model writes "ya" as a capital "A", it is `Q42A`. Not every call will come, above all in Spanish: when the text has
   no word for a cue, or joins it with the number, there is no alert. That is a
   [known limit](../README.md#keywords-with-numbers). The announcement comes soon after its last word, as

@@ -72,6 +72,14 @@ configuration and the list of devices also work while the app is closed.
    save this key by itself when the devices are listed, also for a read-only agent, so a change with
    `if_revision` can give `conflict` after it. Setting the key to `false` is ignored, with a warning. The
    app cannot know about a second input that it never saw together with the first.
+
+   Choose an input while it is connected. For an `id` that is not connected, the app removes
+   `input.device_name_shared`, unless you send the shared name as `device_name`, and knows only in memory that two
+   inputs have one name. The key comes back when the app sees the input under that name in the same run. If the
+   app closes before that, it has forgotten it, and later it can open the other input with this name without a
+   problem in `get_status`. The same holds for the command line and for an edit of `config.toml` by hand. When
+   `warnings` says that the device is not available, ask the user to connect it, and then call `list_audio_devices`
+   before the app is closed.
 4. `update_config`:
    ```json
    {"patch": {"transcription": {"vocabulary": ["Marisol", "cue", "standby", "monitores"]}, "alerts": {"keywords": ["audio", "sonido", {"word": "FOH", "aliases": ["front of house"]}, "monitores"]}}}
@@ -95,12 +103,13 @@ configuration and the list of devices also work while the app is closed.
    |---|---|
    | "cue 42", "cue forty two", "cue four two" | Q42, never Q4. Only when there is no keyword Q42, "cue four two" is Q4 |
    | "cue five three two one", "Q1 3, 2, 1, go" | Q5 and Q1. Three or more steps down to one are a countdown, so "cue twenty three two one" is Q20; it is Q23 only when Q20 is no keyword and Q23 is |
-   | "cue twenty three, two and one", "cue five, three and two and one", "pie cinco, tres, dos y uno" | Q20, Q5 and Q5. "And", "y" and "&" in a countdown change nothing, and its steps are never cues, except after the plural: "cues three, two and one" is a list. In digits, "Q23, 2 and 1", and in Spanish, "cue veintitrés, dos y uno", it is Q23, or Q20 when Q23 is no keyword |
+   | "cue twenty three, two and one", "cue five, three and two and one", "pie cinco, tres, dos y uno" | Q20, Q5 and Q5. "And", "y" and "&" in a countdown change nothing, and its steps are never cues, except after the plural: "cues three, two and one" is a list. A spoken "cue twenty, three, two and one" is Q23 when the text has it in digits, "Q23, 2 and 1", or with another word for "and", "cue twenty three, two in one"; so is "cue veintitrés, dos y uno". When Q23 is no keyword, the digits and the Spanish form are Q20, and "two in one" is nothing |
+   | "cues five and six, three, two and one, go", "cues 42 to 45, three, two, one" | Q5 and Q6; every keyword from 42 to 45. After the plural a list is complete when a number has followed "and" or "to", and a countdown behind it raises nothing. "Cues five, three, two and one" has no complete list before the countdown, and raises Q5, Q3, Q2 and Q1 |
    | "cue five, one and two and three and four" | Q5: a count-in. "Cue one, two and three" and "cue five, one and two" are lists |
    | "cue twenty five minutes", "cue three two minutes" | Q20 and Q3: a cue with a time after it |
    | "cue 42 seconds", "cue two times", "give the cue one more time", "two of them" | nothing: the number counts something |
    | "cue two bars.", "cue 12 people are clear go" | nothing for the first; Q12 for the second. Before bars, beats, measures and people (compases, tiempos, personas), and before "of", a number is a count only when the sentence ends there. No other noun makes a count: "cue 42 and 3 mics" raises Q42 and Q3 |
-   | "the next cue is 42", "el cue es el 42", "cue number 42", "cue numbers 42 and 43" | the cues. Nothing when the number counts something: "the cue is five seconds late", "the cue is five or six seconds late", "the cue is 8 bars long", "my cue is one of the best" |
+   | "the next cue is 42", "el cue es el 42", "cue number 42", "cue numbers 42 and 43" | the cues. Nothing when the number counts something: "the cue is five seconds late", "the cue is five or six seconds late", "the cue is 8 bars long", "my cue is one of the best". A cue with its time is a call after "el", "el próximo cue es el 42 a dos minutos", and when the second number is not larger, "the next cue is 42 or 2 minutes from now": both are Q42 |
    | "cue 42 A", "cue 42A", "Q42.A", "Q42/A", "cue forty two A" | Q42A; Q42 when Q42A is no keyword. A letter that stands alone must be a capital, "I" never counts, and neither does a letter before an apostrophe ("C'mon") |
    | "cues 5, 6 and 7", "cue 5, 6 and 7", "cue 42 and 43" | every number in the list. "Cue five six and seven", without a comma, is Q56 and Q7 when Q56 is a keyword, otherwise Q5, Q6 and Q7 |
    | "cues 42 to 45", "from cue 42 to cue 45" | every keyword from 42 to 45, for ranges of up to 100 numbers |
@@ -110,12 +119,19 @@ configuration and the list of devices also work while the app is closed.
    What stays uncertain:
 
    - An alert can come when nobody called: "the queue is twenty deep" raises Q20, a person called Hugh in "Hugh 5"
-     raises Q5, and "cue five one and two and three", without a comma, raises Q2 and Q3 too. So does "pies cinco,
-     tres y dos y uno", which a model can write for "pie cinco" with a countdown.
+     raises Q5. "Cue five one and two and three", without a comma, raises Q51, Q2 and Q3, and "Q five one two three
+     and four" raises Q51 and Q4; Q5 comes only when Q51 is no keyword. "Pies cinco, tres y dos y uno", which a model
+     can write for "pie cinco" with a countdown, raises Q5, Q3, Q2 and Q1. "Cues five and six, one, two and three"
+     raises Q5, Q6, Q1, Q2 and Q3. "Cue five and three. Two. One." raises Q5 and Q3. "Diez y nueve" is read as 19 in a
+     countdown too: "cue doce, diez y nueve y ocho" raises Q12, Q19 and Q8.
    - Only Q42 is raised by "cue 42 to 45" and "cue numbers 42 to 45" without "cues" or "from", by "cue 42 or 43"
      and "cue 42 then 43", and by "cue 42, 43, 44" without "cues" or "and".
-   - Nothing is raised by "cue uh 42", "cue el 42", "cue a cuarenta y dos", "cue number is 42", "the next cues
-     are 42 and 43" and "cues between 42 and 45".
+   - "Cues 5 and 4, 3, 2 and 1" is read as Q5 and Q4 with a countdown, so Q3, Q2 and Q1 are not raised.
+   - Nothing is raised by "cue uh 42", "cue el 42", "cue a cuarenta y dos", "cue number is 42", "the next cue is the
+     42", "el próximo cue es la 42", "the next cues are 42 and 43" and "cues between 42 and 45".
+   - Nothing is raised after "is" or "es" when a time with a larger number follows: "the next cue is 5 to 10 minutes
+     away", "the next cue is 5 or 10 minutes from now", "el próximo cue es el número 5 a diez minutos". Only "el"
+     directly before the number helps: "el próximo cue es el 5 a diez minutos" is Q5.
    - The letter is not found behind a comma or a full stop with a space: "cue forty-two, A" is Q42.
    - Lists and ranges work for cues, not for "mics 3 and 4". A keyword such as "LX 42" is not found in "LX cues
      42 and 43", but "Q42" is. "Cue one one" and "cue two one" are 11 and 21.

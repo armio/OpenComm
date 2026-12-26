@@ -157,41 +157,55 @@ person called Hugh in "Hugh 5" raises `Q5`. The rules:
 - **A countdown** of three or more steps to one does not belong to the cue: "cue five, three, two, one" is `Q5`,
   and "cue twenty three two one" is `Q20`. Only when `Q20` is no keyword of yours is it `Q23`. "Q5321", as a model
   can write it, is `Q5` too. An "and", "y" or "&" before a step changes nothing: "cue twenty three, two and one" is
-  `Q20`, and never `Q2` or `Q1`. In digits, "Q23, 2 and 1", and in Spanish, "cue veintitrés, dos y uno", it is
-  `Q23`, or `Q20` when you have no `Q23`.
+  `Q20`, and never `Q2` or `Q1`. A spoken "cue twenty, three, two and one" is `Q23` when the text has it in digits,
+  "Q23, 2 and 1", or with another word for the "and", "cue twenty three, two in one". In Spanish, "cue veintitrés,
+  dos y uno" is `Q23`. When you have no `Q23`, the digits and the Spanish form raise `Q20`, and "two in one" nothing.
 - **A count-in** after the cue raises nothing of its own: "cue five, one and two and three and four" is `Q5`.
 - **A time** does not either: "cue three two minutes" is `Q3`, and "cue twenty five minutes" is `Q20`.
 - **A count is no call:** "cue 42 seconds", "cue 42 times", "cue one more time" and "cue two of them" raise nothing.
-  Bars, beats, measures and people (compases, tiempos, personas) make a count only at the end of the sentence: "cue
-  two bars." raises nothing, but "cue 12 people are clear" is `Q12`. After "is" or "es" they always do: "the cue is 8
-  bars long" and "the cue is five or six seconds late" raise nothing, and neither does "my cue is one of the best". No
-  other noun makes a count: "cue 3 mics" raises `Q3`, and "cue 42 and 3 mics" raises `Q42` and `Q3`, if you have
-  these keywords.
+  Bars, beats, measures and people (compases, tiempos, personas) make a count only at the end of the sentence: "cue two
+  bars." raises nothing, but "cue 12 people are clear" is `Q12`. After "is" or "es" they always do: "the cue is 8 bars
+  long" and "the cue is five or six seconds late" raise nothing, and neither does "my cue is one of the best". But a cue
+  with its time is a call when "el" stands before the number, "el próximo cue es el 42 a dos minutos", or when the
+  second number is not larger, "the next cue is 42 or 2 minutes from now". Both are `Q42`. No other noun makes a count:
+  "cue 3 mics" raises `Q3`, and "cue 42 and 3 mics" raises `Q42` and `Q3`, if you have these keywords.
 - **A letter:** `Q42A` finds "Q 42 A", "Q42/A" and "cue forty two A". A letter that stands alone must be a capital in
   the text. `Q42` is found there too, unless `Q42A` is also a keyword.
-- **Several cues:** "cues 5, 6 and 7", "cue 5, 6 and 7" and "cue 42 and 43" raise each of them. So do "cues three,
-  two and one", because of the plural, and "cue five, two and one" and "cue five, one and two", because two numbers
-  are no countdown and no count-in. "Cues 42 to 45" and "from cue 42 to cue 45" raise all your cues in between, for up
-  to 100 numbers. If the model writes "cue five six and seven" without a comma and `Q56` is one of your keywords,
-  `Q56` and `Q7` are raised.
+- **Several cues:** "cues 5, 6 and 7", "cue 5, 6 and 7" and "cue 42 and 43" raise each of them. So do "cues three, two
+  and one", because of the plural, and "cue five, two and one" and "cue five, one and two", because two numbers are no
+  countdown and no count-in. "Cues 42 to 45" and "from cue 42 to cue 45" raise all your cues in between, for up to 100
+  numbers. After the plural, a list is complete when a number has followed "and" or "to", and a countdown behind it is
+  no part of it: "cues five and six, three, two and one, go" raises `Q5` and `Q6`. If the model writes "cue five six and
+  seven" without a comma and `Q56` is one of your keywords, `Q56` and `Q7` are raised.
 
 These alerts can come although nobody called the cue:
 
 - After "is" or "es", a number with any other word behind it: "the queue is twenty deep" raises `Q20`, and "the cue is
   5 secs late" raises `Q5`.
 - A person called Hugh directly before a number: "Hugh 5" raises `Q5`.
-- A count-in without a comma behind the cue: "cue five one and two and three" raises `Q2` and `Q3` too.
-- A countdown with "and" when the model writes the plural: "pies cinco, tres y dos y uno", for a spoken "pie cinco",
-  is a list, and raises `Q3`, `Q2` and `Q1` too.
+- A count-in without a comma behind the cue: "cue five one and two and three" raises `Q51`, `Q2` and `Q3`, and "Q
+  five one two three and four" raises `Q51` and `Q4`. `Q5` comes only when you have no `Q51`.
+- A countdown behind a plural whose list is not complete. "Pies cinco, tres y dos y uno", which a model can write for
+  "pie cinco", raises `Q5`, `Q3`, `Q2` and `Q1`, and so does "cues five, three, two and one".
+- A count-in behind a plural: "cues five and six, one, two and three" raises `Q5`, `Q6`, `Q1`, `Q2` and `Q3`.
+- A countdown with "and" that the model writes as sentences: "cue five and three. Two. One." raises `Q5` and `Q3`.
+- A Spanish countdown from ten with "y", because "diez y nueve" is also a way to write 19: "cue doce, diez y nueve y
+  ocho" raises `Q12`, `Q19` and `Q8`. When it goes on down to one, only `Q12` is raised.
 
 These calls are still missed:
 
 - A cue whose word the model writes as something else, such as "Que cinco" or "Yo cinco". This happens often in
   Spanish, see [Speech models](#speech-models). These are ordinary words before a number, so they do not count.
 - Words and numbers that the model joins in a way that no rule covers: "Kiutras" for "cue tres", or "Q2321" for "cue
-  veinte, tres, dos, uno".
+  veinte, tres, dos, uno", which raises `Q2` when you have it, and never `Q20`.
+- A cue after "is" or "es" with a time that has a larger number, unless "el" stands directly before it: "the next
+  cue is 5 to 10 minutes away", "the next cue is 5 or 10 minutes from now", "el próximo cue es el número 5 a diez
+  minutos". It is written like "the cue is five or six seconds late".
+- The last cues of a list when they go down to 1 like a countdown: "cues 5 and 4, 3, 2 and 1" is read as `Q5` and `Q4`
+  with a countdown.
 - Another word between the cue and its number: "cue uh 42", "cue el 42", "cue a cuarenta y dos", "cue number is 42".
-  Also "the next cues are 42 and 43"; "the next cue is 42" is found.
+  Also "the next cue is the 42", "el próximo cue es la 42" and "the next cues are 42 and 43"; "the next cue is 42" is
+  found.
 - The letter in "cue forty-two, A" or "cue 42. A", where a comma or a full stop stands before it. That is `Q42`.
 - "Cues between 42 and 45", completely. The second number in "cue 42 or 43" and "cue 42 then 43". The others in "cue
   42 to 45" and "cue numbers 42 to 45", without "cues" or "from", and in "cue 5, 6, 7", without "cues" or "and".
@@ -220,7 +234,7 @@ because its beginning is old by then. Agents and the command line get the same a
 
 If you start listening and no channel is on, OpenComm warns you, and puts a line in the log when that begins
 and when a channel is on again. When the input does not open, it names the reason if the system gives one,
-and goes on trying. It never opens another input.
+and goes on trying. It never opens an input with another name.
 
 OpenComm finds an input by its id. Some interfaces get another id in another socket, so when the id is gone, it
 takes the only input with the same name. Once it has seen two inputs with that name at the same time, it
@@ -229,6 +243,11 @@ choose. That stays so when you choose the other one, or the same one again. It e
 another name. The price is that OpenComm asks you once more when such an interface comes back in another socket.
 It cannot know about a second one that it never saw together with the first. So with two interfaces of
 the same model, connect both before you choose one.
+
+**Choose an input while it is connected.** In the window you cannot do otherwise, but an agent, the command line and
+an edit of `config.toml` can. If the input was not connected then, and OpenComm closes before it sees that input,
+OpenComm can forget that two inputs share the name. Later, with only the other one connected, it can open that one
+without a warning. If that can have happened, connect both and press Start once: then it remembers it again.
 
 ### When the log cannot be saved
 

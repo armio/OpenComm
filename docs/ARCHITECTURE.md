@@ -109,8 +109,10 @@ these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of t
 - A countdown to one is taken off: "cue five three two one" is Q5. With three or more steps this also holds when
   grammar joins its first step to the cue: "cue twenty three two one" is Q20. When only the number with the
   countdown fits a keyword, that one is reported (Q23 without a Q20, Q321 for "cue three two one" without a Q3).
-  An "and", "y" or "&" before a step changes nothing, except after "cues" and "pies": "cue five, three, two and one"
-  is Q5.
+  An "and", "y" or "&" before a step changes nothing: "cue five, three, two and one" is Q5. After "cues" and "pies"
+  only a countdown behind a complete list is taken off, see below. Taking the word out never joins two numbers: "cue 3
+  and 2, 1, go" is Q3, and no Q32. A last "one" that counts something is no step: "cue twenty three and two, one minute
+  left" is Q23 and Q2.
 - Some models write the cue and the countdown as one number, "Q5321 go". From four digits on, and only after a cue,
   the part before the countdown counts when no other keyword is found there.
 - Before a unit the last number belongs to the unit: "cue three two minutes" is Q3, "cue twenty five minutes" Q20.
@@ -123,11 +125,14 @@ these rules (`text/keywords.rs`; `text/keyword_calls.txt` has the sentences of t
   ordinary words before a number.
 - "Number", "numbers", "número", "números", "no.", "is", "es" and "es el" can stand between the cue and its number.
   After "is" and "es" a number that counts is never a cue: "the cue is 8 bars long", "the cue is five or six seconds
-  late", "is one of the best".
+  late", "is one of the best". With "or", "to", "o" or "a" between two numbers this holds only when the second is
+  larger and no "el" stands directly before the first: "el próximo cue es el 42 a dos minutos" is Q42.
 - One letter behind the number belongs to the cue: "cue 42 A", "Q42.A" and "Q42/A" are Q42A. Unless it hangs on the
   digit it must be a capital, not before an apostrophe ("C'mon"), and "a", "y", "o", "e" and "I" are always words. Q42
   is found there only when Q42A is no keyword.
-- After "cues" or "pies" every number of a list is a cue. After one "cue" the numbers behind "and", "y" and "&" are,
+- After "cues" or "pies" every number of a list is a cue. The list is complete when a number has followed "and", "y",
+  "&" or the word or dash of a range, and then a countdown behind it is taken off: "cues 5 and 6, 3, 2 and 1" is Q5 and
+  Q6, but "cues 5, 3, 2 and 1" is four cues. After one "cue" the numbers behind "and", "y" and "&" are,
   and with them those before the "and" that commas separate: "cue 5, 6 and 7". Without commas the joined number goes
   first: "Q five six and seven" is Q56 and Q7 if there is a Q56, otherwise Q5, Q6 and Q7. A count-in is no list:
   "cue five, one and two and three" is Q5. A range ("cues 42 to 45", "from cue 42 to cue 45") is every keyword
@@ -220,8 +225,12 @@ full case, atomics, and `EventSink` functions that return at once.
    and the reply says so. Without such an input in the list the name of the request or of the edited file counts, and
    letter case and outer spaces make no difference to the marked name. When the input is seen later in the same run
    of the app and has the marked name after all, the mark comes back. After an edit by hand the app lists the devices
-   once to find that out. While the mark is set and the device stays, a change of `input.device_name` alone is
-   ignored, and a device that is given by its name and not by its id is not opened: the answer is `device_ambiguous`. Only
+   once to find that out. An id that is not in the list and comes without a name also takes the mark out of the
+   file. Until the input is seen, the marked name is only in memory, so it is lost when the app closes before that,
+   and a call of the command line while the app is closed ends in the same way. Then the app can later open the
+   other input with this name. So an input should be chosen while it is connected. While the mark is set and the
+   device stays, a change of `input.device_name` alone is ignored, and a device that is given by its name and not
+   by its id is not opened: the answer is `device_ambiguous`. Only
    the input that the app had open goes on, and can be opened again when it comes back. A request for
    `device_name_shared = false` is ignored, with a warning. A second input that was never seen together with
    the first cannot be known. `DeviceList::find_input_device` is the only place with this rule.
